@@ -8,7 +8,7 @@
 \l src/q/strategy/mm.q
 \l src/q/strategy/simpleArb.q
 
-rsBreakerSetup:{[strats;threshold;base;maxp]
+rsMmBreakerSetup:{[strats;threshold;base;maxp]
   .risk.initCircuitBreakers[];
   {[t;b;m;st]
     `.risk.circuitBreakerConfig upsert ([] strategy:enlist st; consecutiveLossThreshold:enlist `int$t; basePauseDuration:enlist `int$b; maxPauseDuration:enlist `int$m);
@@ -17,7 +17,7 @@ rsBreakerSetup:{[strats;threshold;base;maxp]
  }
 
 test_minmax_breaker_trips_only_target:{
-  rsBreakerSetup[`sA`sB;2;300;3600];
+  rsMmBreakerSetup[`sA`sB;2;300;3600];
   .risk.recordTradeResult[`sA;-1.0];
   .risk.recordTradeResult[`sA;-1.0];
   a:.risk.circuitBreakerState[`sA];
@@ -35,7 +35,7 @@ test_minmax_breaker_trips_only_target:{
 / #6: the pause is base * 2^breachCount, capped at max; `min[a;b]` raised 'rank so the
 / breaker never engaged. Second breach: 300 * 2 = 600, capped at 400.
 test_minmax_breaker_backoff_caps_at_max:{
-  rsBreakerSetup[enlist `sA;1;300;400];
+  rsMmBreakerSetup[enlist `sA;1;300;400];
   .risk.recordTradeResult[`sA;-1.0];
   first1:(.risk.circuitBreakerState[`sA]`pausedUntil)-.z.p;
   .test.assert["first pause is the base duration";(first1>299*1000000000)&first1<=300*1000000000];
@@ -48,7 +48,7 @@ test_minmax_breaker_backoff_caps_at_max:{
 
 / A breaker that has not reached its threshold must not trip, and a win resets the streak.
 test_minmax_breaker_does_not_trip_below_threshold:{
-  rsBreakerSetup[enlist `sA;3;300;3600];
+  rsMmBreakerSetup[enlist `sA;3;300;3600];
   .risk.recordTradeResult[`sA;-1.0];
   .risk.recordTradeResult[`sA;-1.0];
   .test.assert["two losses of three do not trip";not .risk.circuitBreakerState[`sA]`active];

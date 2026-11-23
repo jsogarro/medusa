@@ -9,7 +9,9 @@
 / @param n float - Raw notional value
 / @return float - Rounded to 6 decimals
 roundNotional:{[n]
-  (`float$floor 0.5 + n * 1000000f) % 1000000f
+  scaled:n * 1000000f;
+  / beyond ~9e18 the scaled value overflows a long (and a double carries no 6th decimal there anyway)
+  $[(abs scaled) < 9e18;(`float$floor 0.5 + scaled) % 1000000f;`float$n]
  };
 
 / A price a notional can be computed from: not null and positive.

@@ -60,6 +60,16 @@ coordinator.orderRouting:([orderId:`symbol$()]
   status:`symbol$()
  );
 
+/ Strategy, pair and side of each routed order, so a later fill can be booked against
+/ the strategy that placed it (keyed by coordinator order ID)
+coordinator.orderOwners:([orderId:`symbol$()] strategy:`symbol$(); pair:`symbol$(); side:`symbol$());
+
+/ Cumulative filled quantity already booked into risk, per coordinator order ID
+coordinator.bookedFills:()!();
+
+/ The exchange's own order ID for each coordinator order ID (what cancelOrder must send)
+coordinator.exchangeOrderIds:()!();
+
 / Coordinator mode (dryrun or live)
 coordinator.coordinatorMode:`dryrun;
 
@@ -92,6 +102,9 @@ coordinator.init:{[]
   coordinator.balances::0#coordinator.balances;
   coordinator.positions::0#coordinator.positions;
   coordinator.orderRouting::0#coordinator.orderRouting;
+  coordinator.orderOwners::0#coordinator.orderOwners;
+  coordinator.bookedFills::()!();
+  coordinator.exchangeOrderIds::()!();
   coordinator.coordinatorMode::`dryrun;
   coordinator.orderIdCounter::0;
 
@@ -135,8 +148,7 @@ coordinator.connect:{[exchangeName]
   ];
 
   / Add to connections table
-  newRow:(enlist exchangeName)!(1b;.z.p;0j;());
-  coordinator.connections,:newRow;
+  coordinator.connections,:([exchange:enlist exchangeName] connected:enlist 1b; lastHeartbeat:enlist .z.p; errorCount:enlist 0j; lastError:enlist ());
 
   / Initialize balances for this exchange
   / (Will be populated on first getBalance call)
@@ -175,7 +187,8 @@ coordinator.isConnected:{[exchangeName]
 / ORDER ROUTING
 // ============================================================================
 
-/ Place order with routing
+/ Place order with routing, checked by pre-trade risk as strategy `direct
+/ (callers that know their strategy should use placeOrderAs)
 / @param exchangeName symbol - Exchange name
 / @param pair symbol - Trading pair
 / @param orderType symbol - Order type
@@ -184,6 +197,15 @@ coordinator.isConnected:{[exchangeName]
 / @param quantity long - Order quantity
 / @return dict - Order response
 coordinator.placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
+  coordinator.placeOrderAs[`direct;exchangeName;pair;orderType;side;price;quantity]
+ };
+
+/ Place order with routing on behalf of a strategy.
+/ Runs .risk.validateOrder first (when the risk module is loaded) and rejects with
+/ 'Risk check failed: <reason>; any fill the exchange reports is booked into risk state.
+/ @param strat symbol - Strategy placing the order (the key its risk limits are held under)
+/ @return dict - Order response
+coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity]
   / Validate exchange connection
   if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
@@ -194,46 +216,58 @@ coordinator.placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
   if[not side in `buy`sell; '"Invalid side: must be `buy or `sell"];
   if[null pair; '"Invalid pair: pair cannot be null"];
 
-  / Defense-in-depth: Enforce rate limiting at coordinator level
-  / (Risk module already checks this, but coordinator enforces as final gate)
-  if[not ()~key `.risk.checkRateLimit;
-    rateLimitResult:.risk.checkRateLimit[exchangeName;pair];
-    if[not rateLimitResult 0;
-      '"Rate limit violation: ",string rateLimitResult 1];
+  / Pre-trade risk. validateOrder includes the rate limit, so only fall back to the
+  / bare rate-limit gate when the full pipeline is not loaded.
+  $[not ()~key `.risk.validateOrder;
+    [riskResult:.risk.validateOrder[strat;pair;exchangeName;side;quantity;price];
+     if[not riskResult 0; '"Risk check failed: ",string riskResult 1]];
+    not ()~key `.risk.checkRateLimit;
+    [rateLimitResult:.risk.checkRateLimit[exchangeName;pair];
+     if[not rateLimitResult 0; '"Rate limit violation: ",string rateLimitResult 1]];
+    ::
   ];
 
-  / Generate orderId using atomic counter
+  / Generate coid using atomic counter
   coordinator.orderIdCounter+:1;
-  orderId:`$"ORD_",string[coordinator.orderIdCounter],"_",string[exchangeName];
+  coid:`$"ORD_",string[coordinator.orderIdCounter],"_",string[exchangeName];
 
   / Check for duplicate order (race condition prevention)
-  if[orderId in key coordinator.orderRouting;
-    '"Duplicate order detected: ",string orderId];
+  if[coid in key coordinator.orderRouting;
+    '"Duplicate order detected: ",string coid];
 
   / Record routing as pending BEFORE placement
-  coordinator.orderRouting[orderId]:(exchangeName;.z.p;`pending);
+  `.exchange.coordinator.orderRouting upsert ([orderId:enlist coid] exchange:enlist exchangeName; routedAt:enlist .z.p; status:enlist `pending);
+  `.exchange.coordinator.orderOwners upsert ([orderId:enlist coid] strategy:enlist strat; pair:enlist pair; side:enlist side);
 
   / Log order placement attempt
-  .log.event[`INFO;`exchange;`placeOrder;`orderId`exchange`pair`side`price`quantity`mode!(orderId;exchangeName;pair;side;price;quantity;coordinator.coordinatorMode)];
+  .log.event[`INFO;`exchange;`placeOrder;`orderId`exchange`pair`side`price`quantity`mode!(coid;exchangeName;pair;side;price;quantity;coordinator.coordinatorMode)];
 
   / Check mode - in dryrun mode, simulate order placement
   result:$[coordinator.coordinatorMode=`dryrun;
     [
       / Dry-run mode: simulate order placement
-      -1 "  [DRY-RUN] Simulating order placement: ",string orderId;
-      .log.event[`INFO;`exchange;`orderSimulated;`orderId`exchange`pair!(orderId;exchangeName;pair)];
-      `orderId`status`exchange`pair`side`price`quantity!(orderId;`simulated;exchangeName;pair;side;price;quantity)
+      -1 "  [DRY-RUN] Simulating order placement: ",string coid;
+      .log.event[`INFO;`exchange;`orderSimulated;`orderId`exchange`pair!(coid;exchangeName;pair)];
+      `orderId`status`exchange`pair`side`price`quantity!(coid;`simulated;exchangeName;pair;side;price;quantity)
     ];
     [
       / Live mode: delegate to exchange implementation
-      .log.event[`INFO;`exchange;`orderPlacedLive;`orderId`exchange!(orderId;exchangeName)];
+      .log.event[`INFO;`exchange;`orderPlacedLive;`orderId`exchange!(coid;exchangeName)];
       .exchange.placeOrder[exchangeName;pair;orderType;side;price;quantity]
     ]
   ];
 
-  / Update routing status to open
+  / Update routing status to open, remembering the exchange's own ID for it
   if[`orderId in key result;
-    coordinator.orderRouting[result`orderId;`status]:`open;
+    coordinator.exchangeOrderIds[coid]:result`orderId;
+    update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
+  ];
+
+  / Book any fill the exchange has already reported (cumulative, at the limit price
+  / unless the exchange reports an average fill price)
+  if[(`filled in key result) and not null result`filled;
+    if[result[`filled] > 0;
+      coordinator.recordFill[coid;result`filled;$[`avgPrice in key result;result`avgPrice;result`price];result`status]];
   ];
 
   / Invalidate balance cache for this exchange after order placement
@@ -246,22 +280,51 @@ coordinator.placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
   result
  };
 
+/ Book a fill into risk state (positions, exposure, daily volume, concentration).
+/ Idempotent: pass the CUMULATIVE filled quantity; only the part not yet booked is applied.
+/ The exchange connector should call this for every fill or order update it receives.
+/ @param oid symbol - Coordinator order ID
+/ @param cumFilled long - Cumulative filled quantity for the order
+/ @param fillPrice long - Fill price
+/ @param st symbol - Order status the exchange reports (`filled, `partially_filled, ...)
+/ @return boolean - 1b if new quantity was booked
+coordinator.recordFill:{[oid;cumFilled;fillPrice;st]
+  if[not oid in key coordinator.orderOwners; '"Unknown order: ",string oid];
+  booked:$[oid in key coordinator.bookedFills;coordinator.bookedFills oid;0j];
+  delta:cumFilled - booked;
+  if[delta <= 0; :0b];
+
+  owner:coordinator.orderOwners oid;
+  ex:first exec exchange from coordinator.orderRouting where orderId=oid;
+
+  / Risk bookkeeping must not undo an exchange action that already happened: log loudly instead
+  ok:$[not ()~key `.risk.onFill;
+    .[{[o;e;d;p] .risk.onFill[o`strategy;o`pair;e;o`side;d;p]; 1b};(owner;ex;delta;fillPrice);{[err] .risk.logRiskEvent[.z.p;`fillBookingFailed;`;`;`;(enlist `error)!enlist `$err;`halt;`critical]; 0b}];
+    0b];
+  if[ok;
+    coordinator.bookedFills[oid]:cumFilled;
+    / keep the routing status honest so the kill switch only cancels orders still working
+    newSt:$[st in `filled`partially_filled`cancelled`rejected`expired;st;`partially_filled];
+    update status:newSt from `.exchange.coordinator.orderRouting where orderId=oid];
+  ok
+ };
+
 / Cancel order
 / @param exchangeName symbol - Exchange name
 / @param orderId long - Order ID
 / @return dict - Cancellation response
-coordinator.cancelOrder:{[exchangeName;orderId]
+coordinator.cancelOrder:{[exchangeName;coid]
   / Validate exchange connection
   if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
 
-  / Delegate to exchange implementation
-  result:.exchange.cancelOrder[exchangeName;orderId];
+  / Delegate to exchange implementation, using the exchange's own ID when the order was
+  / routed by this coordinator (coid is the coordinator's ID in that case)
+  exId:$[coid in key coordinator.exchangeOrderIds;coordinator.exchangeOrderIds coid;coid];
+  result:.exchange.cancelOrder[exchangeName;exId];
 
   / Update routing status
-  if[orderId in key coordinator.orderRouting;
-    coordinator.orderRouting[orderId;`status]:`cancelled;
-  ];
+  update status:`cancelled from `.exchange.coordinator.orderRouting where orderId=coid;
 
   / Update health
   coordinator.updateHealth[exchangeName;1b];
@@ -303,7 +366,7 @@ coordinator.getBalance:{[exchangeName;currency]
 
     / Update cache using proper keyed table upsert
     balance[`lastUpdate]:.z.p;
-    coordinator.balances[cacheKey]:(balance`amount;balance`available;balance`reserved;balance`lastUpdate);
+    `.exchange.coordinator.balances upsert ([exchange:enlist exchangeName; currency:enlist currency] amount:enlist `float$balance`amount; available:enlist `float$balance`available; reserved:enlist `float$balance`reserved; lastUpdate:enlist balance`lastUpdate);
   ];
 
   balance
@@ -367,7 +430,7 @@ coordinator.getPosition:{[exchangeName;pair]
 
     / Update cache using proper keyed table upsert
     position[`lastUpdate]:.z.p;
-    coordinator.positions[cacheKey]:(position`quantity;position`avgPrice;position`unrealizedPnL;position`lastUpdate);
+    `.exchange.coordinator.positions upsert ([exchange:enlist exchangeName; pair:enlist pair] quantity:enlist `float$position`quantity; avgPrice:enlist `float$position`avgPrice; unrealizedPnL:enlist `float$position`unrealizedPnL; lastUpdate:enlist position`lastUpdate);
   ];
 
   position

@@ -30,7 +30,7 @@ activateEmergencyStop:{[r;user]
 
     / One (exchange;orderId;result) row per open order; result is 1b or `Error: ...
     attempts:raze {[ex]
-      openOrders:@[{[ex] exec orderId from .exchange.coordinator.orderRouting where exchange=ex,status=`open};ex;{[e] -1 "WARN: Failed to query open orders: ",e; `symbol$()}];
+      openOrders:@[{[ex] exec orderId from .exchange.coordinator.orderRouting where exchange=ex,status in `open`partially_filled};ex;{[e] -1 "WARN: Failed to query open orders: ",e; `symbol$()}];
       {[ex;oid]
         / Protected cancel: .[f;args;h] applies f to BOTH arguments (@[f;(ex;oid);h] passes one)
         result:.[{[e;o] .exchange.coordinator.cancelOrder[e;o]; 1b};(ex;oid);{[err] `$"Error: ",err}];

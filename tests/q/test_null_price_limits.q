@@ -27,6 +27,8 @@ test_nullprice_roundNotional_keeps_six_decimals:{
   .test.assertEqual["1.6 stays 1.6";1.6;.risk.roundNotional[1.6]];
   .test.assertEqual["rounds half up at the sixth decimal";1.234568;.risk.roundNotional[1.2345678]];
   .test.assertEqual["whole dollars are unchanged";250.0;.risk.roundNotional[250.0]];
+  .test.assertEqual["a notional too large to scale is returned as is, not nulled";2e13;.risk.roundNotional[2e13]];
+  .test.assertEqual["fixed-point long notionals survive";20000000000000.0;.risk.roundNotional[20000000000000j]];
  }
 
 test_nullprice_small_fills_accumulate:{

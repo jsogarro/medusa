@@ -188,10 +188,15 @@ onFill:{[strategy;sym;exchange;side;qty;price]
   signedQty:$[side=`buy;qty;neg qty];
   updatePosition[strategy;sym;signedQty];
   updateDailyVolume[strategy;qty];
-  updateExposure[exchange;sym;signedQty;price];
+  / A fill with no usable price cannot be valued: say so rather than make the notional null
+  $[isInvalidPrice[price];
+    logRiskEvent[.z.p;`fillPriceUnknown;strategy;sym;exchange;`qty`price!(qty;price);`reject;`critical];
+    updateExposure[exchange;sym;signedQty;price]];
+  updateConcentration[exchange;sym;qty;price];
+  updateCorrelationExposure[sym;qty;price];
 
   / Phase 3: Alpaca equity regulations (equity only)
-  if[.schema.isEquity[sym];
+  if[$[`schema in key `.;.schema.isEquity[sym];0b];
     / Record settlement (T+1)
     recordSettlement[.z.d;sym;side;qty;price];
 

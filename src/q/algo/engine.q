@@ -322,22 +322,16 @@ engine.submitChildOrder:{[aoid;orderType;price;quantity]
   / Generate childOrderId
   childOrderId:engine.nextChildOrderId[aoid];
 
-  / Risk check via .risk.validateOrder
-  riskResult:.risk.validateOrder[`algo; parentOrd`pair; parentOrd`exchange; parentOrd`side; quantity; price];
-  if[not riskResult 0;
+  / Submit order via coordinator as strategy `algo. The coordinator runs the pre-trade risk
+  / pipeline (.risk.validateOrder) and books fills against `algo, so there is one check, not two.
+  / A risk rejection comes back as the error text "Risk check failed: <reason>".
+  result:.[.exchange.coordinator.placeOrderAs;
+    (`algo; parentOrd`exchange; parentOrd`pair; orderType; parentOrd`side; price; quantity);
+    {[err] $[err like "Risk check failed*"; err; 'err]}];
+  if[10h=type result;
     / Risk check failed - log and skip this slice
-    -1 "  [ALGO] Risk check failed for child order ",string[childOrderId],": ",string riskResult 1;
+    -1 "  [ALGO] ",result," for child order ",string childOrderId;
     :`;  / Return null symbol
-  ];
-
-  / Submit order via coordinator
-  result:.exchange.coordinator.placeOrder[
-    parentOrd`exchange;
-    parentOrd`pair;
-    orderType;
-    parentOrd`side;
-    price;
-    quantity
   ];
 
   / Insert into childOrder table
