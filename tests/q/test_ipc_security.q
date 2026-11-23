@@ -131,3 +131,46 @@ test_ipc_compose_binds_q_ports_to_loopback:{
   .test.assert["the q ports are listed";0<count published];
   .test.assert["each is bound to 127.0.0.1";all {0<count ss[x;"\"127.0.0.1:"]} each published];
  }
+
+/ ---- arguments are checked recursively, not just the head ----
+rsNestedBad:(
+  ".u.upd[`trade;enlist system\"id\"]";
+  ".u.upd[`trade;enlist enlist system\"id\"]";
+  ".u.upd[`trade;enlist(.z.p;`binance;system\"id\")]";
+  ".u.upd[`trade;enlist(1;`$system\"id\")]";
+  ".u.upd[`trade;enlist(1;`$ enlist system\"id\")]";
+  ".u.upd[`trade;enlist(1;value\"1\")]";
+  ".u.upd[`trade;enlist(1;.u.subInfo)]";
+  ".u.upd[`trade;enlist(1;{system\"id\"}[])]");
+
+test_ipc_isSafeExpr_checks_nested_arguments:{
+  .test.assert["a call buried under enlist is refused";not .ipc.allowedMessage[rsNestedBad 0;.ipc.asyncAllow]];
+  .test.assert["every nested form is refused";not any {.ipc.allowedMessage[x;.ipc.asyncAllow]} each rsNestedBad];
+  p:parse rsNestedBad 0;
+  .test.assert["the unsafe arg is unsafe on its own";not .ipc.isSafeExpr p 2];
+  .test.assert["and an enlist of safe parts stays safe";.ipc.isSafeExpr parse "enlist(1;`a;.z.p)"];
+ }
+
+/ ---- websocket: refused for everything, never evaluated ----
+test_ipc_ws_never_evaluates_a_message:{
+  `rsWsProbe set 0;
+  `rsWsFn set {rsWsProbe+:1};
+  .ipc.syncAllow:.ipc.syncAllow,`rsWsFn;
+  .ipc.asyncAllow:.ipc.asyncAllow,`rsWsFn;
+  .z.ws["rsWsProbe:99"];
+  .test.assertEqual["a string message did not run";0;rsWsProbe];
+  .z.ws["system\"id\""];
+  .z.ws[(`rsWsFn;::)];
+  .test.assertEqual["even an allow-listed call is not run over a websocket";0;rsWsProbe];
+  .ipc.syncAllow:.ipc.syncAllow except `rsWsFn;
+  .ipc.asyncAllow:.ipc.asyncAllow except `rsWsFn;
+ }
+
+/ ---- init.q loads the lock-down, and loads it last ----
+test_ipc_init_loads_ipc_security_last:{
+  lines:read0 `:src/q/init.q;
+  loads:lines where {"\\l "~3#x} each lines;
+  .test.assert["init.q loads lib/ipc_security.q";any loads like "*lib/ipc_security.q*"];
+  .test.assertEqual["and it is the last module loaded, so nothing reinstalls .z handlers after it";"\\l lib/ipc_security.q";last loads];
+  .test.assert["and only once";1=sum loads like "*ipc_security*"];
+ }
