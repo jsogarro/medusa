@@ -10,8 +10,29 @@ logRiskEvent:{[time;eventType;strategy;sym;exchange;details;action;severity]
   );
  };
 
+/ Prices are 6-decimal fixed-point longs (the same scale as .qg.PRICE_PRECISION)
+priceScale:1000000;
+
+/ Reference price for a market order: the latest trade for exchange/sym from the
+/ tickerplant trade table, else the mid of the latest book. Returns a fixed-point long,
+/ or a null long when there is no usable price.
+/ ponytail: the latest row is taken as the latest in time (tables arrive in time order)
+/ and is not aged, so a quiet market can price against an old trade.
+referencePrice:{[ex;sy]
+  last0:{[tn;pc;ex;sy]
+    t:@[get;tn;{()}];
+    if[not 98h=type t;:0n];
+    if[not all (`exchange`sym,pc) in cols t;:0n];
+    v:(select from t where exchange=ex,sym=sy) pc;
+    last v where v>0};
+  px:last0[`trade;`price;ex;sy];
+  if[null px;px:last0[`orderbook;`mid;ex;sy]];
+  $[null px;0Nj;`long$floor 0.5+priceScale*px]
+ };
+
 / Pre-trade risk validation (run before every order submission)
 / Returns: (pass:boolean; reason:symbol)
+/ A null price is a market order and is checked at its reference price.
 validateOrder:{[strategy;sym;exchange;side;qty;price]
   / Log validation attempt
   if[`log in key `.;
@@ -19,6 +40,13 @@ validateOrder:{[strategy;sym;exchange;side;qty;price]
   ];
   isOpt:$[`schema in key `.; .schema.isOption[sym]; 0b];
   isEq:$[`schema in key `.; .schema.isEquity[sym]; 0b];
+
+  / Check 0: a market order is priced from the market, and refused when there is none
+  if[null price;
+    price:referencePrice[exchange;sym];
+    if[null price;
+      logRiskEvent[.z.p;`noReferencePriceBlock;strategy;sym;exchange;();`reject;`warning];
+      :(0b;`noReferencePrice)]];
 
   / Check 0a: a price the notional checks can use (before anything spends a rate-limit token)
   if[isInvalidPrice[price];

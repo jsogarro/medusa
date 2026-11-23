@@ -92,12 +92,13 @@ test_nullprice_concentration_still_passes_when_configured:{
 
 / ---- the pipeline rejects before spending a rate-limit token ----
 test_nullprice_validateOrder_rejects_unpriced_before_rate_limit:{
+  / a null price is a market order: with no reference price in the market data it is refused
   rsNpSetup[];
   .risk.initRateLimits[];
   before:.risk.globalRateLimits[`binance]`currentTokens;
   r:.risk.validateOrder[`stratNp;`BTCUSD;`binance;`buy;1.0;0n];
-  .test.assert["validateOrder rejects a null price";not r 0];
-  .test.assertEqual["reason";`invalidPrice;r 1];
+  .test.assert["validateOrder rejects a null price with no reference price";not r 0];
+  .test.assertEqual["reason";`noReferencePrice;r 1];
   .test.assertEqual["no rate-limit token was spent";before;.risk.globalRateLimits[`binance]`currentTokens];
   rsNpCleanup[];
  }

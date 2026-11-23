@@ -88,7 +88,7 @@ test_wiring_coordinator_rejects_everything_under_emergency_stop:{
 test_wiring_coordinator_rejects_unpriced_order:{
   rsWiringSetup[];
   r:@[.exchange.coordinator.placeOrder[`kraken;`BTCUSD;`market;`buy;0Nj;];.qg.toVolume[0.1];{x}];
-  .test.assert["a market order with no price is refused by risk";r~"Risk check failed: invalidPrice"];
+  .test.assert["a market order with no price and no reference price is refused by risk";r~"Risk check failed: noReferencePrice"];
   rsWiringCleanup[];
  }
 
