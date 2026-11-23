@@ -208,7 +208,7 @@ mm.generateQuote:{[midpoint; spreadBps; minSpreadBps; maxSpreadBps]
   if[midpoint <= 0.0; :`bidPrice`askPrice`spreadBps`midpoint!(0n;0n;0n;0n)];
 
   / Enforce spread bounds
-  boundedSpread: max[minBps; min[spreadBps; maxBps]];
+  boundedSpread: minBps | spreadBps & maxBps;
 
   / Convert bps to price delta (1 bps = 0.01%)
   halfSpread: midpoint * (boundedSpread % 10000.0) % 2.0;
@@ -254,8 +254,8 @@ mm.calculateOrderSizes:{[baseSize; position; maxPosition; skewFactor; minSize]
   askSize: baseSize * askSizeMultiplier;
 
   / Enforce minimum size
-  bidSize: max[minSz; bidSize];
-  askSize: max[minSz; askSize];
+  bidSize: minSz | bidSize;
+  askSize: minSz | askSize;
 
   `bidSize`askSize!(bidSize; askSize)
  }

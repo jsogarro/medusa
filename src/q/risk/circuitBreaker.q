@@ -88,7 +88,7 @@ triggerCircuitBreaker:{[strat]
   / Calculate pause duration with exponential backoff
   / Duration = min(basePauseDuration * 2^breachCount, maxPauseDuration)
   nBreaches:state`breachCount;
-  pauseDuration:min[config[`basePauseDuration] * `long$2 xexp nBreaches; config`maxPauseDuration];
+  pauseDuration:(config[`basePauseDuration] * `long$2 xexp nBreaches) & config`maxPauseDuration;
   resumeAt:.z.p + `long$pauseDuration * 1000000000; / convert seconds to nanoseconds
 
   / Update state (locals are named so they do not collide with the breachCount/pausedUntil columns)

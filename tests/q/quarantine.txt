@@ -5,8 +5,6 @@ tests/q/engine/test_integration.q  # load error: ../../../src/q/engine/types.q n
 tests/q/engine/test_loop.q  # load error: ../../../src/q/engine/types.q not found
 tests/q/engine/test_strategy.q  # load error: ../../../src/q/engine/types.q not found
 tests/q/exchange/test_coordinator.q  # load error: .exchange.registry
-tests/q/risk/test_circuitBreaker.q  # fails in isolation: RESULT loaderr=0 failed=3 passed=18
-tests/q/risk/test_correlationLimits.q  # fails in isolation: RESULT loaderr=0 failed=8 passed=0
 tests/q/risk/test_marketImpact.q  # fails in isolation: RESULT loaderr=0 failed=8 passed=0
 tests/q/risk/test_pnlAttribution.q  # fails in isolation: RESULT loaderr=0 failed=11 passed=19
 tests/q/risk/test_risk.q  # load error: src/q/risk/schema.q not found
@@ -44,3 +42,4 @@ tests/q/test_tca_full.q  # load error: ../src/q/test/test_framework.q not found
 tests/q/test_tca_integration.q  # load error: rank
 tests/q/test_validator.q  # load error: ../../src/q/config/validator.q not found
 tests/q/test_engine_loop.q  # runs 0 tests and its engine load redefines .conf, breaking test_config
+tests/q/risk/test_correlationLimits.q  # passes in isolation (18) but leaves correlation-group state that fails test_risk_validateOrder_pass

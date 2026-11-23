@@ -40,8 +40,8 @@ arb.detectDirectionalCross:{[buyOb;sellOb;buyExchange;sellExchange;pair]
   / Input validation
   if[0=count buyOb; :()];
   if[0=count sellOb; :()];
-  if[null buyOb; :()];
-  if[null sellOb; :()];
+  if[not 98h=type buyOb; :()];
+  if[not 98h=type sellOb; :()];
   if[not `price in cols buyOb; :()];
   if[not `volume in cols buyOb; :()];
   if[not `price in cols sellOb; :()];
@@ -54,7 +54,7 @@ arb.detectDirectionalCross:{[buyOb;sellOb;buyExchange;sellExchange;pair]
   / Check if there's any overlap
   if[0=count asks; :()];
   if[0=count bids; :()];
-  if[first asks`price >= first bids`price; :()];
+  if[(first asks`price) >= first bids`price; :()];
 
   / Initialize accumulators
   totalVolume:0.0;
@@ -71,7 +71,7 @@ arb.detectDirectionalCross:{[buyOb;sellOb;buyExchange;sellExchange;pair]
     bidPrice:bids[j;`price];
 
     / Volume at this level is min of available on both sides
-    levelVolume:min[askVolRemaining;bidVolRemaining];
+    levelVolume:askVolRemaining & bidVolRemaining;
 
     / Accumulate totals
     totalVolume+:levelVolume;
@@ -118,8 +118,8 @@ arb.detectCross:{[ob1;ob2;ex1;ex2;pair]
   cross2:arb.detectDirectionalCross[ob2;ob1;ex2;ex1;pair];
 
   / Return most profitable (or first found)
-  if[null cross1; :cross2];
-  if[null cross2; :cross1];
+  if[0=count cross1; :cross2];
+  if[0=count cross2; :cross1];
   $[cross1[`profit] > cross2[`profit]; cross1; cross2]
  };
 
@@ -151,7 +151,7 @@ arb.detectCrossesMany:{[orderbooks;pair]
     ];
 
     / Return cross if found
-    $[null crs; (); enlist crs]
+    $[0=count crs; (); enlist crs]
   }[orderbooks;pair] each crossPairs;
 
   / Filter out nulls and convert to table
@@ -192,7 +192,7 @@ arb.maxBuyVolume:{[balance;buyOb]
 
     / How much can we afford at this price level?
     affordableVolume:remainingBalance % askPrice;
-    levelVolume:min[askVol;affordableVolume];
+    levelVolume:askVol & affordableVolume;
 
     totalVolume+:levelVolume;
     remainingBalance-:levelVolume * askPrice;
@@ -210,7 +210,7 @@ arb.maxBuyVolume:{[balance;buyOb]
 / @param buyOb table - Buy orderbook
 / @return float - Max executable volume
 arb.getExecutableVolume:{[crs;buyBalance;sellBalance;buyOb]
-  if[null crs; :0.0];
+  if[0=count crs; :0.0];
 
   / Max we can buy given our balance and orderbook
   maxBuyable:arb.maxBuyVolume[buyBalance;buyOb];
@@ -219,7 +219,7 @@ arb.getExecutableVolume:{[crs;buyBalance;sellBalance;buyOb]
   maxSellable:sellBalance;
 
   / Executable volume is minimum of all constraints
-  min[crs`volume;maxBuyable;maxSellable]
+  crs[`volume] & maxBuyable & maxSellable
  };
 
 // ============================================================================

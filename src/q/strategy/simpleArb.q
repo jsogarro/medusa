@@ -310,7 +310,7 @@ simpleArb.evaluateAndExecute:{[state;opportunity]
   ];
 
   / Enforce max order size
-  volume:min[opportunity`volume; config`maxOrderSize];
+  volume:opportunity[`volume] & config`maxOrderSize;
 
   / Execute trade
   state:simpleArb.executeTrade[state;opportunity;volume];

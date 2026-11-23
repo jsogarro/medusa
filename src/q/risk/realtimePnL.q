@@ -96,11 +96,11 @@ calculateRealizedPnL:{[strat;sy;side;qty;price]
   avgEntry:pos`avgEntryPrice;
 
   / If opening position (same sign as side), no realized P&L
-  if[currentQty * $[side=`buy;1;-1] >= 0; :0.0];
+  if[(currentQty * $[side=`buy;1;-1]) >= 0; :0.0];
 
   / Closing or reducing position — calculate realized P&L
   / FIFO: realized on the quantity being closed
-  closedQty:min[qty; abs currentQty];
+  closedQty:qty & abs currentQty;
   exitPrice:price;
   entryPrice:avgEntry;
 
