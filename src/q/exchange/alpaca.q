@@ -120,10 +120,10 @@ alpaca.placeOrder:{[pair;orderType;side;price;quantity]
   oid:alpaca.genOrderId[];
 
   / Create order record
-  `orders insert (oid;pair;orderType;side;price;quantity;0j;`pending;.z.p);
+  `.exchange.alpaca.orders insert (oid;pair;orderType;side;price;quantity;0j;`pending;.z.p);
 
   / Update status to open (simulate immediate acceptance)
-  update status:`open from `orders where orderId=oid;
+  update status:`open from `.exchange.alpaca.orders where orderId=oid;
 
   / Log operation
   alpaca.logStub["placeOrder";`pair`orderType`side`price`quantity!(pair;orderType;side;price;quantity)];
@@ -137,24 +137,24 @@ alpaca.placeOrder:{[pair;orderType;side;price;quantity]
 / Cancel order (stub implementation)
 / @param orderId long - Order ID
 / @return dict - Cancellation response
-alpaca.cancelOrder:{[orderId]
+alpaca.cancelOrder:{[oid]
   / Check order exists
-  ord:first select from alpaca.orders where orderId=orderId;
+  ord:first select from alpaca.orders where orderId=oid;
   if[0 = count ord;
-    '"Order not found: ",string orderId];
+    '"Order not found: ",string oid];
 
   / Check order is cancellable
   if[not ord[`status] in `open`partially_filled;
     '"Cannot cancel order in status: ",string ord`status];
 
   / Update status
-  update status:`cancelled from `orders where orderId=orderId;
+  update status:`cancelled from `.exchange.alpaca.orders where orderId=oid;
 
   / Log operation
-  alpaca.logStub["cancelOrder";`orderId!orderId];
+  alpaca.logStub["cancelOrder";(enlist `orderId)!enlist oid];
 
   / Return response
-  `orderId`status!(orderId;`cancelled)
+  `orderId`status!(oid;`cancelled)
  };
 
 / Get balance (stub implementation)
@@ -170,7 +170,7 @@ alpaca.getBalance:{[currency]
   reserved:$[null reserved;0.0;reserved];
 
   / Log operation
-  alpaca.logStub["getBalance";`currency!currency];
+  alpaca.logStub["getBalance";(enlist `currency)!enlist currency];
 
   / Return balance
   `currency`amount`available`reserved!(currency;alpaca.cashBalance;alpaca.cashBalance-reserved;reserved)
@@ -185,7 +185,7 @@ alpaca.getOrderbook:{[pair]
     '"Alpaca only supports equity symbols"];
 
   / Log operation
-  alpaca.logStub["getOrderbook";`pair!pair];
+  alpaca.logStub["getOrderbook";(enlist `pair)!enlist pair];
 
   / Return stub orderbook (5 levels, mock data)
   midPrice:100.0;
@@ -202,12 +202,12 @@ alpaca.getOrderbook:{[pair]
 / Get open orders (stub implementation)
 / @param pair symbol - Trading pair
 / @return table - Open orders
-alpaca.getOpenOrders:{[pair]
+alpaca.getOpenOrders:{[pr]
   / Log operation
-  alpaca.logStub["getOpenOrders";`pair!pair];
+  alpaca.logStub["getOpenOrders";(enlist `pair)!enlist pr];
 
   / Return open orders for pair
-  select from alpaca.orders where pair=pair, status in `open`partially_filled
+  select from alpaca.orders where pair=pr, status in `open`partially_filled
  };
 
 / Get position (stub implementation)
@@ -215,7 +215,7 @@ alpaca.getOpenOrders:{[pair]
 / @return dict - Position dict with quantity, avgEntryPrice, etc.
 alpaca.getPosition:{[pair]
   / Log operation
-  alpaca.logStub["getPosition";`pair!pair];
+  alpaca.logStub["getPosition";(enlist `pair)!enlist pair];
 
   / Check if position exists
   if[not pair in key alpaca.positions;

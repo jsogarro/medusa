@@ -96,8 +96,8 @@ position.update:{[exchange;asset;side;price;volume;strategyId]
 / Get all positions for a strategy
 / @param strategyId symbol - strategy identifier
 / @return table - all positions for strategy
-position.getAll:{[strategyId]
-  select from position.cache where strategyId=strategyId
+position.getAll:{[sid]
+  select from position.cache where strategyId=sid
  }
 
 / Refresh cache from database
