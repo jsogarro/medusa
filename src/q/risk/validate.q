@@ -13,6 +13,10 @@ logRiskEvent:{[time;eventType;strategy;sym;exchange;details;action;severity]
 / Prices are 6-decimal fixed-point longs (the same scale as .qg.PRICE_PRECISION)
 priceScale:1000000;
 
+/ Risk notionals are quantity x price with both as fixed-point longs, so a USD amount in
+/ notional units (portfolio value, P&L) is USD x priceScale x priceScale
+notionalScale:priceScale*priceScale;
+
 / Reference price for a market order: the latest trade for exchange/sym from the
 / tickerplant trade table, else the mid of the latest book. Returns a fixed-point long,
 / or a null long when there is no usable price.

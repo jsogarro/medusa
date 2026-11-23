@@ -101,6 +101,7 @@ coordinator.init:{[]
   / Clear all state
   coordinator.connections::0#coordinator.connections;
   coordinator.balances::0#coordinator.balances;
+  coordinator.holdings::0#coordinator.holdings;
   coordinator.positions::0#coordinator.positions;
   coordinator.orderRouting::0#coordinator.orderRouting;
   coordinator.orderOwners::0#coordinator.orderOwners;
@@ -169,6 +170,7 @@ coordinator.disconnect:{[exchangeName]
 
   / Clear cached data for this exchange
   coordinator.balances::delete from coordinator.balances where exchange=exchangeName;
+  coordinator.holdings::delete from coordinator.holdings where exchange=exchangeName;
   coordinator.positions::delete from coordinator.positions where exchange=exchangeName;
 
   / Log disconnection
@@ -355,7 +357,7 @@ coordinator.getBalance:{[exchangeName;currency]
   ];
 
   / Cache miss or stale - query exchange
-  balance:@[.exchange.getBalance;(exchangeName;currency);{
+  balance:.[.exchange.getBalance;(exchangeName;currency);{
     -1 "  Error getting balance: ",x;
     coordinator.updateHealth[exchangeName;0b];
     `amount`available`reserved`error!(0.0;0.0;0.0;x)
@@ -366,11 +368,40 @@ coordinator.getBalance:{[exchangeName;currency]
     coordinator.updateHealth[exchangeName;1b];
 
     / Update cache using proper keyed table upsert
+    / (an exchange may report the total as `total rather than `amount)
     balance[`lastUpdate]:.z.p;
-    `.exchange.coordinator.balances upsert ([exchange:enlist exchangeName; currency:enlist currency] amount:enlist `float$balance`amount; available:enlist `float$balance`available; reserved:enlist `float$balance`reserved; lastUpdate:enlist balance`lastUpdate);
+    amt:`float$$[`amount in key balance;balance`amount;balance`total];
+    `.exchange.coordinator.balances upsert ([exchange:enlist exchangeName; currency:enlist currency] amount:enlist amt; available:enlist `float$balance`available; reserved:enlist `float$balance`reserved; lastUpdate:enlist balance`lastUpdate);
+    coordinator.publishPortfolioValue[exchangeName;currency;amt];
   ];
 
   balance
+ };
+
+/ USD value of every balance last fetched, kept apart from the balance cache because an
+/ order placement clears that cache. null usd = held but not valued.
+coordinator.holdings:([exchange:`symbol$(); currency:`symbol$()] usd:`float$());
+
+/ Record the USD value of a freshly fetched balance and publish the portfolio value to
+/ the risk module. Dollar balances count at par, other currencies at the reference price
+/ of <currency>USD on that exchange. The value is published only when every connected
+/ exchange has reported and every holding is valued; otherwise the last published value
+/ stands (unset = unknown, so the concentration checks keep refusing orders).
+/ Counts only the currencies the coordinator has fetched; the balance poller must fetch
+/ each currency that is held.
+/// ponytail: no re-valuation between fetches; a price move shows at the next fetch.
+coordinator.publishPortfolioValue:{[exchangeName;currency;amt]
+  if[()~key `.risk.updatePortfolioValue; :(::)];
+  px:$[currency in `USD`USDT;1.0;0f=amt;0.0;.risk.referencePrice[exchangeName;`$string[currency],"USD"]%.risk.priceScale];
+  usd:$[null px;0n;amt*px];
+  `.exchange.coordinator.holdings upsert ([exchange:enlist exchangeName; currency:enlist currency] usd:enlist usd);
+  conn:exec exchange from coordinator.connections where connected;
+  h:select from coordinator.holdings where exchange in conn;
+  if[(count conn)>count distinct exec exchange from h; :(::)];
+  if[any null exec usd from h;
+    .risk.logRiskEvent[.z.p;`portfolioValueUnpriced;`;`;exchangeName;(enlist `currency)!enlist currency;`warn;`warning];
+    :(::)];
+  .risk.updatePortfolioValue[.risk.notionalScale*sum exec usd from h]
  };
 
 / Get all balances for exchange
@@ -390,8 +421,10 @@ coordinator.getAllBalances:{[exchangeName]
 / @param currency symbol - Currency code
 / @return dict - Updated balance
 coordinator.refreshBalance:{[exchangeName;currency]
-  / Force cache refresh by deleting entry
-  coordinator.balances::delete from coordinator.balances where exchange=exchangeName, currency=currency;
+  / Force cache refresh by deleting this entry only (the parameter must not be named
+  / like the column: a where-clause on currency=currency matches every row)
+  cur:currency;
+  coordinator.balances::delete from coordinator.balances where exchange=exchangeName, currency=cur;
 
   / Fetch fresh balance
   coordinator.getBalance[exchangeName;currency]
