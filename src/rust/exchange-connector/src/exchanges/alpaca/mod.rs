@@ -11,7 +11,7 @@ pub mod bridge;
 pub mod types;
 pub mod ws;
 
-use crate::client::{ExchangeClient, ExchangeError};
+use crate::client::{open_rows, parsed_orders, ExchangeClient, ExchangeError, OpenRow};
 use crate::rate_limiter::RateLimiter;
 use crate::types::{Balance, Order, OrderBook, OrderStatus, OrderType, PriceLevel, Side};
 use async_trait::async_trait;
@@ -471,23 +471,7 @@ impl ExchangeClient for AlpacaClient {
     }
 
     async fn get_open_orders(&self, pair: Option<&str>) -> Result<Vec<Order>, ExchangeError> {
-        let alpaca_orders = self.list_orders("open").await?;
-
-        // Filter by pair if specified
-        let filtered_orders: Vec<_> = if let Some(symbol) = pair {
-            alpaca_orders
-                .into_iter()
-                .filter(|o| o.symbol.eq_ignore_ascii_case(symbol))
-                .collect()
-        } else {
-            alpaca_orders
-        };
-
-        // Convert to common Order type
-        filtered_orders
-            .into_iter()
-            .map(|o| self.convert_order(o))
-            .collect()
+        Ok(parsed_orders("alpaca", self.fetch_open_rows(pair).await?))
     }
 
     async fn get_order(&self, order_id: &str) -> Result<Order, ExchangeError> {
@@ -507,14 +491,13 @@ impl ExchangeClient for AlpacaClient {
     }
 
     async fn cancel_all_orders(&self, pair: Option<&str>) -> Result<u32, ExchangeError> {
-        let open_orders = self.get_open_orders(pair).await?;
+        // Ids come from the raw rows so an order we cannot parse is still cancelled.
+        let open_orders = self.fetch_open_rows(pair).await?;
         let mut cancelled_count = 0u32;
 
-        for order in open_orders {
-            if let Some(id) = order.id {
-                if self.cancel_order(&id).await.is_ok() {
-                    cancelled_count += 1;
-                }
+        for row in open_orders {
+            if self.cancel_order(&row.id).await.is_ok() {
+                cancelled_count += 1;
             }
         }
 
@@ -523,6 +506,35 @@ impl ExchangeClient for AlpacaClient {
 }
 
 impl AlpacaClient {
+    async fn fetch_open_rows(&self, pair: Option<&str>) -> Result<Vec<OpenRow>, ExchangeError> {
+        let json = self.get("/v2/orders?status=open").await?;
+        self.parse_open_rows(json, pair)
+    }
+
+    /// Rows for a `status=open` listing, optionally filtered to one symbol.
+    /// Id and symbol are read from the raw JSON so an unparseable order can
+    /// still be cancelled.
+    fn parse_open_rows(
+        &self,
+        json: Value,
+        pair: Option<&str>,
+    ) -> Result<Vec<OpenRow>, ExchangeError> {
+        let Value::Array(values) = json else {
+            return Err(ExchangeError::Other("Expected an array of orders".into()));
+        };
+        let mut rows = open_rows(values, "id", "symbol", |v| {
+            self.convert_order(serde_json::from_value(v)?)
+        });
+        if let Some(symbol) = pair {
+            rows.retain(|r| {
+                r.symbol
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(symbol))
+            });
+        }
+        Ok(rows)
+    }
+
     /// Build the `POST /v2/orders` body.
     fn build_order_request(order: &Order) -> Result<OrderRequest, ExchangeError> {
         Ok(OrderRequest {
@@ -556,7 +568,9 @@ impl AlpacaClient {
     fn convert_order(&self, alpaca_order: types::Order) -> Result<Order, ExchangeError> {
         let status = match alpaca_order.status.as_str() {
             "accepted" | "new" => OrderStatus::Open,
-            "pending_new" => OrderStatus::Pending,
+            "pending_new" | "held" => OrderStatus::Pending,
+            // Still resting while the cancel or replace is in flight.
+            "pending_cancel" | "pending_replace" => OrderStatus::Open,
             "partially_filled" => OrderStatus::PartiallyFilled,
             "filled" => OrderStatus::Filled,
             "canceled" => OrderStatus::Cancelled,
@@ -676,14 +690,61 @@ mod tests {
         assert_eq!(ok.side, Side::Sell);
 
         assert!(client
-            .convert_order(alpaca_order("pending_cancel", "buy", "market"))
+            .convert_order(alpaca_order("mystery", "buy", "market"))
             .is_err());
 
         assert!(client
             .convert_order(alpaca_order("new", "short", "limit"))
             .is_err());
         assert!(client
-            .convert_order(alpaca_order("new", "buy", "stop_limit"))
+            .convert_order(alpaca_order("new", "buy", "iceberg"))
             .is_err());
+    }
+
+    #[test]
+    fn resting_statuses_and_conditional_types_are_modelled() {
+        let client = AlpacaClient::new("k".into(), "s".into(), true);
+        for (raw, want) in [
+            ("accepted", OrderStatus::Open),
+            ("held", OrderStatus::Pending),
+            ("pending_new", OrderStatus::Pending),
+            ("pending_cancel", OrderStatus::Open),
+            ("pending_replace", OrderStatus::Open),
+        ] {
+            let o = client
+                .convert_order(alpaca_order(raw, "buy", "limit"))
+                .unwrap();
+            assert_eq!(o.status, want, "{raw}");
+        }
+        for (raw, want) in [
+            ("stop", OrderType::StopLoss),
+            ("stop_limit", OrderType::StopLossLimit),
+            ("trailing_stop", OrderType::TrailingStop),
+        ] {
+            let o = client
+                .convert_order(alpaca_order("new", "sell", raw))
+                .unwrap();
+            assert_eq!(o.order_type, want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn one_unparseable_open_order_does_not_hide_the_others() {
+        let client = AlpacaClient::new("k".into(), "s".into(), true);
+        let raw = |id: &str, status: &str| {
+            serde_json::json!({
+                "id": id, "client_order_id": "c", "created_at": "2026-01-15T10:30:00Z",
+                "asset_id": "a", "symbol": "AAPL", "asset_class": "us_equity", "qty": "1",
+                "filled_qty": "0", "type": "limit", "side": "buy", "time_in_force": "day",
+                "status": status, "extended_hours": false
+            })
+        };
+        let body = serde_json::json!([raw("o1", "new"), raw("o2", "mystery"), {"id": "o3"}]);
+        let rows = client.parse_open_rows(body, None).unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["o1", "o2", "o3"]);
+        let parsed = crate::client::parsed_orders("alpaca", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("o1"));
     }
 }

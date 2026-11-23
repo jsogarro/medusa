@@ -3,7 +3,8 @@
 //! REST API documentation: https://www.bitstamp.net/api/
 
 use crate::client::{
-    http_client, ExchangeClient, ExchangeError, MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
+    http_client, open_rows, parsed_orders, ExchangeClient, ExchangeError, MAX_PRICE, MAX_QUANTITY,
+    MIN_POSITIVE,
 };
 use crate::rate_limiter::RateLimiter;
 use crate::types::{Balance, Order, OrderBook, OrderStatus, OrderType, PriceLevel, Side};
@@ -153,6 +154,18 @@ impl BitstampClient {
             created_at,
             updated_at: created_at,
         })
+    }
+
+    /// Parse an `open_orders` body into rows; ids are read without a full
+    /// parse so one bad order does not hide the rest.
+    fn parse_open_rows(
+        body: &str,
+        pair: Option<&str>,
+    ) -> Result<Vec<crate::client::OpenRow>, ExchangeError> {
+        let values: Vec<serde_json::Value> = serde_json::from_str(body)?;
+        Ok(open_rows(values, "id", "currency_pair", |v| {
+            Self::open_order_from(serde_json::from_value(v)?, pair)
+        }))
     }
 
     /// Get current nonce with microsecond precision and uniqueness guarantee
@@ -428,14 +441,10 @@ impl ExchangeClient for BitstampClient {
         }
 
         let body = response.text().await?;
-        let data: Vec<BitstampOrderResponse> = serde_json::from_str(&body)?;
-
-        let orders = data
-            .into_iter()
-            .map(|o| Self::open_order_from(o, pair))
-            .collect::<Result<Vec<_>, ExchangeError>>()?;
-
-        Ok(orders)
+        Ok(parsed_orders(
+            "bitstamp",
+            Self::parse_open_rows(&body, pair)?,
+        ))
     }
 
     async fn get_order(&self, order_id: &str) -> Result<Order, ExchangeError> {
@@ -631,6 +640,19 @@ mod tests {
             "id": "1", "type": side, "price": "50000", "amount": "1"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn one_unparseable_open_order_does_not_hide_the_others() {
+        let body = r#"[
+            {"id":"1","type":"0","price":"5","amount":"1"},
+            {"id":"2","type":"9","price":"5","amount":"1"}
+        ]"#;
+        let rows = BitstampClient::parse_open_rows(body, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        let parsed = crate::client::parsed_orders("bitstamp", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("1"));
     }
 
     #[test]

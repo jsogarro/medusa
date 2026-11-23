@@ -3,8 +3,8 @@
 //! REST API documentation: https://binance-docs.github.io/apidocs/spot/en/
 
 use crate::client::{
-    http_client, parse_order_type, parse_side, unknown_status, ExchangeClient, ExchangeError,
-    MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
+    http_client, open_rows, parse_order_type, parse_side, parsed_orders, unknown_status,
+    ExchangeClient, ExchangeError, OpenRow, MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
 };
 use crate::rate_limiter::RateLimiter;
 use crate::types::{Balance, Order, OrderBook, OrderStatus, OrderType, PriceLevel, Side};
@@ -106,6 +106,9 @@ impl BinanceClient {
         let status = match o.status.as_str() {
             "NEW" => OrderStatus::Open,
             "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
+            "PENDING_NEW" => OrderStatus::Pending,
+            // Still resting while the cancel is in flight.
+            "PENDING_CANCEL" => OrderStatus::Open,
             other => return Err(unknown_status(other)),
         };
 
@@ -125,6 +128,59 @@ impl BinanceClient {
             updated_at: DateTime::from_timestamp_millis(o.update_time as i64)
                 .unwrap_or_else(Utc::now),
         })
+    }
+
+    /// Parse an `openOrders` body into rows. Id and symbol are read from the
+    /// raw JSON so an order we cannot parse can still be cancelled.
+    fn parse_open_rows(body: &str) -> Result<Vec<OpenRow>, ExchangeError> {
+        let values: Vec<serde_json::Value> = serde_json::from_str(body)?;
+        Ok(open_rows(values, "orderId", "symbol", |v| {
+            Self::open_order_from(serde_json::from_value(v)?)
+        }))
+    }
+
+    /// Fetch every resting order, parseable or not.
+    async fn fetch_open_rows(&self, pair: Option<&str>) -> Result<Vec<OpenRow>, ExchangeError> {
+        if !self.has_credentials() {
+            return Err(ExchangeError::Authentication(
+                "API credentials not configured".into(),
+            ));
+        }
+
+        let url = format!("{}/api/v3/openOrders", BASE_URL);
+        let timestamp = Self::get_timestamp_ms();
+
+        let mut query_params = vec![("timestamp", timestamp.to_string())];
+        if let Some(p) = pair {
+            query_params.push(("symbol", Self::normalize_pair(p)));
+        }
+
+        let query_string = query_params
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<_>>()
+            .join("&");
+        let signature = self.generate_signature(&query_string);
+        query_params.push(("signature", signature));
+
+        trace!("Fetching Binance open orders");
+        self.rate_limiter.acquire(Some("/openOrders"), 1).await;
+
+        let response = self
+            .client
+            .get(&url)
+            .header("X-MBX-APIKEY", &self.api_key)
+            .query(&query_params)
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await?;
+            return Err(Self::parse_error(status.as_u16(), &body));
+        }
+
+        Self::parse_open_rows(&response.text().await?)
     }
 
     /// Build the unsigned `POST /api/v3/order` parameters.
@@ -473,69 +529,17 @@ impl ExchangeClient for BinanceClient {
     }
 
     async fn get_open_orders(&self, pair: Option<&str>) -> Result<Vec<Order>, ExchangeError> {
-        if !self.has_credentials() {
-            return Err(ExchangeError::Authentication(
-                "API credentials not configured".into(),
-            ));
-        }
-
-        let url = format!("{}/api/v3/openOrders", BASE_URL);
-        let timestamp = Self::get_timestamp_ms();
-
-        let mut query_params = vec![("timestamp", timestamp.to_string())];
-        if let Some(p) = pair {
-            query_params.push(("symbol", Self::normalize_pair(p)));
-        }
-
-        let query_string = query_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
-        let signature = self.generate_signature(&query_string);
-        query_params.push(("signature", signature));
-
-        trace!("Fetching Binance open orders");
-        self.rate_limiter.acquire(Some("/openOrders"), 1).await;
-
-        let response = self
-            .client
-            .get(&url)
-            .header("X-MBX-APIKEY", &self.api_key)
-            .query(&query_params)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
-        let data: Vec<BinanceOrder> = serde_json::from_str(&body)?;
-
-        let orders = data
-            .into_iter()
-            .map(Self::open_order_from)
-            .collect::<Result<Vec<_>, ExchangeError>>()?;
-
-        Ok(orders)
+        Ok(parsed_orders("binance", self.fetch_open_rows(pair).await?))
     }
 
     async fn get_order(&self, order_id: &str) -> Result<Order, ExchangeError> {
-        if !self.has_credentials() {
-            return Err(ExchangeError::Authentication(
-                "API credentials not configured".into(),
-            ));
-        }
-
         // Binance requires symbol for querying orders, so we search through open orders
-        let orders = self.get_open_orders(None).await?;
-        orders
+        self.fetch_open_rows(None)
+            .await?
             .into_iter()
-            .find(|o| o.id.as_ref() == Some(&order_id.to_string()))
-            .ok_or_else(|| ExchangeError::OrderNotFound(order_id.to_string()))
+            .find(|r| r.id == order_id)
+            .map(|r| r.parsed)
+            .unwrap_or_else(|| Err(ExchangeError::OrderNotFound(order_id.to_string())))
     }
 
     async fn place_order(&self, order: &Order) -> Result<String, ExchangeError> {
@@ -594,15 +598,41 @@ impl ExchangeClient for BinanceClient {
         }
 
         // First, find the order to get its symbol
-        let orders = self.get_open_orders(None).await?;
-        let order = orders
-            .iter()
-            .find(|o| o.id.as_ref() == Some(&order_id.to_string()))
+        let rows = self.fetch_open_rows(None).await?;
+        let symbol = rows
+            .into_iter()
+            .find(|r| r.id == order_id)
+            .and_then(|r| r.symbol)
             .ok_or_else(|| ExchangeError::OrderNotFound(order_id.to_string()))?;
+        self.cancel_symbol_order(&symbol, order_id).await
+    }
 
+    async fn cancel_all_orders(&self, pair: Option<&str>) -> Result<u32, ExchangeError> {
+        if !self.has_credentials() {
+            return Err(ExchangeError::Authentication(
+                "API credentials not configured".into(),
+            ));
+        }
+
+        // Binance supports bulk cancel per symbol, but we'll cancel one by one for consistency.
+        // Ids and symbols come from the raw rows so an order we cannot parse is still cancelled.
+        let rows = self.fetch_open_rows(pair).await?;
+        let mut count = 0;
+        for row in rows {
+            let Some(symbol) = row.symbol else { continue };
+            if self.cancel_symbol_order(&symbol, &row.id).await.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+}
+
+impl BinanceClient {
+    async fn cancel_symbol_order(&self, symbol: &str, order_id: &str) -> Result<(), ExchangeError> {
         let url = format!("{}/api/v3/order", BASE_URL);
         let timestamp = Self::get_timestamp_ms();
-        let symbol = Self::normalize_pair(&order.pair);
+        let symbol = symbol.to_string();
 
         let params = vec![
             ("symbol", symbol),
@@ -636,28 +666,6 @@ impl ExchangeClient for BinanceClient {
         }
 
         Ok(())
-    }
-
-    async fn cancel_all_orders(&self, pair: Option<&str>) -> Result<u32, ExchangeError> {
-        if !self.has_credentials() {
-            return Err(ExchangeError::Authentication(
-                "API credentials not configured".into(),
-            ));
-        }
-
-        // Binance supports bulk cancel per symbol, but we'll cancel one by one for consistency
-        let orders = self.get_open_orders(pair).await?;
-        let mut count = 0;
-
-        for order in orders {
-            if let Some(order_id) = order.id {
-                if self.cancel_order(&order_id).await.is_ok() {
-                    count += 1;
-                }
-            }
-        }
-
-        Ok(count)
     }
 }
 
@@ -1061,7 +1069,11 @@ mod tests {
         let ok = BinanceClient::open_order_from(open_row("SELL", "MARKET")).unwrap();
         assert_eq!((ok.side, ok.order_type), (Side::Sell, OrderType::Market));
         assert!(BinanceClient::open_order_from(open_row("SHORT", "LIMIT")).is_err());
-        assert!(BinanceClient::open_order_from(open_row("BUY", "STOP_LOSS_LIMIT")).is_err());
+        assert!(BinanceClient::open_order_from(open_row("BUY", "ICEBERG")).is_err());
+        let stop = BinanceClient::open_order_from(open_row("BUY", "STOP_LOSS_LIMIT")).unwrap();
+        assert_eq!(stop.order_type, OrderType::StopLossLimit);
+        let maker = BinanceClient::open_order_from(open_row("BUY", "LIMIT_MAKER")).unwrap();
+        assert_eq!(maker.order_type, OrderType::Limit);
     }
 
     #[test]
@@ -1076,5 +1088,37 @@ mod tests {
         assert!(
             BinanceClient::open_order_from(open_row_with_status("BUY", "LIMIT", "FILLED")).is_err()
         );
+    }
+
+    #[test]
+    fn resting_pending_statuses_are_modelled() {
+        for (raw, want) in [
+            ("PENDING_NEW", OrderStatus::Pending),
+            ("PENDING_CANCEL", OrderStatus::Open),
+        ] {
+            let o =
+                BinanceClient::open_order_from(open_row_with_status("BUY", "LIMIT", raw)).unwrap();
+            assert_eq!(o.status, want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn one_unparseable_open_order_does_not_hide_the_others() {
+        let body = r#"[
+            {"orderId":1,"symbol":"BTCUSDT","status":"NEW","side":"BUY","type":"LIMIT",
+             "price":"1","origQty":"1","executedQty":"0","time":1,"updateTime":1},
+            {"orderId":2,"symbol":"ETHUSDT","status":"WEIRD","side":"BUY","type":"LIMIT",
+             "price":"1","origQty":"1","executedQty":"0","time":1,"updateTime":1},
+            {"orderId":3,"symbol":"SOLUSDT"}
+        ]"#;
+        let rows = BinanceClient::parse_open_rows(body).unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.symbol.as_deref().unwrap()))
+            .collect();
+        assert_eq!(ids, [("1", "BTCUSDT"), ("2", "ETHUSDT"), ("3", "SOLUSDT")]);
+        let parsed = crate::client::parsed_orders("binance", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("1"));
     }
 }

@@ -40,16 +40,75 @@ pub(crate) fn parse_side(s: &str) -> Result<Side, ExchangeError> {
     }
 }
 
-/// Parse a venue's order type string (case-insensitive); unsupported types
-/// are an error rather than being reported as limit orders.
+/// Parse a venue's order type string (case-insensitive, `-` and `_` alike).
+/// Conditional types venues report for resting orders are modelled; anything
+/// else is an error rather than being reported as a limit order.
 pub(crate) fn parse_order_type(s: &str) -> Result<OrderType, ExchangeError> {
-    match s.to_ascii_lowercase().as_str() {
-        "limit" => Ok(OrderType::Limit),
+    match s.to_ascii_lowercase().replace('-', "_").as_str() {
+        "limit" | "limit_maker" => Ok(OrderType::Limit),
         "market" => Ok(OrderType::Market),
+        "stop" | "stop_loss" => Ok(OrderType::StopLoss),
+        "stop_limit" | "stop_loss_limit" => Ok(OrderType::StopLossLimit),
+        "take_profit" => Ok(OrderType::TakeProfit),
+        "take_profit_limit" => Ok(OrderType::TakeProfitLimit),
+        "trailing_stop" => Ok(OrderType::TrailingStop),
         _ => Err(ExchangeError::Other(format!(
             "Unrecognized order type '{s}'"
         ))),
     }
+}
+
+/// One resting order as listed by a venue: its id and symbol are read without
+/// a full parse, so it can be cancelled even when `parsed` is an error.
+pub(crate) struct OpenRow {
+    pub id: String,
+    pub symbol: Option<String>,
+    pub parsed: Result<Order, ExchangeError>,
+}
+
+/// Build rows from raw JSON entries. A row whose id cannot be read cannot be
+/// cancelled by anyone, so it is logged and dropped.
+pub(crate) fn open_rows(
+    values: Vec<serde_json::Value>,
+    id_key: &str,
+    symbol_key: &str,
+    parse: impl Fn(serde_json::Value) -> Result<Order, ExchangeError>,
+) -> Vec<OpenRow> {
+    let text = |v: &serde_json::Value, k: &str| match v.get(k)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    values
+        .into_iter()
+        .filter_map(|v| {
+            let Some(id) = text(&v, id_key) else {
+                tracing::error!("open order without a readable '{id_key}' dropped: {v}");
+                return None;
+            };
+            let symbol = text(&v, symbol_key);
+            Some(OpenRow {
+                id,
+                symbol,
+                parsed: parse(v),
+            })
+        })
+        .collect()
+}
+
+/// The parseable orders of `rows`. Each unparseable one is logged at error
+/// level (id and reason) rather than failing the whole listing, which would
+/// leave `cancel_all_orders` unable to see the other resting orders.
+pub(crate) fn parsed_orders(venue: &str, rows: Vec<OpenRow>) -> Vec<Order> {
+    rows.into_iter()
+        .filter_map(|r| match r.parsed {
+            Ok(o) => Some(o),
+            Err(e) => {
+                tracing::error!("{venue} open order {} could not be parsed: {e}", r.id);
+                None
+            }
+        })
+        .collect()
 }
 
 /// A venue order status we do not recognise is an error, never a guess.
@@ -193,8 +252,82 @@ pub(crate) mod tests {
         assert_eq!(parse_order_type("MARKET").unwrap(), OrderType::Market);
         for bad in ["", "short", "0", "BUY ", "stop_limit", "stop"] {
             assert!(parse_side(bad).is_err(), "side {bad:?}");
+        }
+        for bad in ["", "short", "0", "BUY ", "iceberg", "settle-position"] {
             assert!(parse_order_type(bad).is_err(), "type {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_order_type_models_resting_conditional_orders() {
+        use OrderType::*;
+        for (raw, want) in [
+            ("LIMIT_MAKER", Limit),
+            ("STOP_LOSS", StopLoss),
+            ("stop-loss", StopLoss),
+            ("stop", StopLoss),
+            ("STOP_LOSS_LIMIT", StopLossLimit),
+            ("stop-loss-limit", StopLossLimit),
+            ("stop_limit", StopLossLimit),
+            ("TAKE_PROFIT", TakeProfit),
+            ("take-profit", TakeProfit),
+            ("TAKE_PROFIT_LIMIT", TakeProfitLimit),
+            ("take-profit-limit", TakeProfitLimit),
+            ("trailing_stop", TrailingStop),
+            ("trailing-stop", TrailingStop),
+        ] {
+            assert_eq!(parse_order_type(raw).unwrap(), want, "{raw}");
+        }
+    }
+
+    fn row(id: &str, ok: bool) -> OpenRow {
+        OpenRow {
+            id: id.into(),
+            symbol: None,
+            parsed: if ok {
+                Ok(Order {
+                    id: Some(id.into()),
+                    ..sample_order()
+                })
+            } else {
+                Err(unknown_status("weird"))
+            },
+        }
+    }
+
+    #[test]
+    fn parsed_orders_keeps_parseable_rows_and_drops_unparseable_ones() {
+        let rows = vec![row("1", true), row("2", false), row("3", true)];
+        let ids: Vec<_> = parsed_orders("test", rows)
+            .into_iter()
+            .filter_map(|o| o.id)
+            .collect();
+        assert_eq!(ids, ["1", "3"]);
+    }
+
+    #[test]
+    fn open_rows_reads_ids_without_a_full_parse() {
+        let vals = vec![
+            serde_json::json!({"orderId": 1, "symbol": "BTCUSDT", "status": "NEW"}),
+            serde_json::json!({"orderId": "x2", "symbol": "ETHUSDT"}),
+            serde_json::json!({"nothing": true}),
+        ];
+        let rows = open_rows(vals, "orderId", "symbol", |v| {
+            if v.get("status").is_some() {
+                Ok(sample_order())
+            } else {
+                Err(unknown_status("?"))
+            }
+        });
+        // The row with no readable id cannot be cancelled by anyone; dropped.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].id.as_str(), rows[0].symbol.as_deref()),
+            ("1", Some("BTCUSDT"))
+        );
+        assert!(rows[0].parsed.is_ok());
+        assert_eq!(rows[1].id, "x2");
+        assert!(rows[1].parsed.is_err());
     }
 
     pub(crate) fn sample_order() -> Order {

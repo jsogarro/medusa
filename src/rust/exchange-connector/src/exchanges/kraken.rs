@@ -3,8 +3,8 @@
 //! REST API documentation: https://docs.kraken.com/rest/
 
 use crate::client::{
-    http_client, parse_order_type, parse_side, unknown_status, ExchangeClient, ExchangeError,
-    MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
+    http_client, open_rows, parse_order_type, parse_side, parsed_orders, unknown_status,
+    ExchangeClient, ExchangeError, OpenRow, MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
 };
 use crate::rate_limiter::RateLimiter;
 use crate::types::{Balance, Order, OrderBook, OrderStatus, OrderType, PriceLevel, Side};
@@ -125,6 +125,68 @@ impl KrakenClient {
             created_at: DateTime::from_timestamp(info.opentm as i64, 0).unwrap_or_else(Utc::now),
             updated_at: Utc::now(),
         })
+    }
+
+    /// Parse an `OpenOrders` body into rows. The txid is the map key, so it is
+    /// readable even when the order itself cannot be parsed.
+    fn parse_open_rows(body: &str) -> Result<Vec<OpenRow>, ExchangeError> {
+        let data: KrakenResponse<KrakenOpenOrders> = serde_json::from_str(body)?;
+        if !data.error.is_empty() {
+            return Err(ExchangeError::Other(format!(
+                "Kraken API error: {}",
+                data.error.join(", ")
+            )));
+        }
+        let result = data
+            .result
+            .ok_or_else(|| ExchangeError::Other("Missing result in Kraken response".into()))?;
+        let values = result
+            .open
+            .into_iter()
+            .map(|(txid, mut v)| {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("txid".into(), txid.into());
+                }
+                v
+            })
+            .collect();
+        Ok(open_rows(values, "txid", "txid", |v| {
+            let id = v["txid"].as_str().unwrap_or_default().to_string();
+            let info: KrakenOrderInfo = serde_json::from_value(v)?;
+            Self::open_order_from(id, info)
+        }))
+    }
+
+    /// Fetch every resting order, parseable or not.
+    async fn fetch_open_rows(&self) -> Result<Vec<OpenRow>, ExchangeError> {
+        let path = "/0/private/OpenOrders";
+        let url = format!("{}{}", BASE_URL, path);
+        // Wait for the limiter before minting the nonce that gets signed.
+        self.rate_limiter.acquire(Some("/OpenOrders"), 1).await;
+        let nonce = Self::get_nonce();
+        let postdata = format!("nonce={}", nonce);
+
+        let signature = self.generate_signature(path, nonce, &postdata)?;
+
+        trace!("Fetching Kraken open orders");
+
+        let response = self
+            .client
+            .post(&url)
+            .header("API-Key", &self.api_key)
+            .header("API-Sign", signature)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(postdata)
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await?;
+            return Err(Self::parse_error(status.as_u16(), &body));
+        }
+
+        Self::parse_open_rows(&response.text().await?)
     }
 
     /// Build the `AddOrder` form fields (without signature).
@@ -267,7 +329,7 @@ struct KrakenOrderDescription {
 
 #[derive(Debug, Deserialize)]
 struct KrakenOpenOrders {
-    open: HashMap<String, KrakenOrderInfo>,
+    open: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -442,63 +504,17 @@ impl ExchangeClient for KrakenClient {
     }
 
     async fn get_open_orders(&self, _pair: Option<&str>) -> Result<Vec<Order>, ExchangeError> {
-        let path = "/0/private/OpenOrders";
-        let url = format!("{}{}", BASE_URL, path);
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some("/OpenOrders"), 1).await;
-        let nonce = Self::get_nonce();
-        let postdata = format!("nonce={}", nonce);
-
-        let signature = self.generate_signature(path, nonce, &postdata)?;
-
-        trace!("Fetching Kraken open orders");
-
-        let response = self
-            .client
-            .post(&url)
-            .header("API-Key", &self.api_key)
-            .header("API-Sign", signature)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(postdata)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
-        let data: KrakenResponse<KrakenOpenOrders> = serde_json::from_str(&body)?;
-
-        if !data.error.is_empty() {
-            return Err(ExchangeError::Other(format!(
-                "Kraken API error: {}",
-                data.error.join(", ")
-            )));
-        }
-
-        let result = data
-            .result
-            .ok_or_else(|| ExchangeError::Other("Missing result in Kraken response".into()))?;
-
-        let orders = result
-            .open
-            .into_iter()
-            .map(|(order_id, info)| Self::open_order_from(order_id, info))
-            .collect::<Result<Vec<_>, ExchangeError>>()?;
-
-        Ok(orders)
+        Ok(parsed_orders("kraken", self.fetch_open_rows().await?))
     }
 
     async fn get_order(&self, order_id: &str) -> Result<Order, ExchangeError> {
         // Kraken's QueryOrders endpoint requires txid
-        let orders = self.get_open_orders(None).await?;
-        orders
+        self.fetch_open_rows()
+            .await?
             .into_iter()
-            .find(|o| o.id.as_ref() == Some(&order_id.to_string()))
-            .ok_or_else(|| ExchangeError::OrderNotFound(order_id.to_string()))
+            .find(|r| r.id == order_id)
+            .map(|r| r.parsed)
+            .unwrap_or_else(|| Err(ExchangeError::OrderNotFound(order_id.to_string())))
     }
 
     async fn place_order(&self, order: &Order) -> Result<String, ExchangeError> {
@@ -604,14 +620,13 @@ impl ExchangeClient for KrakenClient {
 
     async fn cancel_all_orders(&self, _pair: Option<&str>) -> Result<u32, ExchangeError> {
         // Kraken doesn't have a bulk cancel endpoint, so we cancel orders one by one
-        let orders = self.get_open_orders(None).await?;
+        // Ids come from the raw rows so an order we cannot parse is still cancelled.
+        let rows = self.fetch_open_rows().await?;
         let mut count = 0;
 
-        for order in orders {
-            if let Some(order_id) = order.id {
-                if self.cancel_order(&order_id).await.is_ok() {
-                    count += 1;
-                }
+        for row in rows {
+            if self.cancel_order(&row.id).await.is_ok() {
+                count += 1;
             }
         }
 
@@ -686,7 +701,10 @@ mod tests {
         let ok = KrakenClient::open_order_from("O1".into(), open_info("sell", "market")).unwrap();
         assert_eq!((ok.side, ok.order_type), (Side::Sell, OrderType::Market));
         assert!(KrakenClient::open_order_from("O1".into(), open_info("short", "limit")).is_err());
-        assert!(KrakenClient::open_order_from("O1".into(), open_info("buy", "stop-loss")).is_err());
+        assert!(KrakenClient::open_order_from("O1".into(), open_info("buy", "iceberg")).is_err());
+        let stop = KrakenClient::open_order_from("O1".into(), open_info("buy", "stop-loss-limit"))
+            .unwrap();
+        assert_eq!(stop.order_type, OrderType::StopLossLimit);
     }
 
     #[test]
@@ -702,6 +720,24 @@ mod tests {
             open_info_with_status("buy", "limit", "closed")
         )
         .is_err());
+    }
+
+    const OPEN_BODY: &str = r#"{"error":[],"result":{"open":{
+        "OAAA-1":{"descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit","price":"1"},
+                  "vol":"1","vol_exec":"0","status":"open","opentm":1.0},
+        "OBBB-2":{"descr":{"pair":"XBTUSD","type":"buy","ordertype":"iceberg","price":"1"},
+                  "vol":"1","vol_exec":"0","status":"open","opentm":1.0},
+        "OCCC-3":{"weird":"shape"}}}}"#;
+
+    #[test]
+    fn one_unparseable_open_order_does_not_hide_the_others() {
+        let rows = KrakenClient::parse_open_rows(OPEN_BODY).unwrap();
+        let mut ids: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, ["OAAA-1", "OBBB-2", "OCCC-3"]);
+        let parsed = crate::client::parsed_orders("kraken", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("OAAA-1"));
     }
 
     /// A request queued behind the rate limiter must not have taken (and

@@ -6,8 +6,8 @@
 //! - Advanced Trade: https://docs.cdp.coinbase.com/advanced-trade/docs
 
 use crate::client::{
-    http_client, parse_order_type, parse_side, unknown_status, ExchangeClient, ExchangeError,
-    MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
+    http_client, open_rows, parse_order_type, parse_side, parsed_orders, unknown_status,
+    ExchangeClient, ExchangeError, OpenRow, MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
 };
 use crate::rate_limiter::RateLimiter;
 use crate::types::{Balance, Order, OrderBook, OrderStatus, OrderType, PriceLevel, Side};
@@ -223,7 +223,9 @@ impl CoinbaseClient {
     fn advanced_status(s: &str) -> Result<OrderStatus, ExchangeError> {
         Ok(match s.to_uppercase().as_str() {
             "OPEN" => OrderStatus::Open,
-            "PENDING" => OrderStatus::Pending,
+            "PENDING" | "QUEUED" => OrderStatus::Pending,
+            // Still resting while the cancel is queued.
+            "CANCEL_QUEUED" => OrderStatus::Open,
             "FILLED" => OrderStatus::Filled,
             "CANCELLED" => OrderStatus::Cancelled,
             "EXPIRED" => OrderStatus::Expired,
@@ -243,6 +245,131 @@ impl CoinbaseClient {
             ("done", Some("canceled")) => OrderStatus::Cancelled,
             _ => return Err(unknown_status(&format!("{s}/{done_reason:?}"))),
         })
+    }
+
+    async fn fetch_open_rows(&self, pair: Option<&str>) -> Result<Vec<OpenRow>, ExchangeError> {
+        trace!("Fetching Coinbase open orders");
+        self.rate_limiter.acquire(Some("/orders"), 1).await;
+
+        if self.use_advanced {
+            // Advanced Trade API
+            let mut path =
+                "/api/v3/brokerage/orders/historical/batch?order_status=OPEN".to_string();
+            if let Some(p) = pair {
+                path.push_str(&format!("&product_ids={}", Self::normalize_pair(p)));
+            }
+            let url = format!("{}{}", self.base_url(), path);
+            let headers = self.generate_advanced_auth_headers("GET", &path)?;
+
+            let response = self.client.get(&url).headers(headers).send().await?;
+
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await?;
+                return Err(Self::parse_error(status.as_u16(), &body));
+            }
+
+            return Self::parse_advanced_open_rows(&response.text().await?);
+        }
+
+        // Legacy Exchange API
+        let path = "/orders";
+        let url = if let Some(p) = pair {
+            format!(
+                "{}{}?product_id={}",
+                self.base_url(),
+                path,
+                Self::normalize_pair(p)
+            )
+        } else {
+            format!("{}{}", self.base_url(), path)
+        };
+
+        let timestamp = Self::get_timestamp();
+        let (api_key, signature, ts, passphrase) =
+            self.generate_auth_headers(timestamp, "GET", path, "")?;
+
+        let response = self
+            .client
+            .get(&url)
+            .header("CB-ACCESS-KEY", api_key)
+            .header("CB-ACCESS-SIGN", signature)
+            .header("CB-ACCESS-TIMESTAMP", ts)
+            .header("CB-ACCESS-PASSPHRASE", passphrase)
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await?;
+            return Err(Self::parse_error(status.as_u16(), &body));
+        }
+
+        Self::parse_legacy_open_rows(&response.text().await?)
+    }
+
+    /// Parse an Advanced Trade open-orders body into rows (id and product are
+    /// read from the raw JSON so an unparseable order can still be cancelled).
+    fn parse_advanced_open_rows(body: &str) -> Result<Vec<OpenRow>, ExchangeError> {
+        let mut v: serde_json::Value = serde_json::from_str(body)?;
+        let values = match v.get_mut("orders").map(serde_json::Value::take) {
+            Some(serde_json::Value::Array(a)) => a,
+            _ => return Err(ExchangeError::Other("Missing orders in response".into())),
+        };
+        Ok(open_rows(values, "order_id", "product_id", |v| {
+            let o: AdvancedTradeOrder = serde_json::from_value(v)?;
+            Ok(Order {
+                side: parse_side(&o.side)?,
+                order_type: parse_order_type(&o.order_type)?,
+                status: Self::advanced_status(&o.status)?,
+                price: Self::extract_order_limit_price(&o.order_configuration),
+                quantity: Self::extract_order_base_size(&o.order_configuration)
+                    .unwrap_or_else(|| o.filled_size.parse().unwrap_or(0.0)),
+                id: Some(o.order_id),
+                pair: o.product_id.replace('-', "/"),
+                exchange: "coinbase".to_string(),
+                client_order_id: None,
+                filled_quantity: o.filled_size.parse().unwrap_or(0.0),
+                average_price: o.average_filled_price.and_then(|p| p.parse().ok()),
+                created_at: DateTime::parse_from_rfc3339(&o.created_time)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now),
+                updated_at: Utc::now(),
+            })
+        }))
+    }
+
+    /// Parse a legacy Exchange open-orders body into rows.
+    fn parse_legacy_open_rows(body: &str) -> Result<Vec<OpenRow>, ExchangeError> {
+        let values: Vec<serde_json::Value> = serde_json::from_str(body)?;
+        Ok(open_rows(values, "id", "product_id", |v| {
+            let o: CoinbaseOrderResponse = serde_json::from_value(v)?;
+            Ok(Order {
+                side: parse_side(&o.side)?,
+                order_type: parse_order_type(&o.order_type)?,
+                status: Self::legacy_status(&o.status, o.done_reason.as_deref())?,
+                id: Some(o.id),
+                pair: o.product_id.replace('-', "/"),
+                exchange: "coinbase".to_string(),
+                price: o.price.and_then(|p| p.parse().ok()),
+                quantity: o.size.parse().unwrap_or(0.0),
+                client_order_id: None,
+                filled_quantity: o.filled_size.parse().unwrap_or(0.0),
+                average_price: o
+                    .executed_value
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .and_then(|v| {
+                        let filled: f64 = o.filled_size.parse().ok()?;
+                        (filled > 0.0).then(|| v / filled)
+                    }),
+                created_at: DateTime::parse_from_rfc3339(&o.created_at)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now),
+                updated_at: Utc::now(),
+            })
+        }))
     }
 
     fn advanced_key_name(&self) -> Result<String, ExchangeError> {
@@ -496,15 +623,6 @@ struct AdvancedTradeBalance {
 }
 
 // Advanced Trade orders response
-#[derive(Debug, Deserialize)]
-struct AdvancedTradeOrdersResponse {
-    orders: Vec<AdvancedTradeOrder>,
-    #[allow(dead_code)]
-    has_next: bool,
-    #[allow(dead_code)]
-    cursor: String,
-}
-
 #[derive(Debug, Deserialize)]
 struct AdvancedTradeOrderResponse {
     order: AdvancedTradeOrder,
@@ -849,142 +967,7 @@ impl ExchangeClient for CoinbaseClient {
     }
 
     async fn get_open_orders(&self, pair: Option<&str>) -> Result<Vec<Order>, ExchangeError> {
-        trace!("Fetching Coinbase open orders");
-        self.rate_limiter.acquire(Some("/orders"), 1).await;
-
-        if self.use_advanced {
-            // Advanced Trade API
-            let mut path =
-                "/api/v3/brokerage/orders/historical/batch?order_status=OPEN".to_string();
-            if let Some(p) = pair {
-                path.push_str(&format!("&product_ids={}", Self::normalize_pair(p)));
-            }
-            let url = format!("{}{}", self.base_url(), path);
-            let headers = self.generate_advanced_auth_headers("GET", &path)?;
-
-            let response = self.client.get(&url).headers(headers).send().await?;
-
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await?;
-                return Err(Self::parse_error(status.as_u16(), &body));
-            }
-
-            let body = response.text().await?;
-            let data: AdvancedTradeOrdersResponse = serde_json::from_str(&body)?;
-
-            let orders = data
-                .orders
-                .into_iter()
-                .map(|o| {
-                    let side = parse_side(&o.side)?;
-                    let order_type = parse_order_type(&o.order_type)?;
-                    let status = Self::advanced_status(&o.status)?;
-
-                    // Extract price from order_configuration
-                    let price = Self::extract_order_limit_price(&o.order_configuration);
-                    let quantity = Self::extract_order_base_size(&o.order_configuration)
-                        .unwrap_or_else(|| o.filled_size.parse().unwrap_or(0.0));
-
-                    Ok(Order {
-                        id: Some(o.order_id),
-                        pair: o.product_id.replace('-', "/"),
-                        exchange: "coinbase".to_string(),
-                        side,
-                        price,
-                        quantity,
-                        order_type,
-                        status,
-                        client_order_id: None,
-                        filled_quantity: o.filled_size.parse().unwrap_or(0.0),
-                        average_price: o.average_filled_price.and_then(|p| p.parse().ok()),
-                        created_at: DateTime::parse_from_rfc3339(&o.created_time)
-                            .ok()
-                            .map(|dt| dt.with_timezone(&Utc))
-                            .unwrap_or_else(Utc::now),
-                        updated_at: Utc::now(),
-                    })
-                })
-                .collect::<Result<Vec<_>, ExchangeError>>()?;
-
-            return Ok(orders);
-        }
-
-        // Legacy Exchange API
-        let path = "/orders";
-        let url = if let Some(p) = pair {
-            format!(
-                "{}{}?product_id={}",
-                self.base_url(),
-                path,
-                Self::normalize_pair(p)
-            )
-        } else {
-            format!("{}{}", self.base_url(), path)
-        };
-
-        let timestamp = Self::get_timestamp();
-        let (api_key, signature, ts, passphrase) =
-            self.generate_auth_headers(timestamp, "GET", path, "")?;
-
-        let response = self
-            .client
-            .get(&url)
-            .header("CB-ACCESS-KEY", api_key)
-            .header("CB-ACCESS-SIGN", signature)
-            .header("CB-ACCESS-TIMESTAMP", ts)
-            .header("CB-ACCESS-PASSPHRASE", passphrase)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
-        let data: Vec<CoinbaseOrderResponse> = serde_json::from_str(&body)?;
-
-        let orders = data
-            .into_iter()
-            .map(|o| {
-                let side = parse_side(&o.side)?;
-                let order_type = parse_order_type(&o.order_type)?;
-                let status = Self::legacy_status(&o.status, o.done_reason.as_deref())?;
-
-                Ok(Order {
-                    id: Some(o.id),
-                    pair: o.product_id.replace('-', "/"),
-                    exchange: "coinbase".to_string(),
-                    side,
-                    price: o.price.and_then(|p| p.parse().ok()),
-                    quantity: o.size.parse().unwrap_or(0.0),
-                    order_type,
-                    status,
-                    client_order_id: None,
-                    filled_quantity: o.filled_size.parse().unwrap_or(0.0),
-                    average_price: o
-                        .executed_value
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .and_then(|v| {
-                            let filled: f64 = o.filled_size.parse().ok()?;
-                            if filled > 0.0 {
-                                Some(v / filled)
-                            } else {
-                                None
-                            }
-                        }),
-                    created_at: DateTime::parse_from_rfc3339(&o.created_at)
-                        .ok()
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or_else(Utc::now),
-                    updated_at: Utc::now(),
-                })
-            })
-            .collect::<Result<Vec<_>, ExchangeError>>()?;
-
-        Ok(orders)
+        Ok(parsed_orders("coinbase", self.fetch_open_rows(pair).await?))
     }
 
     async fn get_order(&self, order_id: &str) -> Result<Order, ExchangeError> {
@@ -1242,12 +1225,13 @@ impl ExchangeClient for CoinbaseClient {
 
         if self.use_advanced {
             // Advanced Trade API - get all open orders then batch cancel
-            let open_orders = self.get_open_orders(pair).await?;
+            // Ids come from the raw rows so an order we cannot parse is still cancelled.
+            let open_orders = self.fetch_open_rows(pair).await?;
             if open_orders.is_empty() {
                 return Ok(0);
             }
 
-            let order_ids: Vec<String> = open_orders.into_iter().filter_map(|o| o.id).collect();
+            let order_ids: Vec<String> = open_orders.into_iter().map(|r| r.id).collect();
 
             let count = order_ids.len() as u32;
 
@@ -1685,8 +1669,51 @@ mod tests {
             CoinbaseClient::advanced_status("filled").unwrap(),
             OrderStatus::Filled
         );
-        assert!(CoinbaseClient::advanced_status("CANCEL_QUEUED").is_err());
+        assert_eq!(
+            CoinbaseClient::advanced_status("QUEUED").unwrap(),
+            OrderStatus::Pending
+        );
+        // Still resting while the cancel is queued.
+        assert_eq!(
+            CoinbaseClient::advanced_status("CANCEL_QUEUED").unwrap(),
+            OrderStatus::Open
+        );
+        assert!(CoinbaseClient::advanced_status("MYSTERY").is_err());
         assert!(CoinbaseClient::advanced_status("").is_err());
+    }
+
+    #[test]
+    fn advanced_one_unparseable_open_order_does_not_hide_the_others() {
+        let body = r#"{"orders":[
+          {"order_id":"a1","product_id":"BTC-USD","side":"BUY","type":"STOP_LIMIT",
+           "status":"OPEN","created_time":"2026-01-01T00:00:00Z","filled_size":"0",
+           "order_configuration":{"stop_limit_stop_limit_gtc":{"base_size":"1","limit_price":"5"}}},
+          {"order_id":"a2","product_id":"BTC-USD","side":"BUY","type":"BRACKET",
+           "status":"OPEN","created_time":"2026-01-01T00:00:00Z","filled_size":"0",
+           "order_configuration":{}},
+          {"order_id":"a3"}
+        ],"has_next":false,"cursor":""}"#;
+        let rows = CoinbaseClient::parse_advanced_open_rows(body).unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["a1", "a2", "a3"]);
+        let parsed = crate::client::parsed_orders("coinbase", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].order_type, OrderType::StopLossLimit);
+    }
+
+    #[test]
+    fn legacy_one_unparseable_open_order_does_not_hide_the_others() {
+        let body = r#"[
+          {"id":"l1","price":"5","size":"1","product_id":"BTC-USD","side":"buy","type":"limit",
+           "status":"open","filled_size":"0","created_at":"2026-01-01T00:00:00Z"},
+          {"id":"l2","price":"5","size":"1","product_id":"BTC-USD","side":"buy","type":"limit",
+           "status":"mystery","filled_size":"0","created_at":"2026-01-01T00:00:00Z"}
+        ]"#;
+        let rows = CoinbaseClient::parse_legacy_open_rows(body).unwrap();
+        assert_eq!(rows.len(), 2);
+        let parsed = crate::client::parsed_orders("coinbase", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("l1"));
     }
 
     #[test]
