@@ -23,6 +23,13 @@ w:()!();
 / Set during .u.init from global namespace
 t:();
 
+/ Tables publishers may write to and subscribers may read. .u.upd and .u.sub refuse any
+/ other name, so a client cannot insert into or read arbitrary variables of the process.
+allowedTables:`orderbook`trade`gds_alert`equityTrade`equityQuote`equityBar;
+
+/ Is tn a tickerplant table that exists?
+isAllowedTable:{[tn] (not null tn) and (tn in allowedTables) and tn in tables `.};
+
 / Log handle for journaling (if enabled)
 / Set to 0Ni for no journaling, or file handle for persistence
 L:0Ni;
@@ -37,6 +44,7 @@ L:0Ni;
 init:{[tables]
   / Store table list - always as symbol list, never as dict
   t::$[count tables; tables; `symbol$()];
+  if[count tables; allowedTables::tables];
 
   / Initialize subscriber registry as empty
   w::()!();
@@ -55,6 +63,12 @@ init:{[tables]
 / @return (table name; table data) pair for recovery
 sub:{[tableName;symList]
   handle:.z.w;  / Caller's handle
+
+  / Only tickerplant tables can be subscribed to (` = all of them)
+  if[not (tableName~`) or isAllowedTable[tableName];
+    -1 "[SECURITY] .u.sub refused for table: ",string tableName;
+    '"access"
+  ];
 
   / Register subscription
   if[not handle in key w; w[handle]:(`symbol$();`symbol$())];
@@ -100,12 +114,20 @@ unsub:{[tableName]
 / @param data table - Data rows to insert and publish
 / @return null
 upd:{[tableName;data]
+  / Only tickerplant tables accept rows: never insert into a caller-chosen variable
+  if[not isAllowedTable[tableName];
+    -1 "[SECURITY] .u.upd refused for table: ",string tableName;
+    :(::)
+  ];
+
   / Insert into local table with protected evaluation
-  result:@[{[tn;d] tn insert d; 1b}; (tableName;data); {[tn;err]
+  / (.[f;args;h] applies f to both arguments; @[f;(a;b);h] would pass one and never insert)
+  result:.[{[tn;d] tn insert d; 1b}; (tableName;data); {[tn;d;err]
     -1 "[ERROR] Failed to insert into ",string[tn],": ",err;
-    .gds.alert.raise[`CRITICAL;`tickerplant;"Insert failed for ",string[tn];`error`count!(err;count d)];
+    if[not ()~key `.gds.alert.raise;
+      .gds.alert.raise[`CRITICAL;`tickerplant;"Insert failed for ",string[tn];`error`count!(err;count d)]];
     0b
-  }[tableName]];
+  }[tableName;data]];
 
   / Only publish if insert succeeded
   if[result;

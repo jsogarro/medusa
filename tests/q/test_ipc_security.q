@@ -1,0 +1,133 @@
+/ Regression for #10: the q process on port 5010 accepted any client, evaluated any
+/ message (including HTTP queries), and .u.upd inserted into whichever table was named.
+
+\l tests/q/test_framework.q
+\l src/q/tick/sym.q
+\l src/q/tick/u.q
+\l src/q/lib/ipc_security.q
+
+rsLoop:2130706433i;     / 127.0.0.1
+rsRemote:167772161i;    / 10.0.0.1
+
+/ ---- authentication ----
+test_ipc_auth_without_credentials_allows_loopback_only:{
+  .test.assert["loopback is allowed";.ipc.authenticate[`anyone;"x";rsLoop;`;""]];
+  .test.assert["a remote client is refused";not .ipc.authenticate[`anyone;"x";rsRemote;`;""]];
+  .test.assert["a remote client with an empty user is refused";not .ipc.authenticate[`;"";rsRemote;`;""]];
+ }
+
+test_ipc_auth_with_credentials_requires_them_from_everywhere:{
+  .test.assert["right user and password from a remote host";.ipc.authenticate[`medusa;"s3cret";rsRemote;`medusa;"s3cret"]];
+  .test.assert["right user and password from loopback";.ipc.authenticate[`medusa;"s3cret";rsLoop;`medusa;"s3cret"]];
+  .test.assert["wrong password is refused";not .ipc.authenticate[`medusa;"wrong";rsRemote;`medusa;"s3cret"]];
+  .test.assert["wrong user is refused";not .ipc.authenticate[`mallory;"s3cret";rsRemote;`medusa;"s3cret"]];
+  .test.assert["empty credentials are refused even from loopback";not .ipc.authenticate[`;"";rsLoop;`medusa;"s3cret"]];
+ }
+
+test_ipc_pw_hook_reads_credentials_from_the_environment:{
+  `MEDUSA_KDB_USER setenv "medusa";
+  `MEDUSA_KDB_PASSWORD setenv "s3cret";
+  ok:.z.pw[`medusa;"s3cret"];
+  bad:.z.pw[`medusa;"nope"];
+  `MEDUSA_KDB_USER setenv "";
+  `MEDUSA_KDB_PASSWORD setenv "";
+  .test.assert["the hook accepts the configured login";ok];
+  .test.assert["the hook refuses a wrong password";not bad];
+ }
+
+/ ---- message allow-list ----
+/ The exact strings the Rust publishers send
+rsOkMsgs:(
+  ".u.upd[`orderbook;enlist(2026.11.23D01:00:00.000000000;`binance;`BTCUSD;1 2 3f;4 5 6f;5j;0.5)]";
+  ".u.upd[`trade;enlist(2026.11.23D01:00:00.000000000;`binance;`BTCUSD;`t1;100.5;2.0;`buy;201.0)]";
+  ".u.upd[`gds_alert;enlist(.z.p;`INFO;`hb;`$\"msg x\";`kraken;`BTCUSD)]";
+  ".u.upd[`equityTrade;enlist(2026.11.23D01:00:00.000000000;`alpaca;`AAPL;`123;150.5;100;`unknown;15050.0)]");
+
+rsBadMsgs:(
+  "system\"id\"";
+  "\\ls";
+  ".u.upd[`trade;system\"id\"]";
+  ".u.upd[`trade;1];system\"id\"";
+  "{system\"id\"}[]";
+  "value\"system 1\"";
+  "hopen 5010";
+  ".u.sub[`trade;`] , system\"id\"";
+  "1+1");
+
+test_ipc_async_allows_publisher_strings_and_blocks_everything_else:{
+  allowed:{.ipc.allowedMessage[x;.ipc.asyncAllow]} each rsOkMsgs;
+  .test.assert["every publisher message is allowed";all allowed];
+  blocked:{.ipc.allowedMessage[x;.ipc.asyncAllow]} each rsBadMsgs;
+  .test.assert["no injection is allowed";not any blocked];
+  .test.assert["a function-call message for an allowed function is allowed";.ipc.allowedMessage[(`.u.upd;`trade;([] a:1 2));.ipc.asyncAllow]];
+  .test.assert["a list message naming system is blocked";not .ipc.allowedMessage[(`system;"id");.ipc.asyncAllow]];
+  .test.assert["a lambda message is blocked";not .ipc.allowedMessage[({system"id"};::);.ipc.asyncAllow]];
+  .test.assert["a bare symbol message is blocked";not .ipc.allowedMessage[`.u.subInfo;.ipc.asyncAllow]];
+ }
+
+test_ipc_sync_allowlist_is_subscription_calls_only:{
+  .test.assert["subscribing is allowed";.ipc.allowedMessage[".u.sub[`trade;`]";.ipc.syncAllow]];
+  .test.assert["a list-form subscribe is allowed";.ipc.allowedMessage[(`.u.sub;`trade;`);.ipc.syncAllow]];
+  .test.assert["publishing is not a sync call";not .ipc.allowedMessage[".u.upd[`trade;enlist(.z.p;`a;`b;`c;1f;1f;`buy;1f)]";.ipc.syncAllow]];
+  .test.assert["system is blocked";not .ipc.allowedMessage["system\"id\"";.ipc.syncAllow]];
+ }
+
+/ ---- the handlers themselves ----
+test_ipc_handlers_evaluate_allowed_and_refuse_the_rest:{
+  `rsProbe set 0;
+  `rsProbeFn set {rsProbe+:1};
+  .ipc.syncAllow:.ipc.syncAllow,`rsProbeFn;
+  .ipc.asyncAllow:.ipc.asyncAllow,`rsProbeFn;
+  / allowed sync call returns its result
+  .z.pg[(`rsProbeFn;::)];
+  .test.assertEqual["an allowed sync call ran";1;rsProbe];
+  / a blocked sync call signals and does not run
+  r:@[.z.pg;"rsProbe:99";{`refused}];
+  .test.assertEqual["a blocked sync call is refused";`refused;r];
+  .test.assertEqual["and did not run";1;rsProbe];
+  / a blocked async message is dropped silently and does not run
+  .z.ps["rsProbe:99"];
+  .test.assertEqual["a blocked async message did not run";1;rsProbe];
+  .z.ps[(`rsProbeFn;::)];
+  .test.assertEqual["an allowed async message ran";2;rsProbe];
+  .ipc.syncAllow:.ipc.syncAllow except `rsProbeFn;
+  .ipc.asyncAllow:.ipc.asyncAllow except `rsProbeFn;
+ }
+
+test_ipc_http_handlers_refuse_queries:{
+  .test.assert["GET is refused";(.z.ph[enlist "?system\"id\""]) like "HTTP/1.1 403*"];
+  .test.assert["POST is refused";(.z.pp[("";"")]) like "HTTP/1.1 403*"];
+ }
+
+/ ---- .u.upd and .u.sub only touch the tickerplant tables ----
+test_ipc_upd_inserts_only_into_tickerplant_tables:{
+  / a private tickerplant table, so other test files' root tables cannot interfere
+  saved:.u.allowedTables;
+  .u.allowedTables:.u.allowedTables,`rsTp;
+  `rsTp set ([] time:`timestamp$(); sym:`symbol$(); price:`float$());
+  `rsVictim set ([] a:1 2);
+  row:([] time:enlist .z.p; sym:enlist `BTCUSD; price:enlist 100.5);
+  .u.upd[`rsTp;row];
+  .test.assertEqual["an allowed table receives the row";1;count rsTp];
+  .u.upd[`rsVictim;([] a:enlist 9)];
+  .test.assertEqual["an arbitrary table is left alone";1 2;exec a from rsVictim];
+  .u.upd[`rsNoSuchTable;row];
+  .test.assert["a table that does not exist is not created";not `rsNoSuchTable in tables `.];
+  .u.upd[`;row];
+  .test.assertEqual["a null table name inserts nothing";1;count rsTp];
+  .u.allowedTables:saved;
+ }
+
+test_ipc_sub_does_not_hand_out_arbitrary_variables:{
+  `rsSecret set ([] password:enlist "hunter2");
+  r:@[.u.sub[`rsSecret];`symbol$();{`refused}];
+  .test.assertEqual["subscribing to a non-tickerplant name is refused";`refused;r];
+ }
+
+/ ---- compose publishes q only on loopback ----
+test_ipc_compose_binds_q_ports_to_loopback:{
+  lines:read0 hsym `$"docker-compose.yml";
+  published:lines where {(0<count ss[x;"- \""]) and 0<count ss[x;":501"]} each lines;
+  .test.assert["the q ports are listed";0<count published];
+  .test.assert["each is bound to 127.0.0.1";all {0<count ss[x;"\"127.0.0.1:"]} each published];
+ }

@@ -6,9 +6,9 @@ services:
     container_name: medusa-kdb
     working_dir: /opt/medusa/src/q
     ports:
-      - "5010:5010"  # Tickerplant
-      - "5011:5011"  # RDB
-      - "5012:5012"  # HDB
+      - "127.0.0.1:5010:5010"  # Tickerplant (loopback only: q has no auth by default)
+      - "127.0.0.1:5011:5011"  # RDB (loopback only: q has no auth by default)
+      - "127.0.0.1:5012:5012"  # HDB (loopback only: q has no auth by default)
     volumes:
       - ${QHOME:-${HOME}/q}/kc-linux.lic:/opt/kdb/kc.lic:ro
       - ./src:/opt/medusa/src:ro
@@ -20,6 +20,9 @@ services:
       - QHOME=/opt/kdb
       - QLIC=/opt/kdb
       - MEDUSA_ROOT=/opt/medusa
+      # q accepts only these credentials (loopback-only when unset); see src/q/lib/ipc_security.q
+      - MEDUSA_KDB_USER=${MEDUSA_KDB_USER:-}
+      - MEDUSA_KDB_PASSWORD=${MEDUSA_KDB_PASSWORD:-}
     command: ["q", "init.q", "-p", "5010"]
     networks:
       - medusa-net

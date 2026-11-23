@@ -71,6 +71,10 @@ name:`medusa;
 -1 "Loading risk limits configuration...";
 .config.risk.loadLimits[`$":configs/risk-limits.json"];
 
+/ Restrict who can connect and what a message may call (must be loaded last)
+-1 "Locking down IPC...";
+\l lib/ipc_security.q
+
 / Schedule cleanup (run hourly)
 -1 "Scheduling event log cleanup...";
 .cleanup.scheduleCleanup[];
