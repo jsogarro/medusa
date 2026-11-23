@@ -80,7 +80,8 @@ applyPositionLimits:{[cfg]
 applyDrawdownLimits:{[cfg]
   if[`drawdownState in key `.risk;
     / Update max drawdown in state table
-    .risk.drawdownState[`maxDrawdownPct]:cfg`maxPct;
+    / the monitor holds drawdown as a fraction; the config is in percent
+    .risk.drawdownState[`maxDrawdownPct]:(cfg`maxPct)%100.0;
     .risk.drawdownWarnPct:cfg`warnPct;
     .risk.drawdownHaltPct:cfg`haltPct;
   ];
@@ -92,9 +93,10 @@ applyRateLimits:{[cfg]
   if[`globalRateLimits in key `.risk;
     / Initialize rate limits for each exchange
     exchanges:key cfg;
-    {[ex;limits]
-      `.risk.globalRateLimits upsert (ex; limits`ordersPerSec; limits`burstCapacity; limits`burstCapacity; .z.p);
-    }[;cfg] each exchanges;
+    {[cfg;ex]
+      limits:cfg ex;
+      `.risk.globalRateLimits upsert (ex; `float$limits`ordersPerSec; `long$limits`burstCapacity; `float$limits`burstCapacity; .z.p);
+    }[cfg] each exchanges;
   ];
  };
 

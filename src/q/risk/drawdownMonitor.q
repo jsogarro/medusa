@@ -26,8 +26,12 @@ updatePnL:{[cp]
   / Update peak if new high
   if[cp>pk;pk:cp];
 
-  / Calculate drawdown as a fraction: 0.1 = 10%
-  dd:$[pk<=0.0;0.0;(pk-cp)%pk];
+  / Calculate drawdown as a fraction: 0.1 = 10%, the unit maxDrawdownPct is held in.
+  / Measured against the peak when it is positive, otherwise against portfolio value
+  / (a strategy that only ever loses has peak 0). With neither to measure against,
+  / any loss from the peak fails closed as a 100% drawdown.
+  base:$[pk>0.0;pk;first .risk.portfolioValue`totalValue];
+  dd:$[base>0.0;(pk-cp)%base;cp<pk;1.0;0.0];
 
   / Check if breach
   breach:dd>maxDDPct;
@@ -61,10 +65,10 @@ checkDrawdownHalt:{[]
   $[breached;(0b;`drawdownHaltActive);(1b;`)]
  };
 
-/ Set max drawdown percentage
-setMaxDrawdown:{[maxDrawdownPct]
-  drawdownState::update maxDrawdownPct:maxDrawdownPct from drawdownState;
-  -1 "Max drawdown set: ",string[maxDrawdownPct],"%";
+/ Set max drawdown as a fraction (0.15 = 15%)
+setMaxDrawdown:{[maxFraction]
+  drawdownState::update maxDrawdownPct:maxFraction from drawdownState;
+  -1 "Max drawdown set: ",string[100.0*maxFraction],"%";
  };
 
 / Reset drawdown state (admin function)
