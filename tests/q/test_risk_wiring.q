@@ -33,6 +33,8 @@ rsWiringSetup:{
   .risk.initRateLimits[];
   .risk.initConcentrationLimits[];
   .risk.initMarketImpact[];
+  / deep book so the market impact check has data (sizes in coins)
+  `.risk.orderbook insert (4#.z.p;4#`kraken;4#`BTCUSD;`ask`ask`bid`bid;200.1 200.2 199.9 199.8;1000 1000 1000 1000f;0 1 0 1i);
   / quantities and prices are fixed-point longs (1e6 per unit), so notionals are ~1e12 x larger
   .risk.setPositionLimit[`direct;`BTCUSD;100000000j;100000000j];
   .risk.setGlobalPositionLimit[`BTCUSD;1000000000j;1000000000j];
@@ -44,6 +46,7 @@ rsWiringSetup:{
  }
 
 rsWiringCleanup:{
+  delete from `.risk.orderbook;
   .risk.deactivateEmergencyStop[`test];
   .risk.updatePortfolioValue[0.0];
   .exchange.coordinator.init[];

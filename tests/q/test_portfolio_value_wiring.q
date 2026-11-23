@@ -31,9 +31,12 @@ rsPvSetup:{
   .risk.deactivateEmergencyStop[`test];
   .risk.resetDrawdown[];
   .risk.initConcentrationLimits[];
+  / deep book so the market impact check has data (sizes in coins)
+  `.risk.orderbook insert (4#.z.p;4#`kraken;4#`BTCUSD;`ask`ask`bid`bid;200.1 200.2 199.9 199.8;1000 1000 1000 1000f;0 1 0 1i);
  }
 
 rsPvCleanup:{
+  delete from `.risk.orderbook;
   `trade set rsPvSaved`trade;
   .risk.deactivateEmergencyStop[`test];
   .exchange.coordinator.init[];

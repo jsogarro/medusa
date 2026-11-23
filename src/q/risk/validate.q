@@ -132,7 +132,7 @@ validateOrder:{[strategy;sym;exchange;side;qty;price]
     :result];
 
   / Check 11: Market impact
-  result:checkMarketImpact[exchange;sym;side;qty;price];
+  result:checkMarketImpact[exchange;sym;side;qty%priceScale;price%priceScale];
   if[not result 0;
     details:$[2<count result; result 2; ()];  / Safe extraction
     logRiskEvent[.z.p;`marketImpactBreach;strategy;sym;exchange;details;`reject;`warning];

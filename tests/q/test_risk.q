@@ -271,8 +271,11 @@ test_risk_validateOrder_pass:{
   .risk.setGlobalExposureLimit[1e18];
   .risk.updatePortfolioValue[1e18];
 
+  `.risk.orderbook insert (2#.z.p;2#`coinbase;2#`BTCUSD;`ask`bid;50000.0 49999.0;100 100f;0 0i);
+
   / Validate order
   result:.risk.validateOrder[`stratTest; `BTCUSD; `coinbase; `buy; 500000j; 50000000000j];
+  delete from `.risk.orderbook;
   .risk.updatePortfolioValue[0.0];
 
   .test.assert["Validation passes"; result 0];

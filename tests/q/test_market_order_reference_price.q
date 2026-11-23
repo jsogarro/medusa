@@ -28,9 +28,12 @@ rsRpSetup:{
   .risk.setGlobalExposureLimit[1e21];
   / notional = qty x price, so 1.0 at 100.0 is 1e14; a 1e15 portfolio makes that 10 percent
   .risk.updatePortfolioValue[1e15];
+  / deep book so the market impact check has data (sizes in coins)
+  `.risk.orderbook insert (4#.z.p;4#`binance;4#`BTCUSD;`ask`ask`bid`bid;200.1 200.2 199.9 199.8;1000 1000 1000 1000f;0 1 0 1i);
  }
 
 rsRpCleanup:{
+  delete from `.risk.orderbook;
   `trade set rsRpSaved`trade;
   `orderbook set rsRpSaved`orderbook;
   .risk.deactivateEmergencyStop[`test];
@@ -74,6 +77,28 @@ test_refpx_missing_tick_tables_means_no_price:{
   delete trade from `.;
   delete orderbook from `.;
   .test.assert["absent tables are not an error";null .risk.referencePrice[`binance;`BTCUSD]];
+  rsRpCleanup[];
+ }
+
+test_refpx_order_without_book_data_is_refused:{
+  rsRpSetup[];
+  delete from `.risk.orderbook;
+  rsRpTrade[`binance;`BTCUSD;100.0];
+  r:rsRpMarket[1000000j];
+  .test.assert["no book data, no order";not r 0];
+  .test.assertEqual["the reason says the book is missing";`noBookData;r 1];
+  rsRpCleanup[];
+ }
+
+test_refpx_order_larger_than_the_book_is_refused:{
+  rsRpSetup[];
+  delete from `.risk.orderbook;
+  / half a coin of asks against a 1.0 coin order (quantities are 1e6 per coin)
+  `.risk.orderbook insert (.z.p;`binance;`BTCUSD;`ask;100.1;0.5;0i);
+  rsRpTrade[`binance;`BTCUSD;100.0];
+  r:rsRpMarket[1000000j];
+  .test.assert["half the order cannot be filled from the book";not r 0];
+  .test.assertEqual["by the market impact limit";`marketImpactTooHigh;r 1];
   rsRpCleanup[];
  }
 

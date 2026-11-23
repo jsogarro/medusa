@@ -40,9 +40,12 @@ rsPnlSetup:{
   .risk.setExposureLimit[`kraken;1e20];
   .risk.setGlobalExposureLimit[1e21];
   .risk.updatePortfolioValue[1e21];
+  / deep book so the market impact check has data (sizes in coins)
+  `.risk.orderbook insert (4#.z.p;4#`kraken;4#`BTCUSD;`ask`ask`bid`bid;100.1 100.2 99.9 99.8;1000 1000 1000 1000f;0 1 0 1i);
  }
 
 rsPnlCleanup:{
+  delete from `.risk.orderbook;
   .risk.deactivateEmergencyStop[`test];
   .risk.resetDrawdown[];
   .risk.setMaxDrawdown[0.2];

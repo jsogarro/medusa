@@ -5,7 +5,6 @@ tests/q/engine/test_integration.q  # load error: ../../../src/q/engine/types.q n
 tests/q/engine/test_loop.q  # load error: ../../../src/q/engine/types.q not found
 tests/q/engine/test_strategy.q  # load error: ../../../src/q/engine/types.q not found
 tests/q/exchange/test_coordinator.q  # load error: .exchange.registry
-tests/q/risk/test_marketImpact.q  # fails in isolation: RESULT loaderr=0 failed=8 passed=0
 tests/q/risk/test_pnlAttribution.q  # fails in isolation: RESULT loaderr=0 failed=11 passed=19
 tests/q/risk/test_risk.q  # load error: src/q/risk/schema.q not found
 tests/q/strategy/test_arb.q  # load error: cross
