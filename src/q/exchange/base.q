@@ -131,7 +131,8 @@ cancelOrder:{[exchangeName;orderId]
   / Validate inputs
   if[not .qg.isValidExchange[exchangeName];
     '"Invalid exchange name"];
-  if[orderId <= 0;
+  / IDs are longs on some venues and symbols (e.g. ALP_1) on others
+  if[$[-7h=type orderId;orderId <= 0;-11h=type orderId;null orderId;1b];
     '"Invalid order ID"];
 
   / Dispatch to exchange implementation

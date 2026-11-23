@@ -28,30 +28,35 @@ activateEmergencyStop:{[r;user]
     / Protected evaluation: log errors but continue
     connectedExchanges:@[{exec exchange from .exchange.coordinator.connections where connected};::;{[e] -1 "WARN: Failed to query connections: ",e; `symbol$()}];
 
-    / One (exchange;orderId;result) row per open order; result is 1b or `Error: ...
-    attempts:raze {[ex]
-      openOrders:@[{[ex] exec orderId from .exchange.coordinator.orderRouting where exchange=ex,status in `open`partially_filled};ex;{[e] -1 "WARN: Failed to query open orders: ",e; `symbol$()}];
-      {[ex;oid]
-        / Protected cancel: .[f;args;h] applies f to BOTH arguments (@[f;(ex;oid);h] passes one)
-        result:.[{[e;o] .exchange.coordinator.cancelOrder[e;o]; 1b};(ex;oid);{[err] `$"Error: ",err}];
-        if[not result~1b; -1 "WARN: Failed to cancel order ",string[oid]," on ",string[ex],": ",string result];
-        (ex;oid;result)
-      }[ex] each openOrders
-    } each connectedExchanges;
+    / Every order not known to be terminal may still be live, `pending included (a venue
+    / call that failed mid-flight leaves one behind)
+    liveOrders:@[{select orderId,exchange from .exchange.coordinator.orderRouting where not status in `filled`cancelled`rejected`expired};::;{[e] -1 "WARN: Failed to query open orders: ",e; ([] orderId:`symbol$(); exchange:`symbol$())}];
+    reachable:liveOrders where liveOrders[`exchange] in connectedExchanges;
+    unreachable:exec orderId from liveOrders where not exchange in connectedExchanges;
+
+    / One (exchange;orderId;result) row per attempted order; result is 1b or `Error: ...
+    attempts:{[row]
+      ex:row`exchange; oid:row`orderId;
+      / Protected cancel: .[f;args;h] applies f to BOTH arguments (@[f;(ex;oid);h] passes one)
+      result:.[{[e;o] .exchange.coordinator.cancelOrder[e;o]; 1b};(ex;oid);{[err] `$"Error: ",err}];
+      if[not result~1b; -1 "WARN: Failed to cancel order ",string[oid]," on ",string[ex],": ",string result];
+      (ex;oid;result)
+    } each reachable;
 
     cancelErrors:attempts where not {x[2]~1b} each attempts;
     nAttempted:count attempts;
     nFailed:count cancelErrors;
+    stillLive:distinct `symbol$({x 1} each cancelErrors),unreachable;
 
     .risk.logRiskEvent[.z.p;`emergencyStopCancelSummary;`;`;`;
-      `attempted`cancelled`failed!(nAttempted;nAttempted-nFailed;nFailed);
-      `halt;$[nFailed>0;`critical;`info]];
+      `attempted`cancelled`failed`stillLive!(nAttempted;nAttempted-nFailed;nFailed;stillLive);
+      `halt;$[count stillLive;`critical;`info]];
 
-    / Only report success when every cancel went through
-    $[0=nFailed;
+    / Only report success when nothing is left live
+    $[0=count stillLive;
       -1 "All open orders cancelled across exchanges (",string[nAttempted]," cancelled)";
-      [-1 "Emergency stop: ",string[nFailed]," of ",string[nAttempted]," cancels FAILED - orders may still be live";
-       .risk.logRiskEvent[.z.p;`emergencyStopCancelFailures;`;`;`;`failures`count!(cancelErrors;nFailed);`warn;`warning]]
+      [-1 "Emergency stop: orders may still be live: ",", " sv string stillLive;
+       .risk.logRiskEvent[.z.p;`emergencyStopCancelFailures;`;`;`;`failures`count`stillLive!(cancelErrors;nFailed;stillLive);`warn;`warning]]
     ];
   ];
 

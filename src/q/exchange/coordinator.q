@@ -67,7 +67,8 @@ coordinator.orderOwners:([orderId:`symbol$()] strategy:`symbol$(); pair:`symbol$
 / Cumulative filled quantity already booked into risk, per coordinator order ID
 coordinator.bookedFills:()!();
 
-/ The exchange's own order ID for each coordinator order ID (what cancelOrder must send)
+/ The exchange's own order ID for each coordinator order ID (what cancelOrder must send).
+/ Each value is a one-element list so venues with different ID types (long, symbol) can coexist.
 coordinator.exchangeOrderIds:()!();
 
 / Coordinator mode (dryrun or live)
@@ -259,7 +260,7 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
 
   / Update routing status to open, remembering the exchange's own ID for it
   if[`orderId in key result;
-    coordinator.exchangeOrderIds[coid]:result`orderId;
+    coordinator.exchangeOrderIds[coid]:enlist result`orderId;
     update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
   ];
 
@@ -320,7 +321,7 @@ coordinator.cancelOrder:{[exchangeName;coid]
 
   / Delegate to exchange implementation, using the exchange's own ID when the order was
   / routed by this coordinator (coid is the coordinator's ID in that case)
-  exId:$[coid in key coordinator.exchangeOrderIds;coordinator.exchangeOrderIds coid;coid];
+  exId:$[coid in key coordinator.exchangeOrderIds;first coordinator.exchangeOrderIds coid;coid];
   result:.exchange.cancelOrder[exchangeName;exId];
 
   / Update routing status
