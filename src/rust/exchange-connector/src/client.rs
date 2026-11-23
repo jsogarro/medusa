@@ -377,22 +377,29 @@ pub(crate) mod tests {
 
     /// Every venue's `place_order` must reject these before any network I/O.
     pub(crate) async fn assert_place_order_rejects_bad_orders(client: &dyn ExchangeClient) {
+        // Everything except the field under test is valid for every venue
+        // (Coinbase also demands a client order id), so only `validate_order`
+        // can be what rejects it.
+        let valid_base = || Order {
+            client_order_id: Some("cid-1".into()),
+            ..sample_order()
+        };
         let mut bad = Vec::new();
         for q in [f64::NAN, f64::INFINITY, -1.0, 0.0, MAX_QUANTITY * 2.0] {
             bad.push(Order {
                 quantity: q,
-                ..sample_order()
+                ..valid_base()
             });
         }
         for p in [f64::NAN, f64::INFINITY, -1.0, 0.0, MAX_PRICE * 2.0] {
             bad.push(Order {
                 price: Some(p),
-                ..sample_order()
+                ..valid_base()
             });
         }
         bad.push(Order {
             price: None,
-            ..sample_order()
+            ..valid_base()
         });
         for order in bad {
             let r = client.place_order(&order).await;

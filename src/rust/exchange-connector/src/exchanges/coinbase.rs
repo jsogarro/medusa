@@ -1749,9 +1749,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        // `max` consumes the whole range; `next_back` would run the closure once.
         let last = (0..500)
             .map(|_| CoinbaseClient::get_timestamp())
-            .next_back()
+            .max()
             .unwrap();
         assert!(
             last <= wall + 2,
