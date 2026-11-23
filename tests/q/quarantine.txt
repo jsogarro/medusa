@@ -20,7 +20,6 @@ tests/q/test_algo_integration.q  # load error: rank
 tests/q/test_bond_pricing_q.q  # process exits or hangs before reporting
 tests/q/test_book_integration.q  # load error: rank
 tests/q/test_config_all.q  # load error: test_parser.q not found
-tests/q/test_coordinator.q  # load error: .exchange.coordinator
 tests/q/test_equity.q  # load error: schema/init.q not found
 tests/q/test_exposureHeatmap.q  # load error: tests/q/testFramework.q not found
 tests/q/test_gds.q  # load error: ../src/q/test/test_framework.q not found

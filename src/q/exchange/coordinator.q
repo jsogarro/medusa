@@ -256,7 +256,8 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
     [
       / Live mode: delegate to exchange implementation
       .log.event[`INFO;`exchange;`orderPlacedLive;`orderId`exchange!(coid;exchangeName)];
-      .exchange.placeOrder[exchangeName;pair;orderType;side;price;quantity]
+      / an exchange failure counts against the exchange's health, then reaches the caller
+      .[.exchange.placeOrder;(exchangeName;pair;orderType;side;price;quantity);{[ex;err] coordinator.updateHealth[ex;0b]; 'err}[exchangeName]]
     ]
   ];
 
@@ -380,7 +381,7 @@ coordinator.getBalance:{[exchangeName;currency]
 
     / Update cache using proper keyed table upsert
     / (an exchange may report the total as `total rather than `amount)
-    balance[`lastUpdate]:.z.p;
+    balance:balance,(enlist `lastUpdate)!enlist .z.p;
     amt:`float$$[`amount in key balance;balance`amount;balance`total];
     `.exchange.coordinator.balances upsert ([exchange:enlist exchangeName; currency:enlist currency] amount:enlist amt; available:enlist `float$balance`available; reserved:enlist `float$balance`reserved; lastUpdate:enlist balance`lastUpdate);
     coordinator.publishPortfolioValue[exchangeName;currency;amt];
@@ -463,7 +464,7 @@ coordinator.getPosition:{[exchangeName;pair]
   ];
 
   / Cache miss or stale - query exchange
-  position:@[.exchange.getPosition;(exchangeName;pair);{
+  position:.[.exchange.getPosition;(exchangeName;pair);{
     -1 "  Error getting position: ",x;
     coordinator.updateHealth[exchangeName;0b];
     `quantity`avgPrice`unrealizedPnL`error!(0.0;0.0;0.0;x)
@@ -474,7 +475,7 @@ coordinator.getPosition:{[exchangeName;pair]
     coordinator.updateHealth[exchangeName;1b];
 
     / Update cache using proper keyed table upsert
-    position[`lastUpdate]:.z.p;
+    position:position,(enlist `lastUpdate)!enlist .z.p;
     `.exchange.coordinator.positions upsert ([exchange:enlist exchangeName; pair:enlist pair] quantity:enlist `float$position`quantity; avgPrice:enlist `float$position`avgPrice; unrealizedPnL:enlist `float$position`unrealizedPnL; lastUpdate:enlist position`lastUpdate);
   ];
 
@@ -563,7 +564,8 @@ coordinator.updateHealth:{[exchangeName;success]
     / Increment error count
     currentErrors:coordinator.connections[exchangeName;`errorCount];
     coordinator.connections[exchangeName;`errorCount]:currentErrors+1;
-    coordinator.connections[exchangeName;`lastError]:.z.p;
+    / enlist keeps the column a general list; a bare timestamp would turn it into a timestamp column that later connects cannot insert into
+    coordinator.connections[exchangeName;`lastError]:enlist .z.p;
 
     / Mark as disconnected if error threshold exceeded
     if[currentErrors >= coordinator.maxErrorCount;
