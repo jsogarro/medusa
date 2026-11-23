@@ -174,3 +174,30 @@ test_ipc_init_loads_ipc_security_last:{
   .test.assertEqual["and it is the last module loaded, so nothing reinstalls .z handlers after it";"\\l lib/ipc_security.q";last loads];
   .test.assert["and only once";1=sum loads like "*ipc_security*"];
  }
+
+/ ---- the calls the desktop client makes must pass for a logged-in client, and only those ----
+/ Electron sends q strings for the emergency stop and function+args lists for the rest.
+electronMsgs:(
+  ".risk.activateEmergencyStop[`manual;`ui]";
+  (`.risk.validateOrder;`momentum;`BTCUSD;`binance;`buy;1000000j;50000000000j);
+  (`.exchange.coordinator.placeOrder;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);
+  (`.exchange.coordinator.cancelOrder;`binance;`ord1));
+
+desktopAllowed:{.ipc.allowedMessage[x;.ipc.syncAllow]};
+test_ipc_sync_allows_desktop_emergency_stop:{.test.assert["emergency stop string is allowed";desktopAllowed electronMsgs 0]};
+test_ipc_sync_allows_desktop_validate_order:{.test.assert["validateOrder call is allowed";desktopAllowed electronMsgs 1]};
+test_ipc_sync_allows_desktop_place_order:{.test.assert["placeOrder call is allowed";desktopAllowed electronMsgs 2]};
+test_ipc_sync_allows_desktop_cancel_order:{.test.assert["cancelOrder call is allowed";desktopAllowed electronMsgs 3]; .test.assert["and as an all-symbol vector";desktopAllowed `.exchange.coordinator.cancelOrder`binance`ord1]};
+
+test_ipc_sync_still_refuses_functions_outside_the_allow_list:{
+  .test.assert["a risk function that is not listed is refused";not .ipc.allowedMessage[".risk.deactivateEmergencyStop[`ui]";.ipc.syncAllow]];
+  .test.assert["an unlisted function in list form is refused";not .ipc.allowedMessage[(`.exchange.coordinator.reset;`binance);.ipc.syncAllow]];
+  .test.assert["an injected argument to a listed call is refused";not .ipc.allowedMessage[".risk.activateEmergencyStop[`manual;system\"id\"]";.ipc.syncAllow]];
+  .test.assert["the desktop calls are not async messages";not any {.ipc.allowedMessage[x;.ipc.asyncAllow]} each electronMsgs];
+ }
+
+test_ipc_desktop_calls_need_a_login:{
+  / the handlers only run for a client that passed .z.pw, so a failed login is what keeps these out
+  .test.assert["no credentials configured: a remote client cannot log in";not .ipc.authenticate[`electron;"x";rsRemote;`;""]];
+  .test.assert["credentials configured: a wrong password cannot log in";not .ipc.authenticate[`electron;"bad";rsRemote;`medusa;"s3cret"]];
+ }

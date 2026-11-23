@@ -6,7 +6,8 @@
 / code execution. This module installs:
 /   .z.pw  login check: credentials from MEDUSA_KDB_USER / MEDUSA_KDB_PASSWORD;
 /          with none configured only loopback clients are accepted
-/   .z.pg  sync messages:  allow-list of calls (subscribe / unsubscribe / info)
+/   .z.pg  sync messages:  allow-list of calls (subscribe / unsubscribe / info, plus the
+/          few risk and order calls the desktop client makes)
 /   .z.ps  async messages: allow-list of calls (the publisher's .u.upd)
 /   .z.ph .z.pp .z.ws  HTTP and websocket access refused
 / A message is accepted only if it calls an allowed function with constant
@@ -18,7 +19,7 @@
 \d .ipc
 
 / Functions each kind of message may call
-syncAllow:`.u.sub`.u.unsub`.u.subCount`.u.subInfo;
+syncAllow:`.u.sub`.u.unsub`.u.subCount`.u.subInfo`.risk.activateEmergencyStop`.risk.validateOrder`.exchange.coordinator.placeOrder`.exchange.coordinator.cancelOrder;
 asyncAllow:`.u.upd;
 
 / Constants only: an expression is safe if it is data, a clock variable, or built
