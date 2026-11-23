@@ -45,6 +45,8 @@ pub struct KrakenClient {
     api_key: String,
     api_secret: String,
     rate_limiter: Arc<RateLimiter>,
+    /// Held from nonce minting until the response arrives.
+    send_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 // Prevent debug output from leaking credentials
@@ -73,6 +75,7 @@ impl KrakenClient {
             api_key,
             api_secret,
             rate_limiter: Arc::new(RateLimiter::new(10, None)),
+            send_lock: Arc::default(),
         }
     }
 
@@ -166,39 +169,71 @@ impl KrakenClient {
 
     /// Fetch every resting order, parseable or not.
     async fn fetch_open_rows(&self) -> Result<Vec<OpenRow>, ExchangeError> {
-        let path = "/0/private/OpenOrders";
-        let url = format!("{}{}", BASE_URL, path);
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some("/OpenOrders"), 1).await;
-        let nonce = Self::get_nonce();
-        let postdata = format!("nonce={}", nonce);
-
-        let signature = self.generate_signature(path, nonce, &postdata)?;
-
         trace!("Fetching Kraken open orders");
-
-        let response = self
-            .client
-            .post(&url)
-            .header("API-Key", &self.api_key)
-            .header("API-Sign", signature)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(postdata)
-            .send()
+        let body = self
+            .post_signed("/OpenOrders", "/0/private/OpenOrders", |n| {
+                Ok(vec![("nonce", n.to_string())])
+            })
             .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        Self::parse_open_rows(&response.text().await?)
+        Self::parse_open_rows(&body)
     }
 
-    /// Form body for `CancelOrder`.
-    fn cancel_postdata(nonce: u64, txid: &str) -> String {
-        crate::client::form_encode(&[("nonce", nonce.to_string()), ("txid", txid.to_string())])
+    /// Form fields for `CancelOrder`.
+    fn cancel_form(nonce: u64, txid: &str) -> Vec<(&'static str, String)> {
+        vec![("nonce", nonce.to_string()), ("txid", txid.to_string())]
+    }
+
+    /// Send one signed private request and return the response body.
+    async fn post_signed(
+        &self,
+        endpoint: &str,
+        path: &str,
+        build: impl FnOnce(u64) -> Result<Vec<(&'static str, String)>, ExchangeError>,
+    ) -> Result<String, ExchangeError> {
+        self.signed_post(endpoint, path, build, |postdata, signature| async move {
+            let response = self
+                .client
+                .post(format!("{}{}", BASE_URL, path))
+                .header("API-Key", &self.api_key)
+                .header("API-Sign", signature)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(postdata)
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response.text().await?;
+            if status.is_success() {
+                Ok(body)
+            } else {
+                Err(Self::parse_error(status.as_u16(), &body))
+            }
+        })
+        .await
+    }
+
+    /// Wait for the limiter, then mint the nonce, sign and send as one
+    /// uninterrupted step, so nonces reach Kraken in the order they were issued.
+    ///
+    /// ponytail: one lock per client holds the nonce across the whole round
+    /// trip, so a client's private calls run one at a time (throughput is
+    /// 1 / request latency); the nonce counter is process-wide, so two
+    /// clients on the same API key are not ordered against each other.
+    async fn signed_post<Fut>(
+        &self,
+        endpoint: &str,
+        path: &str,
+        build: impl FnOnce(u64) -> Result<Vec<(&'static str, String)>, ExchangeError>,
+        send: impl FnOnce(String, String) -> Fut,
+    ) -> Result<String, ExchangeError>
+    where
+        Fut: std::future::Future<Output = Result<String, ExchangeError>>,
+    {
+        self.rate_limiter.acquire(Some(endpoint), 1).await;
+        let _turn = self.send_lock.lock().await;
+        let nonce = Self::get_nonce();
+        let postdata = crate::client::form_encode(&build(nonce)?);
+        let signature = self.generate_signature(path, nonce, &postdata)?;
+        send(postdata, signature).await
     }
 
     /// Build the `AddOrder` form fields (without signature).
@@ -452,34 +487,12 @@ impl ExchangeClient for KrakenClient {
     }
 
     async fn get_balance(&self, asset: Option<&str>) -> Result<Vec<Balance>, ExchangeError> {
-        let path = "/0/private/Balance";
-        let url = format!("{}{}", BASE_URL, path);
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some("/Balance"), 1).await;
-        let nonce = Self::get_nonce();
-        let postdata = format!("nonce={}", nonce);
-
-        let signature = self.generate_signature(path, nonce, &postdata)?;
-
         trace!("Fetching Kraken balance");
-
-        let response = self
-            .client
-            .post(&url)
-            .header("API-Key", &self.api_key)
-            .header("API-Sign", signature)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(postdata)
-            .send()
+        let body = self
+            .post_signed("/Balance", "/0/private/Balance", |n| {
+                Ok(vec![("nonce", n.to_string())])
+            })
             .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
         let data: KrakenResponse<KrakenBalance> = serde_json::from_str(&body)?;
 
         if !data.error.is_empty() {
@@ -533,40 +546,15 @@ impl ExchangeClient for KrakenClient {
 
     async fn place_order(&self, order: &Order) -> Result<String, ExchangeError> {
         crate::client::validate_order(order)?;
-        let path = "/0/private/AddOrder";
-        let url = format!("{}{}", BASE_URL, path);
-
-        // Wait for the limiter before minting the nonce that gets signed, so
-        // nonces reach Kraken in the order they were issued.
         debug!(
             "Placing Kraken order: {:?} {} {} @ {:?}",
             order.side, order.quantity, order.pair, order.price
         );
-        self.rate_limiter.acquire(Some("/AddOrder"), 1).await;
-
-        let nonce = Self::get_nonce();
-        let form_data = Self::build_order_form(order, nonce)?;
-        let postdata = crate::client::form_encode(&form_data);
-
-        let signature = self.generate_signature(path, nonce, &postdata)?;
-
-        let response = self
-            .client
-            .post(&url)
-            .header("API-Key", &self.api_key)
-            .header("API-Sign", signature)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(postdata)
-            .send()
+        let body = self
+            .post_signed("/AddOrder", "/0/private/AddOrder", |n| {
+                Self::build_order_form(order, n)
+            })
             .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
         let data: KrakenResponse<KrakenOrderResult> = serde_json::from_str(&body)?;
 
         if !data.error.is_empty() {
@@ -588,34 +576,12 @@ impl ExchangeClient for KrakenClient {
     }
 
     async fn cancel_order(&self, order_id: &str) -> Result<(), ExchangeError> {
-        let path = "/0/private/CancelOrder";
-        let url = format!("{}{}", BASE_URL, path);
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some("/CancelOrder"), 1).await;
-        let nonce = Self::get_nonce();
-        let postdata = Self::cancel_postdata(nonce, order_id);
-
-        let signature = self.generate_signature(path, nonce, &postdata)?;
-
         debug!("Cancelling Kraken order: {}", order_id);
-
-        let response = self
-            .client
-            .post(&url)
-            .header("API-Key", &self.api_key)
-            .header("API-Sign", signature)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(postdata)
-            .send()
+        let body = self
+            .post_signed("/CancelOrder", "/0/private/CancelOrder", |n| {
+                Ok(Self::cancel_form(n, order_id))
+            })
             .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
         let data: KrakenResponse<serde_json::Value> = serde_json::from_str(&body)?;
 
         if !data.error.is_empty() {
@@ -712,7 +678,7 @@ mod tests {
 
     #[test]
     fn hostile_txid_cannot_inject_cancel_parameters() {
-        let body = KrakenClient::cancel_postdata(7, "O1&type=buy");
+        let body = crate::client::form_encode(&KrakenClient::cancel_form(7, "O1&type=buy"));
         let parsed: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
             .into_owned()
             .collect();
@@ -820,5 +786,60 @@ mod tests {
             .await
             .is_err());
         assert_eq!(minted(), before);
+    }
+
+    /// Two tasks must not mint nonces while another is still sending, or the
+    /// later nonce can overtake the earlier one on the wire.
+    #[tokio::test]
+    async fn nonce_mint_and_send_are_serialised_per_client() {
+        use std::sync::Mutex as StdMutex;
+        let c = KrakenClient::new("k".into(), "c2VjcmV0".into());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let sent = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let before = minted();
+
+        let call = |gate: Option<Arc<tokio::sync::Notify>>| {
+            let c = c.clone();
+            let sent = sent.clone();
+            async move {
+                c.signed_post(
+                    "/Balance",
+                    "/0/private/Balance",
+                    |n| Ok(vec![("nonce", n.to_string())]),
+                    |postdata, _sig| async move {
+                        let n: u64 = postdata.trim_start_matches("nonce=").parse().unwrap();
+                        sent.lock().unwrap().push(n);
+                        if let Some(g) = gate {
+                            g.notified().await;
+                        }
+                        Ok(String::new())
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        let first = call(Some(gate.clone()));
+        let second = call(None);
+        let driver = async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                minted() - before,
+                1,
+                "second call minted while first was sending"
+            );
+            gate.notify_one();
+        };
+        tokio::join!(first, second, driver);
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent[0] < sent[1],
+            "nonces reached the wire out of order: {sent:?}"
+        );
     }
 }

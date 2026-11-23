@@ -44,6 +44,8 @@ pub struct BitstampClient {
     api_secret: String,
     customer_id: String,
     rate_limiter: Arc<RateLimiter>,
+    /// Held from nonce minting until the response arrives.
+    send_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 // Prevent debug output from leaking credentials
@@ -78,6 +80,7 @@ impl BitstampClient {
             api_secret,
             customer_id,
             rate_limiter: Arc::new(RateLimiter::new(13, Some(8000 / 10))), // 13/sec, 800/min
+            send_lock: Arc::default(),
         }
     }
 
@@ -173,6 +176,54 @@ impl BitstampClient {
         Ok(open_rows(values, "id", "currency_pair", |v| {
             Self::open_order_from(serde_json::from_value(v)?, pair)
         }))
+    }
+
+    /// Send one signed private request and return the response body.
+    async fn post_signed(
+        &self,
+        endpoint: &str,
+        url: &str,
+        extra: Vec<(&'static str, String)>,
+    ) -> Result<String, ExchangeError> {
+        self.signed_post(endpoint, extra, |form| async move {
+            let response = self.client.post(url).form(&form).send().await?;
+            let status = response.status();
+            let body = response.text().await?;
+            if status.is_success() {
+                Ok(body)
+            } else {
+                Err(Self::parse_error(status.as_u16(), &body))
+            }
+        })
+        .await
+    }
+
+    /// Wait for the limiter, then mint the nonce, sign and send as one
+    /// uninterrupted step, so nonces reach Bitstamp in the order they were issued.
+    ///
+    /// ponytail: one lock per client holds the nonce across the whole round
+    /// trip, so a client's private calls run one at a time (throughput is
+    /// 1 / request latency); the nonce counter is process-wide, so two
+    /// clients on the same API key are not ordered against each other.
+    async fn signed_post<Fut>(
+        &self,
+        endpoint: &str,
+        extra: Vec<(&'static str, String)>,
+        send: impl FnOnce(Vec<(&'static str, String)>) -> Fut,
+    ) -> Result<String, ExchangeError>
+    where
+        Fut: std::future::Future<Output = Result<String, ExchangeError>>,
+    {
+        self.rate_limiter.acquire(Some(endpoint), 1).await;
+        let _turn = self.send_lock.lock().await;
+        let nonce = Self::get_nonce();
+        let mut form = vec![
+            ("key", self.api_key.clone()),
+            ("signature", self.generate_signature(nonce, "")),
+            ("nonce", nonce.to_string()),
+        ];
+        form.extend(extra);
+        send(form).await
     }
 
     /// Get current nonce with microsecond precision and uniqueness guarantee
@@ -345,31 +396,8 @@ impl ExchangeClient for BitstampClient {
 
     async fn get_balance(&self, asset: Option<&str>) -> Result<Vec<Balance>, ExchangeError> {
         let url = format!("{}/balance/", BASE_URL);
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some("/balance"), 1).await;
-        let nonce = Self::get_nonce();
-        let signature = self.generate_signature(nonce, "");
-
         trace!("Fetching Bitstamp balance");
-
-        let response = self
-            .client
-            .post(&url)
-            .form(&[
-                ("key", self.api_key.as_str()),
-                ("signature", &signature),
-                ("nonce", &nonce.to_string()),
-            ])
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
+        let body = self.post_signed("/balance", &url, vec![]).await?;
         let data: BitstampBalance = serde_json::from_str(&body)?;
 
         // Parse balance data (Bitstamp returns fields like "btc_balance", "btc_available", "btc_reserved")
@@ -425,31 +453,8 @@ impl ExchangeClient for BitstampClient {
             format!("{}/open_orders/all/", BASE_URL)
         };
 
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some("/open_orders"), 1).await;
-        let nonce = Self::get_nonce();
-        let signature = self.generate_signature(nonce, "");
-
         trace!("Fetching Bitstamp open orders");
-
-        let response = self
-            .client
-            .post(&url)
-            .form(&[
-                ("key", self.api_key.as_str()),
-                ("signature", &signature),
-                ("nonce", &nonce.to_string()),
-            ])
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
+        let body = self.post_signed("/open_orders", &url, vec![]).await?;
         Ok(parsed_orders(
             "bitstamp",
             Self::parse_open_rows(&body, pair)?,
@@ -475,28 +480,7 @@ impl ExchangeClient for BitstampClient {
             "Placing Bitstamp order: {:?} {} {} @ {:?}",
             order.side, order.quantity, order.pair, order.price
         );
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some(&endpoint), 1).await;
-
-        let nonce = Self::get_nonce();
-        let signature = self.generate_signature(nonce, "");
-        let nonce_str = nonce.to_string();
-        let mut form_data = vec![
-            ("key", self.api_key.clone()),
-            ("signature", signature),
-            ("nonce", nonce_str),
-        ];
-        form_data.extend(order_fields);
-
-        let response = self.client.post(&url).form(&form_data).send().await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        let body = response.text().await?;
+        let body = self.post_signed(&endpoint, &url, order_fields).await?;
         let data: BitstampOrderResponse = serde_json::from_str(&body)?;
 
         Ok(data.id)
@@ -504,31 +488,9 @@ impl ExchangeClient for BitstampClient {
 
     async fn cancel_order(&self, order_id: &str) -> Result<(), ExchangeError> {
         let url = format!("{}/cancel_order/", BASE_URL);
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter.acquire(Some("/cancel_order"), 1).await;
-        let nonce = Self::get_nonce();
-        let signature = self.generate_signature(nonce, "");
-
         debug!("Cancelling Bitstamp order: {}", order_id);
-
-        let response = self
-            .client
-            .post(&url)
-            .form(&[
-                ("key", self.api_key.as_str()),
-                ("signature", &signature),
-                ("nonce", &nonce.to_string()),
-                ("id", order_id),
-            ])
-            .send()
+        self.post_signed("/cancel_order", &url, vec![("id", order_id.to_string())])
             .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
         Ok(())
     }
 
@@ -543,35 +505,9 @@ impl ExchangeClient for BitstampClient {
             format!("{}/cancel_all_orders/", BASE_URL)
         };
 
-        // Wait for the limiter before minting the nonce that gets signed.
-        self.rate_limiter
-            .acquire(Some("/cancel_all_orders"), 1)
-            .await;
-        let nonce = Self::get_nonce();
-        let signature = self.generate_signature(nonce, "");
-
         debug!("Cancelling all Bitstamp orders for {:?}", pair);
+        let body = self.post_signed("/cancel_all_orders", &url, vec![]).await?;
 
-        let response = self
-            .client
-            .post(&url)
-            .form(&[
-                ("key", self.api_key.as_str()),
-                ("signature", &signature),
-                ("nonce", &nonce.to_string()),
-            ])
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await?;
-            return Err(Self::parse_error(status.as_u16(), &body));
-        }
-
-        // Bitstamp returns {"success": true} or {"canceled": [...]}
-        // Count cancelled orders if available
-        let body = response.text().await?;
         if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&body) {
             if let Some(canceled) = resp.get("canceled").and_then(|v| v.as_array()) {
                 return Ok(canceled.len() as u32);
@@ -719,5 +655,55 @@ mod tests {
                 .is_err()
         );
         assert_eq!(minted(), before);
+    }
+
+    /// Two tasks must not mint nonces while another is still sending, or the
+    /// later nonce can overtake the earlier one on the wire.
+    #[tokio::test]
+    async fn nonce_mint_and_send_are_serialised_per_client() {
+        use std::sync::Mutex as StdMutex;
+        let c = BitstampClient::new("k".into(), "s".into(), "c".into());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let sent = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let before = minted();
+
+        let call = |gate: Option<Arc<tokio::sync::Notify>>| {
+            let c = c.clone();
+            let sent = sent.clone();
+            async move {
+                c.signed_post("/balance", vec![], |form| async move {
+                    let n: u64 = find(&form, "nonce").unwrap().parse().unwrap();
+                    sent.lock().unwrap().push(n);
+                    if let Some(g) = gate {
+                        g.notified().await;
+                    }
+                    Ok(String::new())
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        let first = call(Some(gate.clone()));
+        let second = call(None);
+        let driver = async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                minted() - before,
+                1,
+                "second call minted while first was sending"
+            );
+            gate.notify_one();
+        };
+        tokio::join!(first, second, driver);
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent[0] < sent[1],
+            "nonces reached the wire out of order: {sent:?}"
+        );
     }
 }
