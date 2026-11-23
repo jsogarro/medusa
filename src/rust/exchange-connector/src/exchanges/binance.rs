@@ -21,6 +21,13 @@ type HmacSha256 = Hmac<Sha256>;
 
 const BASE_URL: &str = "https://api.binance.com";
 
+#[cfg(test)]
+thread_local! {
+    /// Signing timestamps taken on this thread, so tests can prove a request
+    /// queued behind the rate limiter has not read the clock yet.
+    static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Binance exchange client
 ///
 /// # Security
@@ -148,6 +155,8 @@ impl BinanceClient {
         }
 
         let url = format!("{}/api/v3/openOrders", BASE_URL);
+        // Wait for the limiter before taking the timestamp that gets signed.
+        self.rate_limiter.acquire(Some("/openOrders"), 1).await;
         let timestamp = Self::get_timestamp_ms();
 
         let mut query_params = vec![("timestamp", timestamp.to_string())];
@@ -160,7 +169,6 @@ impl BinanceClient {
         query_params.push(("signature", signature));
 
         trace!("Fetching Binance open orders");
-        self.rate_limiter.acquire(Some("/openOrders"), 1).await;
 
         let response = self
             .client
@@ -222,6 +230,8 @@ impl BinanceClient {
 
     /// Get current timestamp in milliseconds
     fn get_timestamp_ms() -> u64 {
+        #[cfg(test)]
+        CLOCK_READS.with(|c| c.set(c.get() + 1));
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -470,12 +480,12 @@ impl ExchangeClient for BinanceClient {
         }
 
         let url = format!("{}/api/v3/account", BASE_URL);
+        trace!("Fetching Binance balance");
+        // Wait for the limiter before taking the timestamp that gets signed.
+        self.rate_limiter.acquire(Some("/account"), 1).await;
         let timestamp = Self::get_timestamp_ms();
         let query_string = format!("timestamp={}", timestamp);
         let signature = self.generate_signature(&query_string);
-
-        trace!("Fetching Binance balance");
-        self.rate_limiter.acquire(Some("/account"), 1).await;
 
         let response = self
             .client
@@ -623,6 +633,9 @@ impl ExchangeClient for BinanceClient {
 impl BinanceClient {
     async fn cancel_symbol_order(&self, symbol: &str, order_id: &str) -> Result<(), ExchangeError> {
         let url = format!("{}/api/v3/order", BASE_URL);
+        debug!("Cancelling Binance order: {}", order_id);
+        // Wait for the limiter before taking the timestamp that gets signed.
+        self.rate_limiter.acquire(Some("/order"), 1).await;
         let timestamp = Self::get_timestamp_ms();
         let symbol = symbol.to_string();
 
@@ -634,9 +647,6 @@ impl BinanceClient {
 
         let query_string = crate::client::form_encode(&params);
         let signature = self.generate_signature(&query_string);
-
-        debug!("Cancelling Binance order: {}", order_id);
-        self.rate_limiter.acquire(Some("/order"), 1).await;
 
         let response = self
             .client
@@ -1131,5 +1141,39 @@ mod tests {
         let parsed = crate::client::parsed_orders("binance", rows);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id.as_deref(), Some("1"));
+    }
+
+    /// A request queued behind the rate limiter must not have read the clock
+    /// yet, or its signed timestamp goes stale while it waits.
+    #[tokio::test]
+    async fn queued_signed_requests_read_no_clock_until_released() {
+        use std::time::Duration;
+        let c = BinanceClient::new("k".into(), "s".into());
+        for ep in ["/account", "/openOrders", "/order"] {
+            c.rate_limiter.set_endpoint_limit(ep, 1).await;
+            while c.rate_limiter.try_acquire(Some(ep), 1).await {}
+        }
+        let reads = || CLOCK_READS.with(|r| r.get());
+        let before = reads();
+        let wait = Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, c.get_balance(None))
+            .await
+            .is_err());
+        assert_eq!(reads(), before, "get_balance read the clock early");
+        assert!(tokio::time::timeout(wait, c.fetch_open_rows(None))
+            .await
+            .is_err());
+        assert_eq!(reads(), before, "open orders read the clock early");
+        assert!(
+            tokio::time::timeout(wait, c.cancel_symbol_order("BTCUSDT", "1"))
+                .await
+                .is_err()
+        );
+        assert_eq!(reads(), before, "cancel read the clock early");
+        let order = crate::client::tests::sample_order();
+        assert!(tokio::time::timeout(wait, c.place_order(&order))
+            .await
+            .is_err());
+        assert_eq!(reads(), before, "place_order read the clock early");
     }
 }

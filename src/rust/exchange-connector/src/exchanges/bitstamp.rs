@@ -25,6 +25,13 @@ const BASE_URL: &str = "https://www.bitstamp.net/api/v2";
 // Security: Atomic counter for nonce uniqueness
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Nonces minted on this thread; tests assert on it because the global
+    /// counter is shared with every concurrently running test.
+    static MINTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Bitstamp REST client
 ///
 /// # Security
@@ -175,6 +182,8 @@ impl BitstampClient {
     /// even under high-frequency trading conditions. Guarantees strictly increasing
     /// nonces even if called multiple times within the same microsecond.
     fn get_nonce() -> u64 {
+        #[cfg(test)]
+        MINTED.with(|c| c.set(c.get() + 1));
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -670,6 +679,10 @@ mod tests {
         assert!(BitstampClient::open_order_from(open_row(""), None).is_err());
     }
 
+    fn minted() -> u64 {
+        MINTED.with(|c| c.get())
+    }
+
     /// A request queued behind the rate limiter must not have taken (and
     /// signed) its nonce yet, or it would reach the venue out of order.
     #[tokio::test]
@@ -681,11 +694,12 @@ mod tests {
             "/open_orders",
             "/cancel_order",
             "/cancel_all_orders",
+            "/buy/btcusd/",
         ] {
             c.rate_limiter.set_endpoint_limit(ep, 1).await;
             while c.rate_limiter.try_acquire(Some(ep), 1).await {}
         }
-        let before = NONCE_COUNTER.load(Ordering::Acquire);
+        let before = minted();
         let wait = Duration::from_millis(50);
         assert!(tokio::time::timeout(wait, c.get_balance(None))
             .await
@@ -699,6 +713,11 @@ mod tests {
         assert!(tokio::time::timeout(wait, c.cancel_all_orders(None))
             .await
             .is_err());
-        assert_eq!(NONCE_COUNTER.load(Ordering::Acquire), before);
+        assert!(
+            tokio::time::timeout(wait, c.place_order(&crate::client::tests::sample_order()))
+                .await
+                .is_err()
+        );
+        assert_eq!(minted(), before);
     }
 }

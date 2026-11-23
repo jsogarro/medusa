@@ -27,6 +27,13 @@ const BASE_URL: &str = "https://api.kraken.com";
 // Security: Atomic counter for nonce uniqueness
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Nonces minted on this thread; tests assert on it because the global
+    /// counter is shared with every concurrently running test.
+    static MINTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Kraken exchange client
 ///
 /// # Security
@@ -234,6 +241,8 @@ impl KrakenClient {
     /// # Security
     /// Uses microsecond timestamps with atomic counter for collision prevention.
     fn get_nonce() -> u64 {
+        #[cfg(test)]
+        MINTED.with(|c| c.set(c.get() + 1));
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -778,17 +787,21 @@ mod tests {
         assert_eq!(parsed[0].id.as_deref(), Some("OAAA-1"));
     }
 
+    fn minted() -> u64 {
+        MINTED.with(|c| c.get())
+    }
+
     /// A request queued behind the rate limiter must not have taken (and
     /// signed) its nonce yet, or it would reach the venue out of order.
     #[tokio::test]
     async fn queued_signed_requests_take_no_nonce_until_released() {
         use std::time::Duration;
         let c = KrakenClient::new("k".into(), "c2VjcmV0".into());
-        for ep in ["/Balance", "/OpenOrders", "/CancelOrder"] {
+        for ep in ["/Balance", "/OpenOrders", "/CancelOrder", "/AddOrder"] {
             c.rate_limiter.set_endpoint_limit(ep, 1).await;
             while c.rate_limiter.try_acquire(Some(ep), 1).await {}
         }
-        let before = NONCE_COUNTER.load(Ordering::Acquire);
+        let before = minted();
         let wait = Duration::from_millis(50);
         assert!(tokio::time::timeout(wait, c.get_balance(None))
             .await
@@ -799,6 +812,13 @@ mod tests {
         assert!(tokio::time::timeout(wait, c.cancel_order("O1"))
             .await
             .is_err());
-        assert_eq!(NONCE_COUNTER.load(Ordering::Acquire), before);
+        let order = Order {
+            client_order_id: Some("cid-1".into()),
+            ..crate::client::tests::sample_order()
+        };
+        assert!(tokio::time::timeout(wait, c.place_order(&order))
+            .await
+            .is_err());
+        assert_eq!(minted(), before);
     }
 }
