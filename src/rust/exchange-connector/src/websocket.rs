@@ -346,12 +346,16 @@ where
 
     // Heartbeat interval
     let mut heartbeat = interval(config.heartbeat_interval);
-    let mut last_pong = Instant::now();
+    // Any inbound frame proves the peer is alive, not only pongs.
+    let mut last_seen = Instant::now();
 
     loop {
         tokio::select! {
             // Incoming message from server
             msg = read.next() => {
+                if matches!(msg, Some(Ok(_))) {
+                    last_seen = Instant::now();
+                }
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         trace!("Received text: {}", text);
@@ -380,7 +384,6 @@ where
                     }
                     Some(Ok(Message::Pong(_))) => {
                         trace!("Received pong");
-                        last_pong = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) => {
                         info!("Server closed connection");
@@ -420,10 +423,10 @@ where
                     return lost(format!("failed to send heartbeat: {e}"));
                 }
 
-                // Check if we've received a pong recently
-                let elapsed = last_pong.elapsed();
+                // Check if we've heard from the peer recently
+                let elapsed = last_seen.elapsed();
                 if elapsed > config.heartbeat_interval * 3 {
-                    return lost(format!("no pong for {elapsed:?}"));
+                    return lost(format!("nothing received for {elapsed:?}"));
                 }
             }
         }
@@ -647,6 +650,32 @@ mod tests {
         // No traffic at all: only the heartbeat timer can notice.
         let (r, _) = session(vec![], true, Duration::from_millis(10), vec![]).await;
         assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn any_inbound_frame_counts_as_liveness() {
+        // The venue streams data but never answers pings: the session must
+        // survive well past three heartbeats and only end when the stream does.
+        let heartbeat = Duration::from_millis(30);
+        let chatter = futures_util::stream::unfold(0u32, |n| async move {
+            if n == 30 {
+                return None;
+            }
+            sleep(Duration::from_millis(10)).await;
+            Some((Ok::<_, std::io::Error>(Message::Text("tick".into())), n + 1))
+        });
+        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let r = run_session(
+            &cfg(heartbeat),
+            futures_util::sink::drain::<Message>(),
+            Box::pin(chatter),
+            &mut cmd_rx,
+            &msg_tx,
+        )
+        .await;
+        let why = r.unwrap_err().to_string();
+        assert!(why.contains("stream ended"), "torn down early: {why}");
     }
 
     #[tokio::test]
