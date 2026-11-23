@@ -26,11 +26,11 @@ initRateLimits:{[]
 
 / Refill token bucket (called periodically or on-demand)
 / PERFORMANCE: Optimized vectorized refill calculation
-refillTokens:{[exchange]
-  if[not exchange in key .risk.globalRateLimits;:(::)];
+refillTokens:{[ex]
+  if[not ex in key .risk.globalRateLimits;:(::)];
 
   / Use keyed table indexing for O(1) lookup
-  limit:.risk.globalRateLimits[exchange];
+  limit:.risk.globalRateLimits[ex];
 
   / Calculate time elapsed since last refill (in seconds)
   elapsed:`float$(.z.p - limit`lastRefill) % 1000000000;
@@ -39,36 +39,36 @@ refillTokens:{[exchange]
   newTokens:(limit[`currentTokens] + (limit[`maxRate] * elapsed)) & limit`burstSize;
 
   / Update atomically
-  update currentTokens:newTokens, lastRefill:.z.p from `.risk.globalRateLimits where exchange=exchange;
+  update currentTokens:newTokens, lastRefill:.z.p from `.risk.globalRateLimits where exchange=ex;
  };
 
 / Check rate limit (pre-trade)
 / Returns: (pass:boolean; reason:symbol; detail:dictionary)
 / HOT PATH: <5μs per check
-checkRateLimit:{[exchange;sym]
+checkRateLimit:{[ex;sym]
   / FAIL-SAFE: reject if no limits configured
-  if[not exchange in key .risk.globalRateLimits;
-    :(0b;`noRateLimitConfigured;`exchange`sym!(exchange;sym))
+  if[not ex in key .risk.globalRateLimits;
+    :(0b;`noRateLimitConfigured;`exchange`sym!(ex;sym))
   ];
 
   / Refill tokens before checking
-  refillTokens[exchange];
+  refillTokens[ex];
 
   / Use keyed table indexing for O(1) lookup
-  limit:.risk.globalRateLimits[exchange];
+  limit:.risk.globalRateLimits[ex];
 
   / Check if we have at least 1 token available
   if[limit[`currentTokens] < 1.0;
     / Log rate limit event
-    `.risk.rateLimitEvents insert (.z.p;exchange;sym;`rejected;limit`currentTokens);
-    :(0b;`rateLimitExceeded;`exchange`sym`tokens!(exchange;sym;limit`currentTokens))
+    `.risk.rateLimitEvents insert (.z.p;ex;sym;`rejected;limit`currentTokens);
+    :(0b;`rateLimitExceeded;`exchange`sym`tokens!(ex;sym;limit`currentTokens))
   ];
 
   / Consume 1 token
-  update currentTokens:currentTokens-1.0 from `.risk.globalRateLimits where exchange=exchange;
+  update currentTokens:currentTokens-1.0 from `.risk.globalRateLimits where exchange=ex;
 
   / Log successful check
-  `.risk.rateLimitEvents insert (.z.p;exchange;sym;`allowed;limit[`currentTokens]-1.0);
+  `.risk.rateLimitEvents insert (.z.p;ex;sym;`allowed;limit[`currentTokens]-1.0);
 
   / All checks passed
   (1b;`;()!())

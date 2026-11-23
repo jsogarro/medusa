@@ -19,7 +19,7 @@ initMarketImpact:{[]
     `BTCUSD`ETHUSD`BTCUSD`ETHUSD;
     5 5 5 5f;
     10 10 10 10f;
-    .z.p .z.p .z.p .z.p
+    4#.z.p
   );
 
   / Initialize orderbook snapshot table (populated from TP updates)
@@ -39,13 +39,13 @@ initMarketImpact:{[]
 
 / Calculate available book depth for a given size
 / Helper function (not part of hot path)
-calcBookDepth:{[exchange;sym;side;targetSize]
+calcBookDepth:{[ex;sy;side;targetSize]
   / Get orderbook snapshot for this exchange/sym
   / side: `buy means we're buying (lift asks), `sell means we're selling (hit bids)
   bookSide:$[side=`buy;`ask;`bid];
 
   / Get sorted book levels
-  book:select from .risk.orderbook where exchange=exchange, sym=sym, side=bookSide;
+  book:select from .risk.orderbook where exchange=ex, sym=sy, side=bookSide;
 
   / If no book data, return null
   if[0 = count book; :0n];
@@ -124,9 +124,9 @@ setMarketImpactLimit:{[exchange;sym;warnPct;rejectPct]
  };
 
 / Get book liquidity for a symbol (monitoring/debugging)
-getBookLiquidity:{[exchange;sym]
-  bidBook:select from .risk.orderbook where exchange=exchange, sym=sym, side=`bid;
-  askBook:select from .risk.orderbook where exchange=exchange, sym=sym, side=`ask;
+getBookLiquidity:{[ex;sy]
+  bidBook:select from .risk.orderbook where exchange=ex, sym=sy, side=`bid;
+  askBook:select from .risk.orderbook where exchange=ex, sym=sy, side=`ask;
 
   `bid`ask`bidDepth`askDepth`bidLevels`askLevels!(
     bidBook;

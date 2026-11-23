@@ -135,24 +135,24 @@ checkAssetConcentration:{[sym;qty;price]
  };
 
 / Update concentration after fill (post-fill)
-updateConcentration:{[exchange;sym;qty;price]
+updateConcentration:{[ex;sy;qty;price]
   notional:.money.mul[.money.new[abs qty;`USD]; price]`amount;
 
   / Update exchange concentration
-  if[exchange in key .risk.exchangeConcentration;
-    update currentValue:currentValue+notional from `.risk.exchangeConcentration where exchange=exchange;
+  if[ex in key .risk.exchangeConcentration;
+    update currentValue:currentValue+notional from `.risk.exchangeConcentration where exchange=ex;
   ];
 
   / Update asset concentration
-  if[sym in key .risk.assetConcentration;
-    update currentValue:currentValue+notional from `.risk.assetConcentration where sym=sym;
+  if[sy in key .risk.assetConcentration;
+    update currentValue:currentValue+notional from `.risk.assetConcentration where sym=sy;
   ];
 
   / Recalculate percentages
   recalcConcentration[];
 
   / Log event
-  `.risk.concentrationEvents insert (.z.p;`updated;exchange;sym;`accepted;0.0;0.0;0.0);
+  `.risk.concentrationEvents insert (.z.p;`updated;ex;sy;`accepted;0.0;0.0;0.0);
  };
 
 / Update portfolio total value (called periodically or on major events)

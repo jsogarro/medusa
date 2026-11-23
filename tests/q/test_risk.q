@@ -99,9 +99,11 @@ test_risk_setOrderSizeLimit:{
   / Set strategy limit
   .risk.setOrderSizeLimit[`strat6; 100000j; 50000000j];
 
+  / setOrderSizeLimit[strategy; maxOrderQty; maxDailyVolume]
   entry:.risk.orderSizeLimits[`strat6];
-  .test.assertEqual["Min order size set"; 100000j; entry`minOrderQty];
-  .test.assertEqual["Max order size set"; 50000000j; entry`maxOrderQty];
+  .test.assertEqual["Max order size set"; 100000j; entry`maxOrderQty];
+  .test.assertEqual["Max daily volume set"; 50000000j; entry`maxDailyVolume];
+  .test.assertEqual["Min order size defaults to zero"; 0j; entry`minOrderQty];
  }
 
 test_risk_setGlobalOrderSizeLimit:{
@@ -115,10 +117,10 @@ test_risk_setGlobalOrderSizeLimit:{
 
 test_risk_checkOrderSizeLimit_pass:{
   / Set limits
-  .risk.setOrderSizeLimit[`strat7; 100000j; 10000000j];
+  .risk.setOrderSizeLimit[`strat7; 1000000j; 10000000j];
   .risk.setGlobalOrderSizeLimit[50000j; 50000000j];
 
-  / Check valid order size
+  / Check valid order size (500000 is within the 1000000 per-order max)
   result:.risk.checkOrderSizeLimit[`strat7; 500000j];
   .test.assert["Valid size passes"; result 0];
  }
@@ -253,7 +255,7 @@ test_risk_validateOrder_pass:{
   / Set up all limits
   .risk.setPositionLimit[`stratTest; `BTCUSD; 10000000j; 5000000j];
   .risk.setGlobalPositionLimit[`BTCUSD; 100000000j; 50000000j];
-  .risk.setOrderSizeLimit[`stratTest; 100000j; 10000000j];
+  .risk.setOrderSizeLimit[`stratTest; 1000000j; 10000000j];
   .risk.setGlobalOrderSizeLimit[50000j; 50000000j];
   .risk.deactivateEmergencyStop[`cleanup];
   update breached:0b from `.risk.drawdownState;

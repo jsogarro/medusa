@@ -26,19 +26,19 @@ setGlobalExposureLimit:{[maxNotional]
  };
 
 / Update exposure (called on position change)
-updateExposure:{[exchange;sym;qty;price]
+updateExposure:{[ex;sym;qty;price]
   notional:roundNotional[abs[qty]*price];  / HIGH-1 fix: precision guarantee
 
   / SAFETY CHECK: Ensure exchange entry exists (fail-safe)
-  if[not exchange in key .risk.exposureLimits;
+  if[not ex in key .risk.exposureLimits;
     / CRITICAL: Log error and reject fill (limits must be set before trading)
-    .risk.logRiskEvent[.z.p;`unconfiguredExchangeExposure;`;sym;exchange;`qty`price`notional!(qty;price;notional);`reject;`critical];
-    -1 "CRITICAL: Attempted to update exposure for unconfigured exchange: ",string[exchange];
+    .risk.logRiskEvent[.z.p;`unconfiguredExchangeExposure;`;sym;ex;`qty`price`notional!(qty;price;notional);`reject;`critical];
+    -1 "CRITICAL: Attempted to update exposure for unconfigured exchange: ",string[ex];
     :(::)
   ];
   / ATOMIC: Update both exchange and global exposure in one operation
   / Update exchange-level exposure
-  update currentNotional:currentNotional+notional from `.risk.exposureLimits where exchange=exchange;
+  update currentNotional:currentNotional+notional from `.risk.exposureLimits where exchange=ex;
 
   / Update global exposure (single-row table — use indexed assignment)
   / SAFETY: Validate table has exactly 1 row

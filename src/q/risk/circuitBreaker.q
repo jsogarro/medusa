@@ -46,20 +46,20 @@ initCircuitBreakers:{[]
  };
 
 / Record trade result and update circuit breaker state (post-fill)
-recordTradeResult:{[strategy;pnl]
+recordTradeResult:{[strat;pnl]
   / Determine if trade was a win or loss
   result:$[pnl >= 0.0;`win;`loss];
 
   / SAFETY CHECK: Ensure strategy entry exists
-  if[not strategy in key .risk.circuitBreakerState;
+  if[not strat in key .risk.circuitBreakerState;
     / Auto-create with defaults
-    `.risk.circuitBreakerConfig upsert ([] strategy:enlist strategy; consecutiveLossThreshold:enlist 5i; basePauseDuration:enlist 300i; maxPauseDuration:enlist 3600i);
-    `.risk.circuitBreakerState upsert ([] strategy:enlist strategy; consecutiveLosses:enlist 0i; breachCount:enlist 0i; active:enlist 0b; pausedUntil:enlist 0Np; lastTradeResult:enlist `; lastUpdate:enlist .z.p);
+    `.risk.circuitBreakerConfig upsert ([] strategy:enlist strat; consecutiveLossThreshold:enlist 5i; basePauseDuration:enlist 300i; maxPauseDuration:enlist 3600i);
+    `.risk.circuitBreakerState upsert ([] strategy:enlist strat; consecutiveLosses:enlist 0i; breachCount:enlist 0i; active:enlist 0b; pausedUntil:enlist 0Np; lastTradeResult:enlist `; lastUpdate:enlist .z.p);
   ];
 
   / Use keyed table indexing for O(1) lookup
-  state:.risk.circuitBreakerState[strategy];
-  config:.risk.circuitBreakerConfig[strategy];
+  state:.risk.circuitBreakerState[strat];
+  config:.risk.circuitBreakerConfig[strat];
 
   / Update consecutive loss counter
   newLosses:$[result=`loss;state[`consecutiveLosses]+1;0i];
@@ -69,37 +69,37 @@ recordTradeResult:{[strategy;pnl]
 
   / If breached, trigger circuit breaker
   if[breached;
-    triggerCircuitBreaker[strategy];
+    triggerCircuitBreaker[strat];
   ];
 
   / Update state
-  update consecutiveLosses:newLosses, lastTradeResult:result, lastUpdate:.z.p from `.risk.circuitBreakerState where strategy=strategy;
+  update consecutiveLosses:newLosses, lastTradeResult:result, lastUpdate:.z.p from `.risk.circuitBreakerState where strategy=strat;
 
   / Log event
-  `.risk.circuitBreakerEvents insert (.z.p;strategy;result;newLosses;breached;pnl);
+  `.risk.circuitBreakerEvents insert (.z.p;strat;result;newLosses;breached;pnl);
  };
 
 / Trigger circuit breaker for a strategy
-triggerCircuitBreaker:{[strategy]
+triggerCircuitBreaker:{[strat]
   / Use keyed table indexing for O(1) lookup
-  state:.risk.circuitBreakerState[strategy];
-  config:.risk.circuitBreakerConfig[strategy];
+  state:.risk.circuitBreakerState[strat];
+  config:.risk.circuitBreakerConfig[strat];
 
   / Calculate pause duration with exponential backoff
   / Duration = min(basePauseDuration * 2^breachCount, maxPauseDuration)
-  breachCount:state`breachCount;
-  pauseDuration:min[config[`basePauseDuration] * `long$2 xexp breachCount; config`maxPauseDuration];
-  pausedUntil:.z.p + `long$pauseDuration * 1000000000; / convert seconds to nanoseconds
+  nBreaches:state`breachCount;
+  pauseDuration:min[config[`basePauseDuration] * `long$2 xexp nBreaches; config`maxPauseDuration];
+  resumeAt:.z.p + `long$pauseDuration * 1000000000; / convert seconds to nanoseconds
 
-  / Update state
-  update active:1b, breachCount:breachCount+1, pausedUntil:pausedUntil, lastUpdate:.z.p from `.risk.circuitBreakerState where strategy=strategy;
+  / Update state (locals are named so they do not collide with the breachCount/pausedUntil columns)
+  update active:1b, breachCount:nBreaches+1, pausedUntil:resumeAt, lastUpdate:.z.p from `.risk.circuitBreakerState where strategy=strat;
 
   / Log event
-  .risk.logRiskEvent[.z.p;`circuitBreakerTriggered;strategy;`;`;
-    `consecutiveLosses`breachCount`pauseDuration`pausedUntil!(state`consecutiveLosses;breachCount+1;pauseDuration;pausedUntil);
+  .risk.logRiskEvent[.z.p;`circuitBreakerTriggered;strat;`;`;
+    `consecutiveLosses`breachCount`pauseDuration`pausedUntil!(state`consecutiveLosses;nBreaches+1;pauseDuration;resumeAt);
     `halt;`critical];
 
-  -1 "CIRCUIT BREAKER TRIGGERED: ",string[strategy]," paused for ",string[pauseDuration]," seconds (breach #",string[breachCount+1],")";
+  -1 "CIRCUIT BREAKER TRIGGERED: ",string[strat]," paused for ",string[pauseDuration]," seconds (breach #",string[nBreaches+1],")";
 
   / Check if global circuit breaker should be triggered
   activeBreaches:exec count i from .risk.circuitBreakerState where active=1b;
@@ -178,14 +178,14 @@ checkCircuitBreaker:{[strategy]
  };
 
 / Resume circuit breaker for a strategy (auto-called when pause expires)
-resumeCircuitBreaker:{[strategy]
+resumeCircuitBreaker:{[strat]
   / Update state
-  update active:0b, consecutiveLosses:0i, lastUpdate:.z.p from `.risk.circuitBreakerState where strategy=strategy;
+  update active:0b, consecutiveLosses:0i, lastUpdate:.z.p from `.risk.circuitBreakerState where strategy=strat;
 
   / Log event
-  .risk.logRiskEvent[.z.p;`circuitBreakerResumed;strategy;`;`;()!();`resume;`info];
+  .risk.logRiskEvent[.z.p;`circuitBreakerResumed;strat;`;`;()!();`resume;`info];
 
-  -1 "Circuit breaker resumed: ",string[strategy];
+  -1 "Circuit breaker resumed: ",string[strat];
  };
 
 / Get circuit breaker status for monitoring
