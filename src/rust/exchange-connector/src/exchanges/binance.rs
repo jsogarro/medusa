@@ -155,11 +155,7 @@ impl BinanceClient {
             query_params.push(("symbol", Self::normalize_pair(p)));
         }
 
-        let query_string = query_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
+        let query_string = crate::client::form_encode(&query_params);
         let signature = self.generate_signature(&query_string);
         query_params.push(("signature", signature));
 
@@ -556,11 +552,7 @@ impl ExchangeClient for BinanceClient {
         self.rate_limiter.acquire(Some("/order"), 1).await;
         let mut params = Self::build_order_params(order, Self::get_timestamp_ms())?;
 
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
+        let query_string = crate::client::form_encode(&params);
         let signature = self.generate_signature(&query_string);
         params.push(("signature", signature));
 
@@ -640,11 +632,7 @@ impl BinanceClient {
             ("timestamp", timestamp.to_string()),
         ];
 
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
+        let query_string = crate::client::form_encode(&params);
         let signature = self.generate_signature(&query_string);
 
         debug!("Cancelling Binance order: {}", order_id);
@@ -1036,6 +1024,23 @@ mod tests {
         assert_eq!(find(&p, "price"), Some("50000"));
         assert_eq!(find(&p, "timeInForce"), Some("GTC"));
         assert_eq!(find(&p, "timestamp"), Some("123"));
+    }
+
+    #[test]
+    fn signed_query_string_is_encoded_like_the_request() {
+        // The signature must cover the bytes reqwest sends, and a hostile
+        // symbol must stay one parameter value.
+        let order = Order {
+            pair: "A&side=SELL/USD".into(),
+            ..crate::client::tests::sample_order()
+        };
+        let params = BinanceClient::build_order_params(&order, 1).unwrap();
+        let qs = crate::client::form_encode(&params);
+        let sides = url::form_urlencoded::parse(qs.as_bytes())
+            .filter(|(k, _)| k == "side")
+            .count();
+        assert_eq!(sides, 1, "{qs}");
+        assert!(qs.contains("symbol=A%26SIDE%3DSELLUSDT"), "{qs}");
     }
 
     #[test]

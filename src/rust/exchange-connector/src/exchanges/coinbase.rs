@@ -256,7 +256,7 @@ impl CoinbaseClient {
             let mut path =
                 "/api/v3/brokerage/orders/historical/batch?order_status=OPEN".to_string();
             if let Some(p) = pair {
-                path.push_str(&format!("&product_ids={}", Self::normalize_pair(p)));
+                path.push_str(&format!("&product_ids={}", Self::pair_query_value(p)));
             }
             let url = format!("{}{}", self.base_url(), path);
             let headers = self.generate_advanced_auth_headers("GET", &path)?;
@@ -279,7 +279,7 @@ impl CoinbaseClient {
                 "{}{}?product_id={}",
                 self.base_url(),
                 path,
-                Self::normalize_pair(p)
+                Self::pair_query_value(p)
             )
         } else {
             format!("{}{}", self.base_url(), path)
@@ -523,6 +523,11 @@ impl CoinbaseClient {
                     .and_then(|value| value.parse::<f64>().ok())
             })
         })
+    }
+
+    /// The product id as a URL query value, so a hostile pair cannot add parameters.
+    fn pair_query_value(pair: &str) -> String {
+        crate::client::url_encode(&Self::normalize_pair(pair))
     }
 
     /// Normalize pair format (e.g., "BTC/USD" -> "BTC-USD")
@@ -1267,7 +1272,7 @@ impl ExchangeClient for CoinbaseClient {
                 "{}{}?product_id={}",
                 self.base_url(),
                 path,
-                Self::normalize_pair(p)
+                Self::pair_query_value(p)
             )
         } else {
             format!("{}{}", self.base_url(), path)
@@ -1699,6 +1704,14 @@ mod tests {
         let parsed = crate::client::parsed_orders("coinbase", rows);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].order_type, OrderType::StopLossLimit);
+    }
+
+    #[test]
+    fn hostile_pair_cannot_inject_query_parameters() {
+        assert_eq!(
+            CoinbaseClient::pair_query_value("btc/usd&limit=1"),
+            "BTC-USD%26LIMIT%3D1"
+        );
     }
 
     #[test]

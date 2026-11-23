@@ -111,6 +111,22 @@ pub(crate) fn parsed_orders(venue: &str, rows: Vec<OpenRow>) -> Vec<Order> {
         .collect()
 }
 
+/// Percent-encode one form/query value so it cannot add or alter parameters.
+pub(crate) fn url_encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+/// Encode `key=value` pairs as `application/x-www-form-urlencoded`. The one
+/// place venues build a body or a signed query string, so every value is
+/// escaped the same way it is sent.
+pub(crate) fn form_encode(fields: &[(&str, String)]) -> String {
+    fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// A venue order status we do not recognise is an error, never a guess.
 pub(crate) fn unknown_status(s: &str) -> ExchangeError {
     ExchangeError::Other(format!("Unrecognized order status '{s}'"))
@@ -278,6 +294,17 @@ pub(crate) mod tests {
         ] {
             assert_eq!(parse_order_type(raw).unwrap(), want, "{raw}");
         }
+    }
+
+    #[test]
+    fn form_encode_escapes_every_value() {
+        let enc = form_encode(&[("a", "x&b=2".to_string()), ("c", "d e#".to_string())]);
+        assert_eq!(enc, "a=x%26b%3D2&c=d+e%23");
+        let back: Vec<_> = url::form_urlencoded::parse(enc.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0], ("a".to_string(), "x&b=2".to_string()));
     }
 
     fn row(id: &str, ok: bool) -> OpenRow {

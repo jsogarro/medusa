@@ -189,6 +189,11 @@ impl KrakenClient {
         Self::parse_open_rows(&response.text().await?)
     }
 
+    /// Form body for `CancelOrder`.
+    fn cancel_postdata(nonce: u64, txid: &str) -> String {
+        crate::client::form_encode(&[("nonce", nonce.to_string()), ("txid", txid.to_string())])
+    }
+
     /// Build the `AddOrder` form fields (without signature).
     fn build_order_form(
         order: &Order,
@@ -532,11 +537,7 @@ impl ExchangeClient for KrakenClient {
 
         let nonce = Self::get_nonce();
         let form_data = Self::build_order_form(order, nonce)?;
-        let postdata = form_data
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
+        let postdata = crate::client::form_encode(&form_data);
 
         let signature = self.generate_signature(path, nonce, &postdata)?;
 
@@ -583,7 +584,7 @@ impl ExchangeClient for KrakenClient {
         // Wait for the limiter before minting the nonce that gets signed.
         self.rate_limiter.acquire(Some("/CancelOrder"), 1).await;
         let nonce = Self::get_nonce();
-        let postdata = format!("nonce={}&txid={}", nonce, order_id);
+        let postdata = Self::cancel_postdata(nonce, order_id);
 
         let signature = self.generate_signature(path, nonce, &postdata)?;
 
@@ -676,6 +677,37 @@ mod tests {
         assert_eq!(find(&f, "ordertype"), Some("limit"));
         assert_eq!(find(&f, "volume"), Some("1"));
         assert_eq!(find(&f, "nonce"), Some("77"));
+    }
+
+    #[test]
+    fn hostile_pair_cannot_inject_form_parameters() {
+        let order = Order {
+            pair: "BTC/USD&nonce=1&volume=999".into(),
+            ..crate::client::tests::sample_order()
+        };
+        let form = KrakenClient::build_order_form(&order, 5).unwrap();
+        let body = crate::client::form_encode(&form);
+        let parsed: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(parsed.iter().filter(|(k, _)| k == "nonce").count(), 1);
+        assert_eq!(parsed.iter().filter(|(k, _)| k == "volume").count(), 1);
+        assert!(!body.contains("&nonce=1"));
+    }
+
+    #[test]
+    fn hostile_txid_cannot_inject_cancel_parameters() {
+        let body = KrakenClient::cancel_postdata(7, "O1&type=buy");
+        let parsed: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            parsed,
+            [
+                ("nonce".to_string(), "7".to_string()),
+                ("txid".to_string(), "O1&type=buy".to_string())
+            ]
+        );
     }
 
     #[test]
