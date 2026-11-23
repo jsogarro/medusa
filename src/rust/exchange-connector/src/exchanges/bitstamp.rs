@@ -599,6 +599,12 @@ mod tests {
 
     // Note: Real API tests require credentials and should be run manually or in CI with test credentials
 
+    #[test]
+    fn client_uses_the_timeout_bounded_http_client() {
+        let client = BitstampClient::new("k".into(), "s".into(), "c".into());
+        crate::client::tests::assert_bounded_http_client(&client.client);
+    }
+
     #[tokio::test]
     async fn place_order_rejects_invalid_orders_bitstamp() {
         let client = BitstampClient::new("k".into(), "s".into(), "c".into());

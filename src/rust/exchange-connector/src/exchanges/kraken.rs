@@ -654,6 +654,12 @@ mod tests {
         assert!(matches!(err, ExchangeError::InsufficientBalance(_)));
     }
 
+    #[test]
+    fn client_uses_the_timeout_bounded_http_client() {
+        let client = KrakenClient::new("k".into(), "c2VjcmV0".into());
+        crate::client::tests::assert_bounded_http_client(&client.client);
+    }
+
     #[tokio::test]
     async fn place_order_rejects_invalid_orders_kraken() {
         let client = KrakenClient::new("k".into(), "c2VjcmV0".into());

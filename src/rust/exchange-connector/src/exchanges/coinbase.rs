@@ -1628,6 +1628,12 @@ mod tests {
         assert_eq!(parsed["order_ids"][0], "order-1");
     }
 
+    #[test]
+    fn client_uses_the_timeout_bounded_http_client() {
+        let client = CoinbaseClient::new("k".into(), "c2VjcmV0".into(), "p".into());
+        crate::client::tests::assert_bounded_http_client(&client.client);
+    }
+
     #[tokio::test]
     async fn place_order_rejects_invalid_orders_coinbase() {
         let client = CoinbaseClient::new("k".into(), "c2VjcmV0".into(), "p".into());

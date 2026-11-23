@@ -296,6 +296,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every venue client must be built with the timeout-bounded HTTP client.
+    /// reqwest exposes no getter, but its Debug output names a configured
+    /// total timeout (a plain `Client::new()` has none).
+    pub(crate) fn assert_bounded_http_client(client: &reqwest::Client) {
+        let shown = format!("{client:?}");
+        assert!(
+            shown.contains("TotalTimeout"),
+            "client has no request timeout: {shown}"
+        );
+    }
+
     #[test]
     fn form_encode_escapes_every_value() {
         let enc = form_encode(&[("a", "x&b=2".to_string()), ("c", "d e#".to_string())]);

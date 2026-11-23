@@ -1002,6 +1002,12 @@ mod tests {
         assert!(debug_str.contains("<redacted>"));
     }
 
+    #[test]
+    fn client_uses_the_timeout_bounded_http_client() {
+        let client = BinanceClient::new("k".into(), "s".into());
+        crate::client::tests::assert_bounded_http_client(&client.client);
+    }
+
     #[tokio::test]
     async fn place_order_rejects_invalid_orders_binance() {
         let client = BinanceClient::new("k".into(), "s".into());
