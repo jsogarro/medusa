@@ -41,4 +41,3 @@ tests/q/test_tca_full.q  # load error: ../src/q/test/test_framework.q not found
 tests/q/test_tca_integration.q  # load error: rank
 tests/q/test_validator.q  # load error: ../../src/q/config/validator.q not found
 tests/q/test_engine_loop.q  # runs 0 tests and its engine load redefines .conf, breaking test_config
-tests/q/risk/test_correlationLimits.q  # passes in isolation (18) but leaves correlation-group state that fails test_risk_validateOrder_pass
