@@ -11,7 +11,7 @@
 / ----------------------------------------------------------------------------
 / Usage:
 /   .config.risk.loadLimits["configs/risk-limits.json"]
-/   .config.risk.setLimit[`drawdown;`warnPct;7.5]
+/   .config.risk.setLimit[`drawdown;`maxPct;7.5]
 / ============================================================================
 
 \d .
@@ -82,8 +82,6 @@ applyDrawdownLimits:{[cfg]
     / Update max drawdown in state table
     / the monitor holds drawdown as a fraction; the config is in percent
     .risk.drawdownState[`maxDrawdownPct]:(cfg`maxPct)%100.0;
-    .risk.drawdownWarnPct:cfg`warnPct;
-    .risk.drawdownHaltPct:cfg`haltPct;
   ];
  };
 

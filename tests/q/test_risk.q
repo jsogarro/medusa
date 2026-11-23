@@ -209,6 +209,8 @@ test_risk_updatePnL_no_breach:{
  }
 
 test_risk_updatePnL_drawdown:{
+  / Drawdown is the loss from the peak P&L over portfolio value
+  .risk.updatePortfolioValue[1000000.0];
   / Set peak P&L
   update currentPnL:1000000j,peakPnL:1000000j,currentDrawdown:0.0,maxDrawdown:0.0,breached:0b from `.risk.drawdownState;
   update maxDrawdownPct:0.2 from `.risk.drawdownState;
@@ -220,9 +222,11 @@ test_risk_updatePnL_drawdown:{
 
   state:first .risk.drawdownState;
   .test.assertNear["Drawdown calculated"; 0.1; state`currentDrawdown; 0.01];
+  .risk.updatePortfolioValue[0.0];
  }
 
 test_risk_updatePnL_breach:{
+  .risk.updatePortfolioValue[1000000.0];
   / Set peak P&L and threshold
   update currentPnL:1000000j,peakPnL:1000000j,currentDrawdown:0.0,maxDrawdown:0.0,breached:0b from `.risk.drawdownState;
   update maxDrawdownPct:0.1 from `.risk.drawdownState;
@@ -245,6 +249,7 @@ test_risk_updatePnL_breach:{
   / Cleanup
   .risk.deactivateEmergencyStop[`cleanup];
   update breached:0b from `.risk.drawdownState;
+  .risk.updatePortfolioValue[0.0];
  }
 
 / ========================================

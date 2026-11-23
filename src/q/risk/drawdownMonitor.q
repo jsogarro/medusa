@@ -1,5 +1,5 @@
 / Risk Management — Drawdown Monitor
-/ Tracks peak-to-trough PnL drawdown and halts trading on breach
+/ Tracks drawdown from peak P&L, as a fraction of portfolio value, and halts trading on breach
 
 \d .risk
 
@@ -26,12 +26,20 @@ updatePnL:{[cp]
   / Update peak if new high
   if[cp>pk;pk:cp];
 
-  / Calculate drawdown as a fraction: 0.1 = 10%, the unit maxDrawdownPct is held in.
-  / Measured against the peak when it is positive, otherwise against portfolio value
-  / (a strategy that only ever loses has peak 0). With neither to measure against,
-  / any loss from the peak fails closed as a 100% drawdown.
-  base:$[pk>0.0;pk;first .risk.portfolioValue`totalValue];
-  dd:$[base>0.0;(pk-cp)%base;cp<pk;1.0;0.0];
+  / Drawdown as a fraction (0.1 = 10%, the unit maxDrawdownPct is held in): the loss from
+  / the peak P&L over portfolio value (current equity). The P&L peak is no base: a fall
+  / from 100 to 80 on a 1,000,000 portfolio is 0.002% of equity. Conservative when the
+  / portfolio value already reflects the loss (the true peak equity is a little larger).
+  / With no portfolio value the drawdown cannot be measured: report it and record none,
+  / rather than call a one-cent loss a 100% drawdown and halt. Orders already fail
+  / closed in that state (the concentration checks refuse without a portfolio value).
+  pv:first .risk.portfolioValue`totalValue;
+  loss:pk-cp;
+  known:(not null pv) and pv>0.0;
+  if[(loss>0.0) and not known;
+    .risk.logRiskEvent[.z.p;`drawdownUnmeasurable;`;`;`;
+      `peakPnL`currentPnL!(pk;cp);`warn;`warning]];
+  dd:$[(loss>0.0) and known;loss%pv;0.0];
 
   / Check if breach
   breach:dd>maxDDPct;
@@ -71,9 +79,9 @@ setMaxDrawdown:{[maxFraction]
   -1 "Max drawdown set: ",string[100.0*maxFraction],"%";
  };
 
-/ Reset drawdown state (admin function)
+/ Reset drawdown state (admin function); the configured limit is kept
 resetDrawdown:{[]
-  drawdownState::update peakPnL:0.0, currentPnL:0.0, currentDrawdown:0.0, maxDrawdown:0.0, drawdownPct:0.0, maxDrawdownPct:0.2, breached:0b, lastUpdate:.z.p from drawdownState;
+  drawdownState::update peakPnL:0.0, currentPnL:0.0, currentDrawdown:0.0, maxDrawdown:0.0, drawdownPct:0.0, breached:0b, lastUpdate:.z.p from drawdownState;
   -1 "Drawdown state reset";
  };
 
