@@ -258,12 +258,10 @@ onFillEnhanced:{[strategy;sym;exchange;side;qty;price;signalType]
   if[not ()~key `.risk.recalcExposureGrid; recalcExposureGrid[]];
  };
 
-/ Post-PnL updates (call on P&L change)
-onPnLUpdate:{[currentPnL]
-  breached:updatePnL[currentPnL];
-  / If drawdown breached, activate emergency stop
-  if[breached;activateEmergencyStop[`drawdownBreach;`system]];
- };
+/ Post-PnL updates (call on P&L change): cumulative P&L in risk notional units
+/ (quantity x price, both fixed-point). updatePnL halts trading itself on breach.
+/ Returns: boolean, 1b if the drawdown limit is breached
+onPnLUpdate:{[currentPnL] updatePnL[currentPnL]};
 
 / Get risk status summary (operational dashboard)
 status:{[]

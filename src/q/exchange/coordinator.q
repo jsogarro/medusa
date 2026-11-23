@@ -283,6 +283,16 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
   result
  };
 
+/ Evaluate the drawdown monitor against the intraday P&L the risk module holds. A fill
+/ is when P&L changes, so booking one re-evaluates the halt; with no P&L recorded there
+/ is nothing to evaluate. Failures are logged and never undo the booked fill.
+coordinator.evaluateDrawdown:{[]
+  if[not all `intradayPnL`onPnLUpdate in key `.risk; :(::)];
+  if[1<>count .risk.intradayPnL; :(::)];
+  @[{.risk.onPnLUpdate first .risk.intradayPnL`totalPnL;::};::;
+    {[err] .risk.logRiskEvent[.z.p;`pnlEvaluationFailed;`;`;`;(enlist `error)!enlist `$err;`halt;`critical]}]
+ };
+
 / Book a fill into risk state (positions, exposure, daily volume, concentration).
 / Idempotent: pass the CUMULATIVE filled quantity; only the part not yet booked is applied.
 / The exchange connector should call this for every fill or order update it receives.
@@ -305,6 +315,7 @@ coordinator.recordFill:{[oid;cumFilled;fillPrice;st]
     .[{[o;e;d;p] .risk.onFill[o`strategy;o`pair;e;o`side;d;p]; 1b};(owner;ex;delta;fillPrice);{[err] .risk.logRiskEvent[.z.p;`fillBookingFailed;`;`;`;(enlist `error)!enlist `$err;`halt;`critical]; 0b}];
     0b];
   if[ok;
+    coordinator.evaluateDrawdown[];
     coordinator.bookedFills[oid]:cumFilled;
     / keep the routing status honest so the kill switch only cancels orders still working
     newSt:$[st in `filled`partially_filled`cancelled`rejected`expired;st;`partially_filled];

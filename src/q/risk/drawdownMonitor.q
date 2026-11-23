@@ -19,6 +19,7 @@ updatePnL:{[cp]
   ];
 
   state:first select from .risk.drawdownState;
+  wasBreached:state`breached;
 
   pk:state`peakPnL;
   maxDDPct:state`maxDrawdownPct;
@@ -47,8 +48,8 @@ updatePnL:{[cp]
   / Update state
   drawdownState::update peakPnL:pk, currentPnL:cp, currentDrawdown:dd, maxDrawdown:dd | maxDrawdown, drawdownPct:dd, maxDrawdownPct:maxDDPct, breached:breach, lastUpdate:.z.p from drawdownState;
 
-  / Log event if breach
-  if[breach;
+  / Halt on the transition into breach; later updates while breached change nothing
+  if[breach and not wasBreached;
     .risk.logRiskEvent[.z.p;`drawdownHalt;`;`;`;
       `peakPnL`currentPnL`drawdownPct`maxDrawdownPct!(pk;cp;dd;maxDDPct);
       `halt;`critical];
