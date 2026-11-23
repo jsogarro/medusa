@@ -114,6 +114,18 @@ unsub:{[tableName]
 / DATA DISTRIBUTION
 / ============================================================================
 
+/ Payload -> table with the schema of tn. Accepts a table carrying exactly the schema's
+/ column names (any order; a one-row or multi-row table), or a row / column list.
+/ Signals on missing, extra or renamed columns, mistyped columns or a wrong shape.
+norm:{[tn;d]
+  s:0#get tn;
+  if[98h=type d;
+    if[not (asc cols d)~asc cols s; 'mismatch];
+    d:(cols s)#d
+  ];
+  s upsert d
+ };
+
 / Receive data from publisher and distribute to subscribers
 / @param tableName symbol - Table receiving data
 / @param data table - Data rows to insert and publish
@@ -125,9 +137,10 @@ upd:{[tableName;data]
     :(::)
   ];
 
-  / Insert into local table with protected evaluation
+  / Normalise the payload to a table in schema column order, insert it and keep it
+  / for publishing; any wrong shape or type signals and is logged below.
   / (.[f;args;h] applies f to both arguments; @[f;(a;b);h] would pass one and never insert)
-  result:.[{[tn;d] tn insert d; 1b}; (tableName;data); {[tn;d;err]
+  result:.[{[tn;d] t:norm[tn;d]; tn insert t; t}; (tableName;data); {[tn;d;err]
     -1 "[ERROR] Failed to insert into ",string[tn],": ",err;
     if[not ()~key `.gds.alert.raise;
       .gds.alert.raise[`CRITICAL;`tickerplant;"Insert failed for ",string[tn];`error`count!(err;count d)]];
@@ -135,8 +148,8 @@ upd:{[tableName;data]
   }[tableName;data]];
 
   / Only publish if insert succeeded
-  if[result;
-    pub[tableName;data];
+  if[98h=type result;
+    pub[tableName;result];
   ];
  };
 
