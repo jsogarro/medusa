@@ -9,8 +9,12 @@
 / @param n float - Raw notional value
 / @return float - Rounded to 6 decimals
 roundNotional:{[n]
-  `float$floor 0.5 + n * 1000000 % 1000000
+  (`float$floor 0.5 + n * 1000000f) % 1000000f
  };
+
+/ A price a notional can be computed from: not null and positive.
+/ A null price makes the notional null, and every limit comparison against null is false.
+isInvalidPrice:{[p] (null p) or p<=0};
 
 / Set exposure limit for an exchange
 setExposureLimit:{[exchange;maxNotional]
@@ -53,6 +57,7 @@ updateExposure:{[ex;sym;qty;price]
 / Returns: (pass:boolean; reason:symbol)
 / HOT PATH: Optimized to use keyed table indexing (O(1)) instead of select (O(n))
 checkExposureLimit:{[exchange;qty;price]
+  if[isInvalidPrice[price]; :(0b;`invalidPrice)];
   if[0=count .risk.exposureLimits; :(1b;`)];
 
   notional:roundNotional[abs[qty]*price];  / HIGH-1 fix: precision guarantee

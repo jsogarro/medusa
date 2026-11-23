@@ -153,8 +153,8 @@ mul:{[m;scalar]
     '"Multiplier must be numeric, got: ",string type scalar
   ];
 
-  / Check for null
-  if[()~scalar; '"Multiplier cannot be null"];
+  / Check for null (a null multiplier would make the amount null and defeat every limit check)
+  if[null scalar; '"Multiplier cannot be null"];
 
   c: m`currency;
   amt: round[m[`amount] * scalar; c];
@@ -173,7 +173,7 @@ set[`.money.div;{[m;scalar]
   ];
 
   / Check for null
-  if[()~scalar; '"Divisor cannot be null"];
+  if[null scalar; '"Divisor cannot be null"];
 
   / Check for zero based on type
   if[(type scalar) in -9 -8h;  / float, real

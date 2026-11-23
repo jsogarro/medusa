@@ -27,7 +27,7 @@ updatePosition:{[strat;sy;qty]
   / SAFETY CHECK: Ensure strategy/sym entry exists (fail-safe)
   if[not (strat;sy) in key .risk.positionLimits;
     / CRITICAL: Log error and reject fill (limits must be set before trading)
-    .risk.logRiskEvent[.z.p;`unconfiguredStrategyPosition;strat;sy;`;`qty!qty;`reject;`critical];
+    .risk.logRiskEvent[.z.p;`unconfiguredStrategyPosition;strat;sy;`;(enlist `qty)!enlist qty;`reject;`critical];
     -1 "CRITICAL: Attempted to update position for unconfigured strategy/sym: ",string[strat]," ",string[sy];
     :(::)
   ];
@@ -37,7 +37,7 @@ updatePosition:{[strat;sy;qty]
   / SAFETY CHECK: Ensure global entry exists (fail-safe)
   if[not sy in key .risk.globalPositionLimits;
     / CRITICAL: Log error and reject fill
-    .risk.logRiskEvent[.z.p;`unconfiguredGlobalPosition;strat;sy;`;`qty!qty;`reject;`critical];
+    .risk.logRiskEvent[.z.p;`unconfiguredGlobalPosition;strat;sy;`;(enlist `qty)!enlist qty;`reject;`critical];
     -1 "CRITICAL: Attempted to update global position for unconfigured sym: ",string[sy];
     :(::)
   ];

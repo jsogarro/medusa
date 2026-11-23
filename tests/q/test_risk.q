@@ -260,8 +260,15 @@ test_risk_validateOrder_pass:{
   .risk.deactivateEmergencyStop[`cleanup];
   update breached:0b from `.risk.drawdownState;
 
+  / Concentration and exposure checks fail closed without limits and a portfolio value
+  .risk.initConcentrationLimits[];
+  .risk.setExposureLimit[`coinbase; 1e18];
+  .risk.setGlobalExposureLimit[1e18];
+  .risk.updatePortfolioValue[1e18];
+
   / Validate order
   result:.risk.validateOrder[`stratTest; `BTCUSD; `coinbase; `buy; 500000j; 50000000000j];
+  .risk.updatePortfolioValue[0.0];
 
   .test.assert["Validation passes"; result 0];
   .test.assertEqual["Reason is null"; `; result 1];

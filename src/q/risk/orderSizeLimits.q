@@ -33,7 +33,7 @@ updateDailyVolume:{[strat;qty]
   / SAFETY CHECK: Ensure strategy entry exists (fail-safe)
   if[not strat in key .risk.orderSizeLimits;
     / CRITICAL: Log error and reject fill (limits must be set before trading)
-    .risk.logRiskEvent[.z.p;`unconfiguredStrategyOrderLimit;strat;`;`;`qty!qty;`reject;`critical];
+    .risk.logRiskEvent[.z.p;`unconfiguredStrategyOrderLimit;strat;`;`;(enlist `qty)!enlist qty;`reject;`critical];
     -1 "CRITICAL: Attempted to update volume for unconfigured strategy: ",string[strat];
     :(::)
   ];

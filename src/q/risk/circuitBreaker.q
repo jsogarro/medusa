@@ -141,7 +141,7 @@ checkCircuitBreaker:{[strategy]
   / ROBUSTNESS: Validate single-row table integrity for global breaker
   if[1<>count .risk.globalCircuitBreaker;
     -1 "CRITICAL: globalCircuitBreaker table corrupted (row count: ",string[count .risk.globalCircuitBreaker],")";
-    :(0b;`globalCircuitBreakerCorrupted;`strategy!strategy)
+    :(0b;`globalCircuitBreakerCorrupted;(enlist `strategy)!enlist strategy)
   ];
 
   / Check global circuit breaker first
@@ -155,7 +155,7 @@ checkCircuitBreaker:{[strategy]
     ];
     / Pause expired — deactivate
     .risk.globalCircuitBreaker[`active]:0b;
-    .risk.logRiskEvent[.z.p;`globalCircuitBreakerExpired;`;`;`;`pausedUntil!globalPausedUntil;`resume;`info];
+    .risk.logRiskEvent[.z.p;`globalCircuitBreakerExpired;`;`;`;(enlist `pausedUntil)!enlist globalPausedUntil;`resume;`info];
   ];
 
   / FAIL-SAFE: if strategy not configured, allow trading

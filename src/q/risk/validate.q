@@ -20,6 +20,11 @@ validateOrder:{[strategy;sym;exchange;side;qty;price]
   isOpt:$[`schema in key `.; .schema.isOption[sym]; 0b];
   isEq:$[`schema in key `.; .schema.isEquity[sym]; 0b];
 
+  / Check 0a: a price the notional checks can use (before anything spends a rate-limit token)
+  if[isInvalidPrice[price];
+    logRiskEvent[.z.p;`invalidPriceBlock;strategy;sym;exchange;(enlist `price)!enlist price;`reject;`warning];
+    :(0b;`invalidPrice)];
+
   / Check 0: Market hours (equity only)
   result:checkMarketHours[exchange;sym];
   if[not result 0;
@@ -128,7 +133,7 @@ validateOrder:{[strategy;sym;exchange;side;qty;price]
     if[not ()~contract;
       daysToExpiry:contract[`expiry] - .z.d;
       if[daysToExpiry <= 3;
-        logRiskEvent[.z.p;`expiryRiskWarning;strategy;sym;exchange;`daysToExpiry!daysToExpiry;`warn;`warning];
+        logRiskEvent[.z.p;`expiryRiskWarning;strategy;sym;exchange;(enlist `daysToExpiry)!enlist daysToExpiry;`warn;`warning];
         / Allow but warn
       ];
     ];
