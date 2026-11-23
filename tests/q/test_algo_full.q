@@ -312,7 +312,7 @@ test_slice_noRandomize:{[]
  };
 
 / Test Iceberg caps at remaining quantity
-test_slice_capsAtRemaining:{[]
+test_slice_capsAtRemaining_second:{[]
   / Setup
   delete from `.algo.algoOrder;
   delete from `.algo.childOrder;
