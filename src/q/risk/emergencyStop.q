@@ -26,26 +26,39 @@ activateEmergencyStop:{[r;user]
 
   if[coordinatorReady;
     / Protected evaluation: log errors but continue
-    cancelErrors:();
-    connectedExchanges:@[{exec exchange from .exchange.coordinator.connections where connected};::;{-1 "WARN: Failed to query connections: ",x; ()}];
+    connectedExchanges:@[{exec exchange from .exchange.coordinator.connections where connected};::;{[e] -1 "WARN: Failed to query connections: ",e; `symbol$()}];
 
-    {[ex]
-      openOrders:@[{exec orderId from .exchange.coordinator.orderRouting where exchange=x,status=`open};ex;{-1 "WARN: Failed to query orders for ",string[x],": ",y; ()}];
+    / One (exchange;orderId;result) row per open order; result is 1b or `Error: ...
+    attempts:raze {[ex]
+      openOrders:@[{[ex] exec orderId from .exchange.coordinator.orderRouting where exchange=ex,status=`open};ex;{[e] -1 "WARN: Failed to query open orders: ",e; `symbol$()}];
       {[ex;oid]
-        / Protected cancel: catch errors and log
-        result:@[{.exchange.coordinator.cancelOrder[x;y];1b};(ex;oid);{`$"Error: ",x}];
-        if[not result~1b;
-          cancelErrors,:enlist (ex;oid;result);
-          -1 "WARN: Failed to cancel order ",string[oid]," on ",string[ex],": ",string[result];
-        ];
-      }[ex] each openOrders;
+        / Protected cancel: .[f;args;h] applies f to BOTH arguments (@[f;(ex;oid);h] passes one)
+        result:.[{[e;o] .exchange.coordinator.cancelOrder[e;o]; 1b};(ex;oid);{[err] `$"Error: ",err}];
+        if[not result~1b; -1 "WARN: Failed to cancel order ",string[oid]," on ",string[ex],": ",string result];
+        (ex;oid;result)
+      }[ex] each openOrders
     } each connectedExchanges;
-    / Log summary
-    $[0=count cancelErrors;
-      -1 "All open orders cancelled across exchanges";
-      [-1 "Emergency stop: ",string[count cancelErrors]," cancel failures logged";
-       .risk.logRiskEvent[.z.p;`emergencyStopCancelFailures;`;`;`;`failures`count!(cancelErrors;count cancelErrors);`warn;`warning]]
+
+    cancelErrors:attempts where not {x[2]~1b} each attempts;
+    nAttempted:count attempts;
+    nFailed:count cancelErrors;
+
+    .risk.logRiskEvent[.z.p;`emergencyStopCancelSummary;`;`;`;
+      `attempted`cancelled`failed!(nAttempted;nAttempted-nFailed;nFailed);
+      `halt;$[nFailed>0;`critical;`info]];
+
+    / Only report success when every cancel went through
+    $[0=nFailed;
+      -1 "All open orders cancelled across exchanges (",string[nAttempted]," cancelled)";
+      [-1 "Emergency stop: ",string[nFailed]," of ",string[nAttempted]," cancels FAILED - orders may still be live";
+       .risk.logRiskEvent[.z.p;`emergencyStopCancelFailures;`;`;`;`failures`count!(cancelErrors;nFailed);`warn;`warning]]
     ];
+  ];
+
+  / Without the coordinator nothing can be cancelled; say so rather than say nothing
+  if[not coordinatorReady;
+    -1 "CRITICAL: Emergency stop could not cancel open orders - exchange coordinator is not loaded";
+    .risk.logRiskEvent[.z.p;`emergencyStopCancelUnavailable;`;`;`;()!();`halt;`critical]
   ];
 
   1b
@@ -55,7 +68,7 @@ activateEmergencyStop:{[r;user]
 deactivateEmergencyStop:{[user]
   / Log deactivation with structured logging
   if[`log in key `.;
-    .log.event[`CRITICAL;`risk;`emergencyStopDeactivated;`user!(user)]
+    .log.event[`CRITICAL;`risk;`emergencyStopDeactivated;(enlist `user)!enlist user]
   ];
 
   emergencyStopState::update active:0b, activatedBy:user, activatedAt:.z.p, reason:`deactivated from emergencyStopState;
