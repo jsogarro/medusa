@@ -50,6 +50,9 @@ pub struct ReconnectConfig {
     pub multiplier: f64,
     /// Maximum number of reconnection attempts (None = infinite)
     pub max_attempts: Option<u32>,
+    /// A connection must stay up this long before backoff and the attempt
+    /// count start over; one that closes sooner counts as a failed attempt.
+    pub stable_after: Duration,
 }
 
 impl Default for ReconnectConfig {
@@ -59,6 +62,7 @@ impl Default for ReconnectConfig {
             max_delay: Duration::from_secs(60),
             multiplier: 2.0,
             max_attempts: None,
+            stable_after: Duration::from_secs(30),
         }
     }
 }
@@ -216,14 +220,20 @@ async fn connection_task<C, Fut, W, R, WE, RE>(
     loop {
         let outcome = match open().await {
             Ok((mut write, read)) => {
-                // A connection was established: backoff starts over.
-                attempt = 0;
-                current_delay = config.reconnect_config.initial_delay;
-                match replay_subscriptions(&mut write, &subs, &mut cmd_rx).await {
+                let connected_at = Instant::now();
+                let ended = match replay_subscriptions(&mut write, &subs, &mut cmd_rx).await {
                     Ok(false) => run_session(&config, write, read, &mut cmd_rx, &msg_tx).await,
                     Ok(true) => Ok(()),
                     Err(e) => Err(e),
+                };
+                // Backoff starts over only once a connection proved stable; a
+                // server that accepts and immediately closes must still burn
+                // through attempts instead of being retried at the initial delay.
+                if connected_at.elapsed() >= config.reconnect_config.stable_after {
+                    attempt = 0;
+                    current_delay = config.reconnect_config.initial_delay;
                 }
+                ended
             }
             Err(e) => Err(e),
         };
@@ -469,6 +479,7 @@ mod tests {
             max_delay: Duration::from_secs(30),
             multiplier: 1.5,
             max_attempts: Some(5),
+            stable_after: Duration::from_secs(30),
         };
         assert_eq!(config.initial_delay, Duration::from_millis(500));
         assert_eq!(config.max_attempts, Some(5));
@@ -481,6 +492,7 @@ mod tests {
             max_delay: Duration::from_secs(60),
             multiplier: 0.0,
             max_attempts: None,
+            stable_after: Duration::from_secs(30),
         };
         // Should not panic, multiplier can be any value
         assert_eq!(config.multiplier, 0.0);
@@ -557,6 +569,7 @@ mod tests {
             max_delay: Duration::from_secs(5), // Less than initial
             multiplier: 2.0,
             max_attempts: None,
+            stable_after: Duration::from_secs(30),
         };
         // Should not panic, clamping will handle it
         assert!(config.max_delay < config.initial_delay);
@@ -574,6 +587,7 @@ mod tests {
                 max_delay: Duration::from_secs(1),
                 multiplier: 1.0,
                 max_attempts: Some(0), // Don't retry
+                stable_after: Duration::from_secs(30),
             },
         };
 
@@ -767,6 +781,7 @@ mod tests {
                 max_delay: Duration::from_millis(1),
                 multiplier: 1.0,
                 max_attempts: None,
+                stable_after: Duration::from_secs(3600),
             },
         }
     }
@@ -811,5 +826,53 @@ mod tests {
 
         assert_eq!(first.texts(), ["sub-a", "sub-b"]);
         assert_eq!(second.texts(), ["sub-a", "sub-b"]);
+    }
+
+    /// Connector that counts calls and hands out sessions made by `make`.
+    fn counting_open(
+        calls: Arc<std::sync::atomic::AtomicU32>,
+        make: fn() -> FakeRead,
+    ) -> impl FnMut() -> std::future::Ready<Result<(Recorder, FakeRead), ExchangeError>> + Send + 'static
+    {
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok((Recorder::default(), make())))
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_and_close_loop_exhausts_max_attempts() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut config = fast_config();
+        config.reconnect_config.max_attempts = Some(3);
+        config.reconnect_config.stable_after = Duration::from_secs(3600);
+        let (_client, _rx) = WebSocketClient::spawn_with(
+            config,
+            counting_open(calls.clone(), || Box::pin(futures_util::stream::empty())),
+        );
+        // Initial connect plus three retries, then the task gives up.
+        eventually("retries to run out", || calls.load(Ordering::SeqCst) >= 4).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "kept reconnecting forever");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_stays_up_resets_the_attempt_count() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut config = fast_config();
+        config.reconnect_config.max_attempts = Some(1);
+        config.reconnect_config.stable_after = Duration::from_millis(5);
+        let (_client, _rx) = WebSocketClient::spawn_with(
+            config,
+            counting_open(calls.clone(), || {
+                Box::pin(futures_util::stream::once(async {
+                    sleep(Duration::from_millis(30)).await;
+                    Err(std::io::Error::other("closed"))
+                }))
+            }),
+        );
+        eventually("several reconnects", || calls.load(Ordering::SeqCst) >= 4).await;
     }
 }
