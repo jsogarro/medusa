@@ -57,6 +57,17 @@ init:{[tables]
 / SUBSCRIPTION MANAGEMENT
 / ============================================================================
 
+/ Register a subscription: w[h] is (table names; one symbol list per table, empty = all)
+addSub:{[h;tn;syms]
+  if[not h in key w; w[h]:(`symbol$();())];
+  if[not tn in first w h;
+    w[h]:(w[h][0],tn; w[h][1],enlist distinct ((),syms) except `)
+  ];
+ };
+
+/ Async send to a subscriber handle (a seam so tests can capture deliveries)
+send:{[h;m] (neg h) m};
+
 / Subscribe caller to updates
 / @param tableName symbol - Table to subscribe to (` = all tables)
 / @param symList symbol list - Symbols to subscribe (` or () = all symbols)
@@ -70,13 +81,7 @@ sub:{[tableName;symList]
     '"access"
   ];
 
-  / Register subscription
-  if[not handle in key w; w[handle]:(`symbol$();`symbol$())];
-
-  / Add table to subscriber's table list (prevent duplicates)
-  if[not tableName in first w[handle];
-    w[handle]:(w[handle][0],tableName; w[handle][1],symList)
-  ];
+  addSub[handle;tableName;symList];
 
   / Return table data for recovery (full snapshot)
   / If specific table requested, return that table; otherwise return all
@@ -135,29 +140,29 @@ upd:{[tableName;data]
   ];
  };
 
+/ Rows of d that subscriber h wants for table tn (empty if it is not subscribed).
+/ No lambda here refers to an outer local: q lambdas have no closures.
+feed:{[tn;d;h]
+  e:w h;
+  i:where (e 0) in (tn;`);
+  if[0=count i; :0#d];
+  sl:e[1] i;
+  if[(any 0=count each sl) or not `sym in cols d; :d];
+  d where (d`sym) in raze sl
+ };
+
+/ Deliver to one subscriber; a failing subscriber is logged and never stops the rest
+deliver:{[tn;d;h]
+  r:feed[tn;d;h];
+  if[count r; send[h;(`.u.upd;tn;r)]];
+ };
+
 / Publish data to all subscribers of a table
 / @param tableName symbol - Table name
-/ @param data table - Data to publish
+/ @param data table - Data to publish (one-row or multi-row table)
 / @return null
 pub:{[tableName;data]
-  / Get all subscriber handles subscribed to this table
-  handles:key[w] where {tableName in x[0]} each value w;
-
-  / For each subscriber, filter data by their symbol subscription
-  / and send via async IPC
-  {[h;tn;d]
-    / Get subscriber's symbol list for this table
-    idx:where tn = first w[h];
-    symList:w[h][1][first idx];
-
-    / Filter data if subscriber wants specific symbols
-    filteredData:$[count symList;
-      ?[d;enlist(in;`sym;enlist symList);0b;()];
-      d];
-
-    / Send update via IPC (negative handle = async)
-    if[count filteredData; (neg h)(`.u.upd;tn;filteredData)];
-  }[;tableName;data] each handles;
+  {[tn;d;h] @[deliver[tn;d];h;{[h;e] -1 "[ERROR] publish to handle ",string[h]," failed: ",e;}[h]]}[tableName;data] each key w;
  };
 
 / ============================================================================
