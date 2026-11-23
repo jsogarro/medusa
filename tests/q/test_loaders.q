@@ -4,7 +4,7 @@
 
 loaderQ:first .z.X;
 
-/ Load `file` in a child q, feed it `probe` on stdin, return the child's output lines.
+/ Start a child q (loading `file` if non-empty), feed it `probe` on stdin, return the child's output lines.
 / ("env" stops q reading a leading "q" as its own quit command; "; true" ignores the child exit status.)
 spawn:{[file;probe]
   base:"/tmp/medusa_loader_",string[.z.i];
@@ -15,8 +15,12 @@ spawn:{[file;probe]
   out
  }
 
-assertLoads:{[file;names]
-  out:spawn[file;"-1 \"PROBE \",raze string `int${not ()~@[get;x;()]} each (),",(raze "`",/:string names),";exit 0"];
+assertLoads:{[file;names] assertLoadsAfter[();file;names]}
+
+/ As assertLoads, but first \l's the files in `deps` (repo-relative paths).
+assertLoadsAfter:{[deps;file;names]
+  pre:raze {"\\l ",x,"\n"} each deps,enlist file;
+  out:spawn["";pre,"-1 \"PROBE \",raze string `int${not ()~@[get;x;()]} each (),",(raze "`",/:string names),";exit 0"];
   pl:out where out like "PROBE *";
   .test.assert[file," loads without error";(0<count pl) and not any out like "'*"];
   if[0<count pl;
@@ -37,6 +41,14 @@ test_loaders_strategy:{
   assertLoads["src/q/strategy/mm.q";`.strategy.mm.validateOrderbook`.strategy.mm.bestBid`.strategy.mm.bestAsk];
   assertLoads["src/q/strategy/simpleArb.q";`.strategy.simpleArb.validateConfig`.strategy.simpleArb.configure`.strategy.simpleArb.tick];
   assertLoads["src/q/strategy/simpleMM.q";`.strategy.simpleMM.validateConfig`.strategy.simpleMM.configure`.strategy.simpleMM.tick];
+ }
+
+test_loaders_exchange:{
+  base:enlist "src/q/exchange/base.q";
+  reg:base,enlist "src/q/exchange/registry.q";
+  assertLoadsAfter[base;"src/q/exchange/registry.q";enlist `.exchange.registry.isRegistered];
+  assertLoadsAfter[reg;"src/q/exchange/coordinator.q";`.exchange.coordinator.init`.exchange.coordinator.connect`.exchange.coordinator.placeOrder`.exchange.coordinator.cancelOrder`.exchange.coordinator.connections`.exchange.coordinator.orderRouting];
+  assertLoadsAfter[reg;"src/q/exchange/alpaca.q";`.exchange.alpaca.placeOrder`.exchange.alpaca.cancelOrder`.exchange.alpaca.orders];
  }
 
 test_loaders_gds:{

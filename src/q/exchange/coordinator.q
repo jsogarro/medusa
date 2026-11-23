@@ -23,14 +23,14 @@
 /   - getHealthStatus: Get exchange health status
 / ============================================================================
 
-\d .exchange.coordinator
+\d .exchange
 
 // ============================================================================
 // STATE TABLES
 // ============================================================================
 
 / Exchange connections (keyed by exchange)
-connections:([exchange:`symbol$()]
+coordinator.connections:([exchange:`symbol$()]
   connected:`boolean$();
   lastHeartbeat:`timestamp$();
   errorCount:`long$();
@@ -38,7 +38,7 @@ connections:([exchange:`symbol$()]
  );
 
 / Balance cache (keyed by exchange and currency)
-balances:([exchange:`symbol$(); currency:`symbol$()]
+coordinator.balances:([exchange:`symbol$(); currency:`symbol$()]
   amount:`float$();
   available:`float$();
   reserved:`float$();
@@ -46,7 +46,7 @@ balances:([exchange:`symbol$(); currency:`symbol$()]
  );
 
 / Position cache (keyed by exchange and pair)
-positions:([exchange:`symbol$(); pair:`symbol$()]
+coordinator.positions:([exchange:`symbol$(); pair:`symbol$()]
   quantity:`float$();
   avgPrice:`float$();
   unrealizedPnL:`float$();
@@ -54,31 +54,31 @@ positions:([exchange:`symbol$(); pair:`symbol$()]
  );
 
 / Order routing state (keyed by order ID)
-orderRouting:([orderId:`symbol$()]
+coordinator.orderRouting:([orderId:`symbol$()]
   exchange:`symbol$();
   routedAt:`timestamp$();
   status:`symbol$()
  );
 
 / Coordinator mode (dryrun or live)
-coordinatorMode:`dryrun;
+coordinator.coordinatorMode:`dryrun;
 
 / Atomic order ID counter
-orderIdCounter:0;
+coordinator.orderIdCounter:0;
 
 // ============================================================================
 / CONFIGURATION
 // ============================================================================
 
 / Cache TTL in milliseconds
-balanceCacheTTL:5000;
-positionCacheTTL:5000;
+coordinator.balanceCacheTTL:5000;
+coordinator.positionCacheTTL:5000;
 
 / Health check interval in milliseconds
-healthCheckInterval:10000;
+coordinator.healthCheckInterval:10000;
 
 / Maximum error count before marking exchange unhealthy
-maxErrorCount:5;
+coordinator.maxErrorCount:5;
 
 // ============================================================================
 / INITIALIZATION
@@ -86,14 +86,14 @@ maxErrorCount:5;
 
 / Initialize coordinator
 / @return boolean - Success status
-init:{[]
+coordinator.init:{[]
   / Clear all state
-  connections::0#connections;
-  balances::0#balances;
-  positions::0#positions;
-  orderRouting::0#orderRouting;
-  coordinatorMode::`dryrun;
-  orderIdCounter::0;
+  coordinator.connections::0#coordinator.connections;
+  coordinator.balances::0#coordinator.balances;
+  coordinator.positions::0#coordinator.positions;
+  coordinator.orderRouting::0#coordinator.orderRouting;
+  coordinator.coordinatorMode::`dryrun;
+  coordinator.orderIdCounter::0;
 
   / Log initialization
   -1 "  Exchange coordinator initialized (mode: dryrun)";
@@ -104,11 +104,11 @@ init:{[]
 / Set coordinator mode (dryrun or live)
 / @param mode symbol - Mode to set (`dryrun or `live)
 / @return boolean - Success status
-setMode:{[mode]
+coordinator.setMode:{[mode]
   if[not mode in `dryrun`live;
     '"Invalid mode. Must be `dryrun or `live"];
 
-  coordinatorMode::mode;
+  coordinator.coordinatorMode::mode;
   -1 "  Coordinator mode set to: ",string mode;
 
   1b
@@ -121,14 +121,14 @@ setMode:{[mode]
 / Connect to exchange
 / @param exchangeName symbol - Exchange name
 / @return boolean - Success status
-connect:{[exchangeName]
+coordinator.connect:{[exchangeName]
   / Validate exchange is registered
   if[not .exchange.registry.isRegistered[exchangeName];
     '"Exchange not registered: ",string exchangeName];
 
   / Check if already connected
-  if[exchangeName in key connections;
-    if[connections[exchangeName;`connected];
+  if[exchangeName in key coordinator.connections;
+    if[coordinator.connections[exchangeName;`connected];
       -1 "  Exchange already connected: ",string exchangeName;
       :1b;
     ];
@@ -136,7 +136,7 @@ connect:{[exchangeName]
 
   / Add to connections table
   newRow:(enlist exchangeName)!(1b;.z.p;0j;());
-  connections,:newRow;
+  coordinator.connections,:newRow;
 
   / Initialize balances for this exchange
   / (Will be populated on first getBalance call)
@@ -150,13 +150,13 @@ connect:{[exchangeName]
 / Disconnect from exchange
 / @param exchangeName symbol - Exchange name
 / @return boolean - Success status
-disconnect:{[exchangeName]
+coordinator.disconnect:{[exchangeName]
   / Remove from connections
-  connections::delete exchangeName from connections;
+  coordinator.connections::delete exchangeName from coordinator.connections;
 
   / Clear cached data for this exchange
-  balances::delete from balances where exchange=exchangeName;
-  positions::delete from positions where exchange=exchangeName;
+  coordinator.balances::delete from coordinator.balances where exchange=exchangeName;
+  coordinator.positions::delete from coordinator.positions where exchange=exchangeName;
 
   / Log disconnection
   -1 "  Disconnected from exchange: ",string exchangeName;
@@ -167,8 +167,8 @@ disconnect:{[exchangeName]
 / Check if exchange is connected
 / @param exchangeName symbol - Exchange name
 / @return boolean - True if connected
-isConnected:{[exchangeName]
-  (exchangeName in key connections) and connections[exchangeName;`connected]
+coordinator.isConnected:{[exchangeName]
+  (exchangeName in key coordinator.connections) and coordinator.connections[exchangeName;`connected]
  };
 
 // ============================================================================
@@ -183,9 +183,9 @@ isConnected:{[exchangeName]
 / @param price long - Order price (null for market)
 / @param quantity long - Order quantity
 / @return dict - Order response
-placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
+coordinator.placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
   / Validate exchange connection
-  if[not isConnected[exchangeName];
+  if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
 
   / Input validation
@@ -203,21 +203,21 @@ placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
   ];
 
   / Generate orderId using atomic counter
-  orderIdCounter+:1;
-  orderId:`$"ORD_",string[orderIdCounter],"_",string[exchangeName];
+  coordinator.orderIdCounter+:1;
+  orderId:`$"ORD_",string[coordinator.orderIdCounter],"_",string[exchangeName];
 
   / Check for duplicate order (race condition prevention)
-  if[orderId in key orderRouting;
+  if[orderId in key coordinator.orderRouting;
     '"Duplicate order detected: ",string orderId];
 
   / Record routing as pending BEFORE placement
-  orderRouting[orderId]:(exchangeName;.z.p;`pending);
+  coordinator.orderRouting[orderId]:(exchangeName;.z.p;`pending);
 
   / Log order placement attempt
-  .log.event[`INFO;`exchange;`placeOrder;`orderId`exchange`pair`side`price`quantity`mode!(orderId;exchangeName;pair;side;price;quantity;coordinatorMode)];
+  .log.event[`INFO;`exchange;`placeOrder;`orderId`exchange`pair`side`price`quantity`mode!(orderId;exchangeName;pair;side;price;quantity;coordinator.coordinatorMode)];
 
   / Check mode - in dryrun mode, simulate order placement
-  result:$[coordinatorMode=`dryrun;
+  result:$[coordinator.coordinatorMode=`dryrun;
     [
       / Dry-run mode: simulate order placement
       -1 "  [DRY-RUN] Simulating order placement: ",string orderId;
@@ -233,15 +233,15 @@ placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
 
   / Update routing status to open
   if[`orderId in key result;
-    orderRouting[result`orderId;`status]:`open;
+    coordinator.orderRouting[result`orderId;`status]:`open;
   ];
 
   / Invalidate balance cache for this exchange after order placement
   / Delete balance cache entries for all currencies on this exchange
-  balances::delete from balances where exchange=exchangeName;
+  coordinator.balances::delete from coordinator.balances where exchange=exchangeName;
 
   / Update health (successful operation)
-  updateHealth[exchangeName;1b];
+  coordinator.updateHealth[exchangeName;1b];
 
   result
  };
@@ -250,21 +250,21 @@ placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
 / @param exchangeName symbol - Exchange name
 / @param orderId long - Order ID
 / @return dict - Cancellation response
-cancelOrder:{[exchangeName;orderId]
+coordinator.cancelOrder:{[exchangeName;orderId]
   / Validate exchange connection
-  if[not isConnected[exchangeName];
+  if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
 
   / Delegate to exchange implementation
   result:.exchange.cancelOrder[exchangeName;orderId];
 
   / Update routing status
-  if[orderId in key orderRouting;
-    orderRouting[orderId;`status]:`cancelled;
+  if[orderId in key coordinator.orderRouting;
+    coordinator.orderRouting[orderId;`status]:`cancelled;
   ];
 
   / Update health
-  updateHealth[exchangeName;1b];
+  coordinator.updateHealth[exchangeName;1b];
 
   result
  };
@@ -277,15 +277,15 @@ cancelOrder:{[exchangeName;orderId]
 / @param exchangeName symbol - Exchange name
 / @param currency symbol - Currency code
 / @return dict - Balance dict with amount, available, reserved
-getBalance:{[exchangeName;currency]
+coordinator.getBalance:{[exchangeName;currency]
   / Check cache first
   cacheKey:(exchangeName;currency);
 
-  if[cacheKey in key balances;
-    cached:balances[cacheKey];
+  if[cacheKey in key coordinator.balances;
+    cached:coordinator.balances[cacheKey];
     / Check if cache is fresh
     age:.z.p - cached`lastUpdate;
-    if[age < balanceCacheTTL;
+    if[age < coordinator.balanceCacheTTL;
       :cached;
     ];
   ];
@@ -293,17 +293,17 @@ getBalance:{[exchangeName;currency]
   / Cache miss or stale - query exchange
   balance:@[.exchange.getBalance;(exchangeName;currency);{
     -1 "  Error getting balance: ",x;
-    updateHealth[exchangeName;0b];
+    coordinator.updateHealth[exchangeName;0b];
     `amount`available`reserved`error!(0.0;0.0;0.0;x)
   }];
 
   / Update health if successful
   if[not `error in key balance;
-    updateHealth[exchangeName;1b];
+    coordinator.updateHealth[exchangeName;1b];
 
     / Update cache using proper keyed table upsert
     balance[`lastUpdate]:.z.p;
-    balances[cacheKey]:(balance`amount;balance`available;balance`reserved;balance`lastUpdate);
+    coordinator.balances[cacheKey]:(balance`amount;balance`available;balance`reserved;balance`lastUpdate);
   ];
 
   balance
@@ -312,25 +312,25 @@ getBalance:{[exchangeName;currency]
 / Get all balances for exchange
 / @param exchangeName symbol - Exchange name
 / @return table - Balances for all currencies
-getAllBalances:{[exchangeName]
+coordinator.getAllBalances:{[exchangeName]
   / Validate connection
-  if[not isConnected[exchangeName];
+  if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
 
   / Get all balances from cache for this exchange
-  select from balances where exchange=exchangeName
+  select from coordinator.balances where exchange=exchangeName
  };
 
 / Refresh balance cache for exchange
 / @param exchangeName symbol - Exchange name
 / @param currency symbol - Currency code
 / @return dict - Updated balance
-refreshBalance:{[exchangeName;currency]
+coordinator.refreshBalance:{[exchangeName;currency]
   / Force cache refresh by deleting entry
-  balances::delete from balances where exchange=exchangeName, currency=currency;
+  coordinator.balances::delete from coordinator.balances where exchange=exchangeName, currency=currency;
 
   / Fetch fresh balance
-  getBalance[exchangeName;currency]
+  coordinator.getBalance[exchangeName;currency]
  };
 
 // ============================================================================
@@ -341,15 +341,15 @@ refreshBalance:{[exchangeName;currency]
 / @param exchangeName symbol - Exchange name
 / @param pair symbol - Trading pair
 / @return dict - Position dict
-getPosition:{[exchangeName;pair]
+coordinator.getPosition:{[exchangeName;pair]
   / Check cache first
   cacheKey:(exchangeName;pair);
 
-  if[cacheKey in key positions;
-    cached:positions[cacheKey];
+  if[cacheKey in key coordinator.positions;
+    cached:coordinator.positions[cacheKey];
     / Check if cache is fresh
     age:.z.p - cached`lastUpdate;
-    if[age < positionCacheTTL;
+    if[age < coordinator.positionCacheTTL;
       :cached;
     ];
   ];
@@ -357,17 +357,17 @@ getPosition:{[exchangeName;pair]
   / Cache miss or stale - query exchange
   position:@[.exchange.getPosition;(exchangeName;pair);{
     -1 "  Error getting position: ",x;
-    updateHealth[exchangeName;0b];
+    coordinator.updateHealth[exchangeName;0b];
     `quantity`avgPrice`unrealizedPnL`error!(0.0;0.0;0.0;x)
   }];
 
   / Update health if successful
   if[not `error in key position;
-    updateHealth[exchangeName;1b];
+    coordinator.updateHealth[exchangeName;1b];
 
     / Update cache using proper keyed table upsert
     position[`lastUpdate]:.z.p;
-    positions[cacheKey]:(position`quantity;position`avgPrice;position`unrealizedPnL;position`lastUpdate);
+    coordinator.positions[cacheKey]:(position`quantity;position`avgPrice;position`unrealizedPnL;position`lastUpdate);
   ];
 
   position
@@ -376,13 +376,13 @@ getPosition:{[exchangeName;pair]
 / Get all positions across exchanges for a pair
 / @param pair symbol - Trading pair
 / @return table - Positions across all connected exchanges
-getAllPositions:{[pair]
+coordinator.getAllPositions:{[pair]
   / Get positions from all connected exchanges
-  connectedExchanges:exec exchange from connections where connected;
+  connectedExchanges:exec exchange from coordinator.connections where connected;
 
   / Query each exchange
   positions:raze {[pair;ex]
-    pos:getPosition[ex;pair];
+    pos:coordinator.getPosition[ex;pair];
     if[not `error in key pos;
       enlist `exchange`pair`quantity`avgPrice`unrealizedPnL!(ex;pair;pos`quantity;pos`avgPrice;pos`unrealizedPnL)
     ]
@@ -395,9 +395,9 @@ getAllPositions:{[pair]
 / Calculate aggregate position across all exchanges
 / @param pair symbol - Trading pair
 / @return dict - Aggregated position
-getAggregatePosition:{[pair]
+coordinator.getAggregatePosition:{[pair]
   / Get all positions
-  allPositions:getAllPositions[pair];
+  allPositions:coordinator.getAllPositions[pair];
 
   / Calculate aggregate
   if[0=count allPositions;
@@ -440,26 +440,26 @@ getAggregatePosition:{[pair]
 / Update exchange health status
 / @param exchangeName symbol - Exchange name
 / @param success boolean - Whether operation succeeded
-updateHealth:{[exchangeName;success]
+coordinator.updateHealth:{[exchangeName;success]
   / Update last heartbeat
-  connections[exchangeName;`lastHeartbeat]:.z.p;
+  coordinator.connections[exchangeName;`lastHeartbeat]:.z.p;
 
   / Update error count
   if[success;
     / Reset error count on success
-    connections[exchangeName;`errorCount]:0j;
-    connections[exchangeName;`lastError]:();
+    coordinator.connections[exchangeName;`errorCount]:0j;
+    coordinator.connections[exchangeName;`lastError]:();
   ];
 
   if[not success;
     / Increment error count
-    currentErrors:connections[exchangeName;`errorCount];
-    connections[exchangeName;`errorCount]:currentErrors+1;
-    connections[exchangeName;`lastError]:.z.p;
+    currentErrors:coordinator.connections[exchangeName;`errorCount];
+    coordinator.connections[exchangeName;`errorCount]:currentErrors+1;
+    coordinator.connections[exchangeName;`lastError]:.z.p;
 
     / Mark as disconnected if error threshold exceeded
-    if[currentErrors >= maxErrorCount;
-      connections[exchangeName;`connected]:0b;
+    if[currentErrors >= coordinator.maxErrorCount;
+      coordinator.connections[exchangeName;`connected]:0b;
       -1 "  Exchange marked unhealthy due to errors: ",string exchangeName;
     ];
   ];
@@ -468,12 +468,12 @@ updateHealth:{[exchangeName;success]
 / Get health status for exchange
 / @param exchangeName symbol - Exchange name
 / @return dict - Health status
-getHealthStatus:{[exchangeName]
-  if[not exchangeName in key connections;
+coordinator.getHealthStatus:{[exchangeName]
+  if[not exchangeName in key coordinator.connections;
     :`status`error!(`unknown;"Exchange not in connections table")
   ];
 
-  conn:connections[exchangeName];
+  conn:coordinator.connections[exchangeName];
 
   / Check connection status
   if[not conn`connected;
@@ -482,7 +482,7 @@ getHealthStatus:{[exchangeName]
 
   / Check heartbeat age
   age:.z.p - conn`lastHeartbeat;
-  isStale:age > healthCheckInterval;
+  isStale:age > coordinator.healthCheckInterval;
 
   `status`errorCount`lastHeartbeat`age`stale!(
     $[isStale;`stale;`healthy];
@@ -495,12 +495,12 @@ getHealthStatus:{[exchangeName]
 
 / Get health status for all exchanges
 / @return table - Health status for all connected exchanges
-getAllHealthStatus:{[]
+coordinator.getAllHealthStatus:{[]
   {[ex]
-    status:getHealthStatus[ex];
+    status:coordinator.getHealthStatus[ex];
     status[`exchange]:ex;
     status
-  } each exec exchange from connections
+  } each exec exchange from coordinator.connections
  };
 
 \d .
