@@ -58,7 +58,7 @@ impl BinanceFeed {
             .map_err(|e| ExchangeError::Other(format!("JSON serialization error: {}", e)))?;
 
         debug!("Subscribing to Binance trades for: {}", pair);
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Subscribe to orderbook depth updates for a trading pair
@@ -96,7 +96,7 @@ impl BinanceFeed {
             .map_err(|e| ExchangeError::Other(format!("JSON serialization error: {}", e)))?;
 
         debug!("Subscribing to Binance orderbook for: {}", pair);
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Parse Binance trade message

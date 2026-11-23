@@ -85,7 +85,7 @@ impl BitstampFeed {
             .map_err(|e| ExchangeError::Other(format!("JSON serialization error: {}", e)))?;
 
         debug!("Subscribing to Bitstamp channel: {}", channel);
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Unsubscribe from a channel
@@ -101,7 +101,7 @@ impl BitstampFeed {
             .map_err(|e| ExchangeError::Other(format!("JSON serialization error: {}", e)))?;
 
         debug!("Unsubscribing from Bitstamp channel: {}", channel);
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Parse Bitstamp WebSocket message into OrderBook

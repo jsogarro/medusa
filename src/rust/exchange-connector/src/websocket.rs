@@ -5,6 +5,8 @@
 
 use crate::client::ExchangeError;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep, Instant};
@@ -66,7 +68,11 @@ pub struct WebSocketClient {
     #[allow(dead_code)]
     config: WsConfig,
     tx: mpsc::UnboundedSender<Message>,
+    /// Subscription messages, replayed on every (re)connect.
+    subs: Subscriptions,
 }
+
+type Subscriptions = Arc<Mutex<Vec<Message>>>;
 
 impl WebSocketClient {
     /// Create a new WebSocket client and start connection
@@ -99,13 +105,61 @@ impl WebSocketClient {
     pub async fn connect(
         config: WsConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<WsMessage>), ExchangeError> {
+        let url = config.clone();
+        Ok(Self::spawn_with(config, move || {
+            let config = url.clone();
+            async move { Ok(connect(&config).await?.split()) }
+        }))
+    }
+
+    /// Start the connection task over `open`, which yields one established
+    /// connection per call (the seam the tests script).
+    fn spawn_with<C, Fut, W, R, WE, RE>(
+        config: WsConfig,
+        open: C,
+    ) -> (Self, mpsc::UnboundedReceiver<WsMessage>)
+    where
+        C: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(W, R), ExchangeError>> + Send + 'static,
+        W: Sink<Message, Error = WE> + Unpin + Send + 'static,
+        R: Stream<Item = Result<Message, RE>> + Unpin + Send + 'static,
+        WE: std::fmt::Display + Send + 'static,
+        RE: std::fmt::Display + Send + 'static,
+    {
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let subs = Subscriptions::default();
 
-        // Spawn connection task
-        tokio::spawn(connection_task(config.clone(), cmd_rx, msg_tx));
+        tokio::spawn(connection_task(
+            config.clone(),
+            cmd_rx,
+            msg_tx,
+            subs.clone(),
+            open,
+        ));
 
-        Ok((Self { config, tx: cmd_tx }, msg_rx))
+        (
+            Self {
+                config,
+                tx: cmd_tx,
+                subs,
+            },
+            msg_rx,
+        )
+    }
+
+    /// Send a subscription message. Unlike `send_text`, the message is
+    /// remembered and sent again after every reconnect, so a feed does not go
+    /// silent when the socket is re-established.
+    pub async fn subscribe_text(&self, text: &str) -> Result<(), ExchangeError> {
+        {
+            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            let msg = Message::Text(text.to_string());
+            if !subs.contains(&msg) {
+                subs.push(msg);
+            }
+        }
+        self.send_text(text).await
     }
 
     /// Send a text message
@@ -142,22 +196,34 @@ impl WebSocketClient {
 }
 
 /// Connection task that manages WebSocket lifecycle
-async fn connection_task(
+async fn connection_task<C, Fut, W, R, WE, RE>(
     config: WsConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<Message>,
     msg_tx: mpsc::UnboundedSender<WsMessage>,
-) {
+    subs: Subscriptions,
+    mut open: C,
+) where
+    C: FnMut() -> Fut,
+    Fut: Future<Output = Result<(W, R), ExchangeError>>,
+    W: Sink<Message, Error = WE> + Unpin,
+    R: Stream<Item = Result<Message, RE>> + Unpin,
+    WE: std::fmt::Display,
+    RE: std::fmt::Display,
+{
     let mut attempt = 0;
     let mut current_delay = config.reconnect_config.initial_delay;
 
     loop {
-        let outcome = match connect(&config).await {
-            Ok(ws_stream) => {
+        let outcome = match open().await {
+            Ok((mut write, read)) => {
                 // A connection was established: backoff starts over.
                 attempt = 0;
                 current_delay = config.reconnect_config.initial_delay;
-                let (write, read) = ws_stream.split();
-                run_session(&config, write, read, &mut cmd_rx, &msg_tx).await
+                match replay_subscriptions(&mut write, &subs, &mut cmd_rx).await {
+                    Ok(false) => run_session(&config, write, read, &mut cmd_rx, &msg_tx).await,
+                    Ok(true) => Ok(()),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         };
@@ -200,6 +266,36 @@ async fn connection_task(
             }
         }
     }
+}
+
+/// Re-send the remembered subscriptions on a fresh connection, then flush
+/// whatever was queued while disconnected (skipping copies of subscriptions
+/// that were just replayed). Returns true if a queued close was sent.
+async fn replay_subscriptions<W>(
+    write: &mut W,
+    subs: &Subscriptions,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Message>,
+) -> Result<bool, ExchangeError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: std::fmt::Display,
+{
+    let lost = |e: W::Error| ExchangeError::Other(format!("failed to replay: {e}"));
+    let replayed = subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for msg in &replayed {
+        write.send(msg.clone()).await.map_err(lost)?;
+    }
+    while let Ok(msg) = cmd_rx.try_recv() {
+        if replayed.contains(&msg) {
+            continue;
+        }
+        let closing = matches!(msg, Message::Close(_));
+        write.send(msg).await.map_err(lost)?;
+        if closing {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 type WsStream =
@@ -581,5 +677,110 @@ mod tests {
         )
         .await;
         assert!(r.is_ok());
+    }
+
+    // ------------------------------------------------------------------
+    // Scripted connections: the connector hands out one fake session per call.
+    // ------------------------------------------------------------------
+
+    /// Sink that records every message written to it.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<Message>>>);
+
+    impl Recorder {
+        fn texts(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl Sink<Message> for Recorder {
+        type Error = std::convert::Infallible;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, m: Message) -> Result<(), Self::Error> {
+            self.0.lock().unwrap().push(m);
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    type FakeRead = std::pin::Pin<Box<dyn Stream<Item = Result<Message, std::io::Error>> + Send>>;
+
+    fn fast_config() -> WsConfig {
+        WsConfig {
+            url: "wss://example.com".into(),
+            heartbeat_interval: Duration::from_secs(3600),
+            reconnect_config: ReconnectConfig {
+                initial_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+                multiplier: 1.0,
+                max_attempts: None,
+            },
+        }
+    }
+
+    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if ok() {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn subscriptions_are_replayed_on_every_reconnect() {
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let first = Recorder::default();
+        let second = Recorder::default();
+        let mut sessions: Vec<(Recorder, FakeRead)> = vec![
+            (
+                first.clone(),
+                Box::pin(futures_util::stream::once(async move {
+                    let _ = drop_rx.await;
+                    Err(std::io::Error::other("dropped"))
+                })),
+            ),
+            (second.clone(), Box::pin(futures_util::stream::pending())),
+        ];
+        sessions.reverse();
+        let sessions = Arc::new(Mutex::new(sessions));
+        let (client, _rx) = WebSocketClient::spawn_with(fast_config(), move || {
+            let next = sessions.lock().unwrap().pop();
+            async move { next.ok_or_else(|| ExchangeError::Other("no more sessions".into())) }
+        });
+
+        client.subscribe_text("sub-a").await.unwrap();
+        client.subscribe_text("sub-b").await.unwrap();
+        eventually("first session subscriptions", || first.texts().len() == 2).await;
+        drop_tx.send(()).unwrap();
+        eventually("second session subscriptions", || second.texts().len() == 2).await;
+
+        assert_eq!(first.texts(), ["sub-a", "sub-b"]);
+        assert_eq!(second.texts(), ["sub-a", "sub-b"]);
     }
 }

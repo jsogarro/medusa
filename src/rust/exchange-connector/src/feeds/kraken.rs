@@ -58,7 +58,7 @@ impl KrakenFeed {
             .map_err(|e| ExchangeError::Other(format!("JSON serialization error: {}", e)))?;
 
         debug!("Subscribing to Kraken book for: {}", pair);
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Subscribe to trades for a trading pair
@@ -86,7 +86,7 @@ impl KrakenFeed {
             .map_err(|e| ExchangeError::Other(format!("JSON serialization error: {}", e)))?;
 
         debug!("Subscribing to Kraken trade for: {}", pair);
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Parse Kraken orderbook message (WebSocket API v2)

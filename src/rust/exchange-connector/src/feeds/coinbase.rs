@@ -87,7 +87,7 @@ impl CoinbaseFeed {
             "Subscribing to Coinbase level2 for: {} (advanced: {})",
             product_id, self.use_advanced
         );
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Subscribe to trades for a product
@@ -128,7 +128,7 @@ impl CoinbaseFeed {
         .map_err(|e| ExchangeError::Other(format!("JSON serialization error: {}", e)))?;
 
         debug!("Subscribing to Coinbase {} for: {}", channel, product_id);
-        self.client.send_text(&json).await
+        self.client.subscribe_text(&json).await
     }
 
     /// Parse Coinbase level2 snapshot/update into OrderBook
