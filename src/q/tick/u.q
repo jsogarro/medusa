@@ -1,14 +1,14 @@
 / ============================================================================
 / u.q - Tickerplant Utility Functions
 / ============================================================================
-/
+//
 / Standard kdb+tick infrastructure providing:
 /   - .u.init   : Initialize tables from schema
 /   - .u.sub    : Subscribe to updates (by table and symbol)
 /   - .u.upd    : Receive data from publishers, distribute to subscribers
 /   - .u.pub    : Publish updates to all subscribers for a table
 /   - .u.end    : End-of-day processing
-/
+//
 / Usage:
 /   Load after sym.q in the tickerplant process
 / ============================================================================

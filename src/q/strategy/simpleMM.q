@@ -1,17 +1,17 @@
 / ============================================================================
 / simpleMM.q - Simple Market Making Strategy
 / ============================================================================
-/
+//
 / Production market making strategy using the strategy engine framework.
 / Provides continuous liquidity on a single exchange by placing limit orders
 / on both sides of the orderbook. Uses the .strategy.mm library for quote
 / generation and position-responsive sizing.
-/
+//
 / Dependencies:
 /   - engine/strategy.q (lifecycle framework)
 /   - strategy/mm.q (market making library)
 /   - exchange/base.q (exchange operations)
-/
+//
 / Lifecycle hooks implemented:
 /   - configure: Validate and apply configuration
 /   - setUp: Initialize state and exchange connections
@@ -22,14 +22,14 @@
 /   - tearDown: Cancel all orders and final reporting
 / ============================================================================
 
-\d .strategy.simpleMM
+\d .strategy
 
 // ============================================================================
 / CONFIGURATION
 // ============================================================================
 
 / Configuration schema with defaults
-defaultConfig:{[]
+simpleMM.defaultConfig:{[]
   `exchange`pair`spreadBps`baseOrderSize`maxPosition`minSpreadBps`maxSpreadBps`inventorySkewFactor`depth`enabled!(
     `; / exchange (required)
     `; / trading pair (required)
@@ -47,7 +47,7 @@ defaultConfig:{[]
 / Validate configuration
 / @param cfg dict - configuration to validate
 / @return dict - validated config or throws error
-validateConfig:{[cfg]
+simpleMM.validateConfig:{[cfg]
   / Required fields
   if[not `exchange in key cfg; '"Missing required config: exchange"];
   if[not `pair in key cfg; '"Missing required config: pair"];
@@ -78,7 +78,7 @@ validateConfig:{[cfg]
 / Initialize strategy-specific state
 / @param state dict - engine state
 / @return dict - state with simpleMM-specific fields
-initState:{[state]
+simpleMM.initState:{[state]
   / Add strategy-specific state fields
   state[`state;`position]:0.0; / Current inventory position
   state[`state;`openOrders]:(); / List of active order IDs
@@ -105,12 +105,12 @@ initState:{[state]
 / @param state dict - strategy state
 / @param cfg dict - configuration to apply
 / @return dict - updated state
-configure:{[state;cfg]
+simpleMM.configure:{[state;cfg]
   / Merge with defaults
-  fullConfig:defaultConfig[],$[99h=type cfg; cfg; ()!()];
+  fullConfig:simpleMM.defaultConfig[],$[99h=type cfg; cfg; ()!()];
 
   / Validate
-  validatedConfig:validateConfig[fullConfig];
+  validatedConfig:simpleMM.validateConfig[fullConfig];
 
   / Apply
   state[`config]:validatedConfig;
@@ -121,9 +121,9 @@ configure:{[state;cfg]
 / Setup hook - one-time initialization
 / @param state dict - strategy state
 / @return dict - initialized state
-setUp:{[state]
+simpleMM.setUp:{[state]
   / Initialize strategy-specific state
-  state:initState[state];
+  state:simpleMM.initState[state];
 
   / Store exchange for harness
   state[`exchanges]:enlist state[`config;`exchange];
@@ -142,12 +142,12 @@ setUp:{[state]
 / @param state dict - strategy state
 / @param ctx dict - execution context
 / @return dict - updated state
-preTick:{[state;ctx]
+simpleMM.preTick:{[state;ctx]
   / Only execute if enabled
   if[not state[`config;`enabled]; :state];
 
   / Cancel all existing orders (cancel-before-quote pattern)
-  state:cancelAllOrders[state];
+  state:simpleMM.cancelAllOrders[state];
 
   state
  }
@@ -156,7 +156,7 @@ preTick:{[state;ctx]
 / @param state dict - strategy state
 / @param ctx dict - execution context
 / @return dict - updated state
-tick:{[state;ctx]
+simpleMM.tick:{[state;ctx]
   / Only execute if enabled
   if[not state[`config;`enabled]; :state];
 
@@ -237,7 +237,7 @@ tick:{[state;ctx]
   ];
 
   / Place quotes
-  state:placeQuotes[state;quote`bidPrice;quote`askPrice;sizes`bidSize;sizes`askSize];
+  state:simpleMM.placeQuotes[state;quote`bidPrice;quote`askPrice;sizes`bidSize;sizes`askSize];
 
   / Update rate limiting state after successful quote placement
   state[`state;`lastOrderTime]:currentTime;
@@ -250,9 +250,9 @@ tick:{[state;ctx]
 / @param state dict - strategy state
 / @param ctx dict - execution context
 / @return dict - updated state
-postTick:{[state;ctx]
+simpleMM.postTick:{[state;ctx]
   / Check position imbalance
-  state:checkPositionImbalance[state];
+  state:simpleMM.checkPositionImbalance[state];
 
   / Update last quote time
   state[`state;`lastQuoteTime]:.z.p;
@@ -263,16 +263,16 @@ postTick:{[state;ctx]
 / IsComplete hook - termination check
 / @param state dict - strategy state
 / @return boolean - always false (runs indefinitely)
-isComplete:{[state]
+simpleMM.isComplete:{[state]
   0b / Never complete
  }
 
 / TearDown hook - cleanup
 / @param state dict - strategy state
 / @return dict - final state
-tearDown:{[state]
+simpleMM.tearDown:{[state]
   / Cancel all orders before stopping
-  state:cancelAllOrders[state];
+  state:simpleMM.cancelAllOrders[state];
 
   / Log final statistics
   -1 "[simpleMM] Strategy stopping";
@@ -291,7 +291,7 @@ tearDown:{[state]
 / Cancel all open orders
 / @param state dict - strategy state
 / @return dict - updated state
-cancelAllOrders:{[state]
+simpleMM.cancelAllOrders:{[state]
   / In dryrun mode, just clear the list
   if[state[`mode] = `dryrun;
     state[`state;`openOrders]:();
@@ -314,7 +314,7 @@ cancelAllOrders:{[state]
 / @param bidSize float - bid size
 / @param askSize float - ask size
 / @return dict - updated state
-placeQuotes:{[state;bidPrice;askPrice;bidSize;askSize]
+simpleMM.placeQuotes:{[state;bidPrice;askPrice;bidSize;askSize]
   config:state`config;
 
   / In dryrun mode, just log
@@ -351,7 +351,7 @@ placeQuotes:{[state;bidPrice;askPrice;bidSize;askSize]
 / Check for position imbalance and log warnings
 / @param state dict - strategy state
 / @return dict - updated state
-checkPositionImbalance:{[state]
+simpleMM.checkPositionImbalance:{[state]
   position:state[`state;`position];
   maxPosition:state[`config;`maxPosition];
   threshold:maxPosition * 0.8; / Warn at 80% of max
@@ -373,7 +373,7 @@ checkPositionImbalance:{[state]
 / @param state dict - strategy state
 / @param fillEvent dict - fill event details
 / @return dict - updated state
-onFill:{[state;fillEvent]
+simpleMM.onFill:{[state;fillEvent]
   / fillEvent: `orderId`side`size`price`fee!...
 
   / Update position
@@ -392,7 +392,7 @@ onFill:{[state;fillEvent]
   -1 "[simpleMM] Fill received: ",string[fillEvent`side]," ",string[fillEvent`size],"@",string[fillEvent`price];
 
   / Check position limits
-  state:checkPositionImbalance[state];
+  state:simpleMM.checkPositionImbalance[state];
 
   state
  }
@@ -407,16 +407,16 @@ onFill:{[state;fillEvent]
 / @param actor symbol - actor identifier
 / @param cfg dict - strategy configuration
 / @return dict - initialized strategy state
-new:{[id;name;actor;cfg]
+simpleMM.new:{[id;name;actor;cfg]
   / Define strategy functions
   fns:`configure`setUp`preTick`tick`postTick`isComplete`tearDown!(
-    configure;
-    setUp;
-    preTick;
-    tick;
-    postTick;
-    isComplete;
-    tearDown
+    simpleMM.configure;
+    simpleMM.setUp;
+    simpleMM.preTick;
+    simpleMM.tick;
+    simpleMM.postTick;
+    simpleMM.isComplete;
+    simpleMM.tearDown
   );
 
   / Create strategy using engine

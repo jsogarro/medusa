@@ -1,17 +1,17 @@
 / ============================================================================
 / simpleArb.q - Simple Arbitrage Strategy
 / ============================================================================
-/
+//
 / Production arbitrage strategy using the strategy engine framework.
 / Monitors orderbooks across exchanges, detects profitable crosses using
 / .strategy.arb library, and executes simultaneous market orders when
 / profit exceeds configured thresholds.
-/
+//
 / Dependencies:
 /   - engine/strategy.q (lifecycle framework)
 /   - strategy/arb.q (arbitrage detection)
 /   - exchange/coordinator.q (multi-exchange execution)
-/
+//
 / Lifecycle hooks implemented:
 /   - configure: Validate and apply configuration
 /   - setUp: Initialize state and exchange connections
@@ -22,14 +22,14 @@
 /   - tearDown: Cleanup and final reporting
 / ============================================================================
 
-\d .strategy.simpleArb
+\d .strategy
 
 // ============================================================================
 / CONFIGURATION
 // ============================================================================
 
 / Configuration schema with defaults
-defaultConfig:{[]
+simpleArb.defaultConfig:{[]
   `exchanges`pair`minProfitUSD`minProfitBps`maxPositionSize`maxOrderSize`enabled!(
     (); / exchanges list (required)
     `; / trading pair (required)
@@ -44,7 +44,7 @@ defaultConfig:{[]
 / Validate configuration
 / @param cfg dict - configuration to validate
 / @return dict - validated config or throws error
-validateConfig:{[cfg]
+simpleArb.validateConfig:{[cfg]
   / Required fields
   if[not `exchanges in key cfg; '"Missing required config: exchanges"];
   if[not `pair in key cfg; '"Missing required config: pair"];
@@ -72,7 +72,7 @@ validateConfig:{[cfg]
 / Initialize strategy-specific state
 / @param state dict - engine state
 / @return dict - state with simpleArb-specific fields
-initState:{[state]
+simpleArb.initState:{[state]
   / Add strategy-specific state fields
   state[`state;`position]:0.0;
   state[`state;`tradesExecuted]:0;
@@ -97,12 +97,12 @@ initState:{[state]
 / @param state dict - strategy state
 / @param cfg dict - configuration to apply
 / @return dict - updated state
-configure:{[state;cfg]
+simpleArb.configure:{[state;cfg]
   / Merge with defaults
-  fullConfig:defaultConfig[],$[99h=type cfg; cfg; ()!()];
+  fullConfig:simpleArb.defaultConfig[],$[99h=type cfg; cfg; ()!()];
 
   / Validate
-  validatedConfig:validateConfig[fullConfig];
+  validatedConfig:simpleArb.validateConfig[fullConfig];
 
   / Apply
   state[`config]:validatedConfig;
@@ -113,9 +113,9 @@ configure:{[state;cfg]
 / Setup hook - one-time initialization
 / @param state dict - strategy state
 / @return dict - initialized state
-setUp:{[state]
+simpleArb.setUp:{[state]
   / Initialize strategy-specific state
-  state:initState[state];
+  state:simpleArb.initState[state];
 
   / Store exchanges for coordinator
   state[`exchanges]:state[`config;`exchanges];
@@ -133,7 +133,7 @@ setUp:{[state]
 / @param state dict - strategy state
 / @param ctx dict - execution context
 / @return dict - updated state
-preTick:{[state;ctx]
+simpleArb.preTick:{[state;ctx]
   / Only execute if enabled
   if[not state[`config;`enabled]; :state];
 
@@ -147,7 +147,7 @@ preTick:{[state;ctx]
 / @param state dict - strategy state
 / @param ctx dict - execution context
 / @return dict - updated state
-tick:{[state;ctx]
+simpleArb.tick:{[state;ctx]
   / Only execute if enabled
   if[not state[`config;`enabled]; :state];
 
@@ -160,11 +160,11 @@ tick:{[state;ctx]
   orderbooks:ctx`orderbooks;
 
   / Detect opportunities between all exchange pairs
-  opportunities:detectOpportunities[orderbooks;pair;exchanges];
+  opportunities:simpleArb.detectOpportunities[orderbooks;pair;exchanges];
 
   / Execute best opportunity if it passes thresholds
   if[count opportunities;
-    state:evaluateAndExecute[state;first opportunities]
+    state:simpleArb.evaluateAndExecute[state;first opportunities]
   ];
 
   state
@@ -174,7 +174,7 @@ tick:{[state;ctx]
 / @param state dict - strategy state
 / @param ctx dict - execution context
 / @return dict - updated state
-postTick:{[state;ctx]
+simpleArb.postTick:{[state;ctx]
   / Update metrics (placeholder for future metrics reporting)
   state
  }
@@ -182,14 +182,14 @@ postTick:{[state;ctx]
 / IsComplete hook - termination check
 / @param state dict - strategy state
 / @return boolean - always false (runs indefinitely)
-isComplete:{[state]
+simpleArb.isComplete:{[state]
   0b / Never complete
  }
 
 / TearDown hook - cleanup
 / @param state dict - strategy state
 / @return dict - final state
-tearDown:{[state]
+simpleArb.tearDown:{[state]
   / Log final statistics
   -1 "[simpleArb] Strategy stopping";
   -1 "[simpleArb] Total trades: ", string state[`state;`tradesExecuted];
@@ -207,7 +207,7 @@ tearDown:{[state]
 / @param pair symbol - trading pair
 / @param exchanges symbol list - exchanges to check
 / @return table - opportunities sorted by profit descending
-detectOpportunities:{[orderbooks;pair;exchanges]
+simpleArb.detectOpportunities:{[orderbooks;pair;exchanges]
   / Generate all directed pairs (ex1->ex2)
   pairs:raze {[exchanges;ex1]
     otherExchanges:exchanges where exchanges <> ex1;
@@ -223,7 +223,7 @@ detectOpportunities:{[orderbooks;pair;exchanges]
     if[not buyEx in key orderbooks; :()];
     if[not sellEx in key orderbooks; :()];
 
-    cross:.strategy.arb.detectDirectionalCross[
+    crs:.strategy.arb.detectDirectionalCross[
       orderbooks[buyEx];
       orderbooks[sellEx];
       buyEx;
@@ -231,7 +231,7 @@ detectOpportunities:{[orderbooks;pair;exchanges]
       pair
     ];
 
-    cross
+    crs
   }[orderbooks;pair] each pairs;
 
   / Filter out nulls and sort by profit
@@ -259,7 +259,7 @@ detectOpportunities:{[orderbooks;pair;exchanges]
 / @param state dict - strategy state
 / @param opportunity dict - cross opportunity
 / @return dict - updated state
-evaluateAndExecute:{[state;opportunity]
+simpleArb.evaluateAndExecute:{[state;opportunity]
   config:state`config;
 
   / Check profit thresholds
@@ -313,7 +313,7 @@ evaluateAndExecute:{[state;opportunity]
   volume:min[opportunity`volume; config`maxOrderSize];
 
   / Execute trade
-  state:executeTrade[state;opportunity;volume];
+  state:simpleArb.executeTrade[state;opportunity;volume];
 
   / Update rate limiting state after successful execution
   state[`state;`lastOrderTime]:currentTime;
@@ -327,7 +327,7 @@ evaluateAndExecute:{[state;opportunity]
 / @param opportunity dict - cross opportunity
 / @param volume float - volume to trade
 / @return dict - updated state
-executeTrade:{[state;opportunity;volume]
+simpleArb.executeTrade:{[state;opportunity;volume]
   / Add to in-flight volume before execution
   state[`state;`inFlightVolume]+:volume;
 
@@ -393,16 +393,16 @@ executeTrade:{[state;opportunity;volume]
 / @param actor symbol - actor identifier
 / @param cfg dict - strategy configuration
 / @return dict - initialized strategy state
-new:{[id;name;actor;cfg]
+simpleArb.new:{[id;name;actor;cfg]
   / Define strategy functions
   fns:`configure`setUp`preTick`tick`postTick`isComplete`tearDown!(
-    configure;
-    setUp;
-    preTick;
-    tick;
-    postTick;
-    isComplete;
-    tearDown
+    simpleArb.configure;
+    simpleArb.setUp;
+    simpleArb.preTick;
+    simpleArb.tick;
+    simpleArb.postTick;
+    simpleArb.isComplete;
+    simpleArb.tearDown
   );
 
   / Create strategy using engine

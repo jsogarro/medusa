@@ -1,16 +1,16 @@
 / ============================================================================
 / mm.q - Market Making Library
 / ============================================================================
-/
+//
 / Core market making primitives for quote generation and inventory management:
 /   - Weighted midpoint calculation
 /   - Spread-based quote generation
 /   - Position-responsive order sizing
 /   - Inventory skewing
-/
+//
 / Dependencies:
 /   - lib/money.q (currency handling)
-/
+//
 / Functions:
 /   - validateOrderbook: Validate orderbook structure
 /   - getBids/getAsks: Extract and sort orderbook sides
@@ -22,7 +22,7 @@
 /   - calculateOrderSizes: Position-responsive sizing with inventory skew
 / ============================================================================
 
-\d .strategy.mm
+\d .strategy
 
 // ============================================================================
 / ORDERBOOK VALIDATION
@@ -31,7 +31,7 @@
 / Validate orderbook table structure
 / @param ob table - Orderbook with columns (side; price; volume)
 / @return boolean - 1b if valid, 0b otherwise
-validateOrderbook:{[ob]
+mm.validateOrderbook:{[ob]
   / Check table type
   if[not 98h~type ob; :0b];
 
@@ -56,8 +56,8 @@ validateOrderbook:{[ob]
 
 / Require valid orderbook or throw error
 / @param ob table - Orderbook to validate
-requireOrderbook:{[ob]
-  if[not validateOrderbook[ob];
+mm.requireOrderbook:{[ob]
+  if[not mm.validateOrderbook[ob];
     '"Invalid orderbook structure"
   ];
  }
@@ -69,8 +69,8 @@ requireOrderbook:{[ob]
 / Get bids from orderbook sorted by price descending
 / @param ob table - Orderbook
 / @return table - Bids sorted by price (highest first)
-getBids:{[ob]
-  requireOrderbook[ob];
+mm.getBids:{[ob]
+  mm.requireOrderbook[ob];
   bids: select from ob where side=`bid;
   `price xdesc bids
  }
@@ -78,8 +78,8 @@ getBids:{[ob]
 / Get asks from orderbook sorted by price ascending
 / @param ob table - Orderbook
 / @return table - Asks sorted by price (lowest first)
-getAsks:{[ob]
-  requireOrderbook[ob];
+mm.getAsks:{[ob]
+  mm.requireOrderbook[ob];
   asks: select from ob where side=`ask;
   `price xasc asks
  }
@@ -87,8 +87,8 @@ getAsks:{[ob]
 / Get best bid price
 / @param ob table - Orderbook
 / @return float - Highest bid price or null if no bids
-bestBid:{[ob]
-  bids: getBids[ob];
+mm.bestBid:{[ob]
+  bids: mm.getBids[ob];
   if[0=count bids; :0n];
   first exec price from bids
  }
@@ -96,8 +96,8 @@ bestBid:{[ob]
 / Get best ask price
 / @param ob table - Orderbook
 / @return float - Lowest ask price or null if no asks
-bestAsk:{[ob]
-  asks: getAsks[ob];
+mm.bestAsk:{[ob]
+  asks: mm.getAsks[ob];
   if[0=count asks; :0n];
   first exec price from asks
  }
@@ -111,12 +111,12 @@ bestAsk:{[ob]
 / @param ob table - Orderbook with (side; price; volume)
 / @param depth float - Total depth to consider (in base currency units)
 / @return float - Volume-weighted midpoint price or null if insufficient data
-midpoint:{[ob; depth]
-  requireOrderbook[ob];
+mm.midpoint:{[ob; depth]
+  mm.requireOrderbook[ob];
 
   / Get sorted bids and asks
-  bids: getBids[ob];
-  asks: getAsks[ob];
+  bids: mm.getBids[ob];
+  asks: mm.getAsks[ob];
 
   / Handle empty orderbook
   if[(0=count bids) or 0=count asks; :0n];
@@ -153,11 +153,11 @@ midpoint:{[ob; depth]
 / Convenience function for basic spread calculation
 / @param ob table - Orderbook
 / @return float - Simple midpoint (best_bid + best_ask) / 2 or null
-simpleMidpoint:{[ob]
-  requireOrderbook[ob];
+mm.simpleMidpoint:{[ob]
+  mm.requireOrderbook[ob];
 
-  bid: bestBid[ob];
-  ask: bestAsk[ob];
+  bid: mm.bestBid[ob];
+  ask: mm.bestAsk[ob];
 
   if[any null (bid; ask); :0n];
 
@@ -172,7 +172,7 @@ simpleMidpoint:{[ob]
 / @param bidPrice float - Bid price
 / @param askPrice float - Ask price
 / @return float - Absolute spread (ask - bid)
-absoluteSpread:{[bidPrice; askPrice]
+mm.absoluteSpread:{[bidPrice; askPrice]
   askPrice - bidPrice
  }
 
@@ -181,9 +181,9 @@ absoluteSpread:{[bidPrice; askPrice]
 / @param askPrice float - Ask price
 / @param midpoint float - Midpoint price for percentage calculation
 / @return float - Spread in basis points (1 bp = 0.01%)
-spreadBps:{[bidPrice; askPrice; midpoint]
+mm.spreadBps:{[bidPrice; askPrice; midpoint]
   if[midpoint = 0.0; :0n];  / Guard against division by zero
-  spread: absoluteSpread[bidPrice; askPrice];
+  spread: mm.absoluteSpread[bidPrice; askPrice];
   (spread % midpoint) * 10000.0  / Convert to bps
  }
 
@@ -198,7 +198,7 @@ spreadBps:{[bidPrice; askPrice; midpoint]
 / @param minSpreadBps float - Minimum allowed spread (optional, default 1.0)
 / @param maxSpreadBps float - Maximum allowed spread (optional, default 1000.0)
 / @return dict - Quote with bid_price, ask_price, spread_bps, midpoint
-generateQuote:{[midpoint; spreadBps; minSpreadBps; maxSpreadBps]
+mm.generateQuote:{[midpoint; spreadBps; minSpreadBps; maxSpreadBps]
   / Default bounds if not provided
   minBps: $[null minSpreadBps; 1.0; minSpreadBps];
   maxBps: $[null maxSpreadBps; 1000.0; maxSpreadBps];
@@ -232,7 +232,7 @@ generateQuote:{[midpoint; spreadBps; minSpreadBps; maxSpreadBps]
 / @param skewFactor float - Skew aggressiveness (0.0-1.0, default 0.1)
 / @param minSize float - Minimum order size (optional, default 0.01)
 / @return dict - Sizes with bid_size, ask_size
-calculateOrderSizes:{[baseSize; position; maxPosition; skewFactor; minSize]
+mm.calculateOrderSizes:{[baseSize; position; maxPosition; skewFactor; minSize]
   / Default values
   skew: $[null skewFactor; 0.1; skewFactor];
   minSz: $[null minSize; 0.01; minSize];

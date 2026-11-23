@@ -1,18 +1,18 @@
 / ============================================================================
 / arb.q - Arbitrage Detection Library
 / ============================================================================
-/
+//
 / Provides:
 /   - Cross-exchange price comparison
 /   - Spread calculation with fees
 /   - Arbitrage opportunity detection
 /   - Executable volume calculation
 /   - Opportunity scoring and ranking
-/
+//
 / Dependencies:
 /   - exchange/base.q (orderbook access)
 /   - lib/money.q (currency handling)
-/
+//
 / Functions:
 /   - detectDirectionalCross: One-way cross detection
 /   - detectCross: Bidirectional cross detection
@@ -23,7 +23,7 @@
 /   - scoreOpportunity: Score arbitrage opportunity by profit/risk
 / ============================================================================
 
-\d .strategy.arb
+\d .strategy
 
 // ============================================================================
 / CORE DETECTION FUNCTIONS
@@ -36,7 +36,7 @@
 / @param sellExchange symbol - Exchange to sell to
 / @param pair symbol - Trading pair
 / @return dict - Cross result or null if no cross
-detectDirectionalCross:{[buyOb;sellOb;buyExchange;sellExchange;pair]
+arb.detectDirectionalCross:{[buyOb;sellOb;buyExchange;sellExchange;pair]
   / Input validation
   if[0=count buyOb; :()];
   if[0=count sellOb; :()];
@@ -112,10 +112,10 @@ detectDirectionalCross:{[buyOb;sellOb;buyExchange;sellExchange;pair]
 / @param ex2 symbol - Second exchange
 / @param pair symbol - Trading pair
 / @return dict - Most profitable cross or null
-detectCross:{[ob1;ob2;ex1;ex2;pair]
+arb.detectCross:{[ob1;ob2;ex1;ex2;pair]
   / Try both directions
-  cross1:detectDirectionalCross[ob1;ob2;ex1;ex2;pair];
-  cross2:detectDirectionalCross[ob2;ob1;ex2;ex1;pair];
+  cross1:arb.detectDirectionalCross[ob1;ob2;ex1;ex2;pair];
+  cross2:arb.detectDirectionalCross[ob2;ob1;ex2;ex1;pair];
 
   / Return most profitable (or first found)
   if[null cross1; :cross2];
@@ -127,7 +127,7 @@ detectCross:{[ob1;ob2;ex1;ex2;pair]
 / @param orderbooks dict - Exchange -> orderbook table
 / @param pair symbol - Trading pair
 / @return table - Crosses sorted by profit desc
-detectCrossesMany:{[orderbooks;pair]
+arb.detectCrossesMany:{[orderbooks;pair]
   / Get list of exchanges
   exchanges:key orderbooks;
 
@@ -142,7 +142,7 @@ detectCrossesMany:{[orderbooks;pair]
     ex1:exPair 0;
     ex2:exPair 1;
 
-    cross:detectDirectionalCross[
+    crs:arb.detectDirectionalCross[
       orderbooks[ex1];
       orderbooks[ex2];
       ex1;
@@ -151,7 +151,7 @@ detectCrossesMany:{[orderbooks;pair]
     ];
 
     / Return cross if found
-    $[null cross; (); enlist cross]
+    $[null crs; (); enlist crs]
   }[orderbooks;pair] each crossPairs;
 
   / Filter out nulls and convert to table
@@ -174,7 +174,7 @@ detectCrossesMany:{[orderbooks;pair]
 / @param balance float - Available balance in quote currency
 / @param buyOb table - Buy orderbook (asks)
 / @return float - Max purchasable volume
-maxBuyVolume:{[balance;buyOb]
+arb.maxBuyVolume:{[balance;buyOb]
   / Extract asks sorted ascending
   asks:`price xasc select from buyOb where side=`ask;
 
@@ -209,17 +209,17 @@ maxBuyVolume:{[balance;buyOb]
 / @param sellBalance float - Available balance on sell exchange (base currency)
 / @param buyOb table - Buy orderbook
 / @return float - Max executable volume
-getExecutableVolume:{[cross;buyBalance;sellBalance;buyOb]
-  if[null cross; :0.0];
+arb.getExecutableVolume:{[crs;buyBalance;sellBalance;buyOb]
+  if[null crs; :0.0];
 
   / Max we can buy given our balance and orderbook
-  maxBuyable:maxBuyVolume[buyBalance;buyOb];
+  maxBuyable:arb.maxBuyVolume[buyBalance;buyOb];
 
   / Max we can sell is our balance
   maxSellable:sellBalance;
 
   / Executable volume is minimum of all constraints
-  min[cross`volume;maxBuyable;maxSellable]
+  min[crs`volume;maxBuyable;maxSellable]
  };
 
 // ============================================================================
@@ -231,7 +231,7 @@ getExecutableVolume:{[cross;buyBalance;sellBalance;buyOb]
 / @param sellPrice float - Best bid on sell exchange
 / @param feeRate float - Trading fee rate (e.g., 0.001 for 0.1%)
 / @return dict - Spread analysis
-calculateSpread:{[buyPrice;sellPrice;feeRate]
+arb.calculateSpread:{[buyPrice;sellPrice;feeRate]
   / Guard against division by zero
   if[buyPrice = 0; '"Invalid buyPrice: cannot be zero"];
 
@@ -267,24 +267,24 @@ calculateSpread:{[buyPrice;sellPrice;feeRate]
 / @param cross dict - Cross result
 / @param executableVolume float - Executable volume
 / @return dict - Scored opportunity
-scoreOpportunity:{[cross;executableVolume]
+arb.scoreOpportunity:{[crs;executableVolume]
   / Guard against zero volume
-  if[cross[`volume] = 0; '"Invalid cross volume: cannot be zero"];
+  if[crs[`volume] = 0; '"Invalid crs volume: cannot be zero"];
 
   / Calculate metrics
-  profitPerUnit:cross[`profit] % cross[`volume];
+  profitPerUnit:crs[`profit] % crs[`volume];
   totalProfit:profitPerUnit * executableVolume;
-  profitPct:(cross[`profit] % cross[`revenue]) * 100;
+  profitPct:(crs[`profit] % crs[`revenue]) * 100;
 
   / Risk factors (higher is riskier)
-  volumeRisk:1.0 - (executableVolume % cross[`volume]);  / Can we execute full volume?
+  volumeRisk:1.0 - (executableVolume % crs[`volume]);  / Can we execute full volume?
 
   / Composite score (higher is better)
   / Weight: 60% profit, 40% volume utilization
   score:(profitPct * 0.6) + ((1.0 - volumeRisk) * 40);
 
   / Return scored opportunity
-  cross,`executableVolume`totalProfit`profitPerUnit`profitPct`volumeRisk`score!(
+  crs,`executableVolume`totalProfit`profitPerUnit`profitPct`volumeRisk`score!(
     executableVolume;
     totalProfit;
     profitPerUnit;
@@ -297,7 +297,7 @@ scoreOpportunity:{[cross;executableVolume]
 / Rank opportunities by score
 / @param opportunities table - Table of scored opportunities
 / @return table - Opportunities sorted by score descending
-rankOpportunities:{[opportunities]
+arb.rankOpportunities:{[opportunities]
   `score xdesc opportunities
  };
 
@@ -308,7 +308,7 @@ rankOpportunities:{[opportunities]
 / Generate execution plan for arbitrage opportunity
 / @param opportunity dict - Scored opportunity
 / @return dict - Execution plan with buy/sell orders and rollback guidance
-generateExecutionPlan:{[opportunity]
+arb.generateExecutionPlan:{[opportunity]
   buyExchange:opportunity`buyExchange;
   sellExchange:opportunity`sellExchange;
   pair:opportunity`pair;

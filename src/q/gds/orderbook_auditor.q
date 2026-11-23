@@ -1,30 +1,30 @@
 / ============================================================================
 / orderbook_auditor.q - GDS Orderbook Quality Monitoring
 / ============================================================================
-/
+//
 / Detects invalid orderbook states:
 /   - Crossed books (best bid >= best ask)
 /   - Extreme spreads (beyond threshold)
 /   - Empty books (no bids or asks)
 /   - Insufficient levels (depth < minimum)
-/
+//
 / Dependencies:
 /   - alert_manager.q (.gds.alert.raise)
 /   - Tick schema (orderbook table in global namespace)
-/
+//
 / Usage:
 /   .gds.orderbook.init[]
 /   .gds.orderbook.check[]  / Returns `PASS or `FAIL
 / ============================================================================
 
-\d .gds.orderbook
+\d .gds
 
 / ============================================================================
 / CONFIGURATION
 / ============================================================================
 
 / Quality thresholds per exchange/symbol
-config:([]
+orderbook.config:([]
   exchange:`symbol$();
   sym:`symbol$();
   maxSpreadBps:`long$();   / Max spread in basis points
@@ -32,8 +32,8 @@ config:([]
  );
 
 / Default thresholds
-defaultMaxSpreadBps:200;   / 2.00% (200 basis points)
-defaultMinLevels:5;        / At least 5 levels on each side
+orderbook.defaultMaxSpreadBps:200;   / 2.00% (200 basis points)
+orderbook.defaultMinLevels:5;        / At least 5 levels on each side
 
 / ============================================================================
 / INITIALIZATION
@@ -41,18 +41,18 @@ defaultMinLevels:5;        / At least 5 levels on each side
 
 / Initialize orderbook monitor with default thresholds
 / @return null
-init:{[]
+orderbook.init:{[]
   / Set default thresholds for all known exchange/sym pairs
   exchanges:`kraken`coinbase`binance`bitstamp;
   symbols:`BTCUSD`ETHUSD`BTCEUR`ETHEUR;
 
   / Create config entries (exchange x symbol)
   `.gds.orderbook.config upsert
-    raze {[ex] {[ex;sy] (ex;sy;defaultMaxSpreadBps;defaultMinLevels)} [ex] each symbols} each exchanges;
+    raze {[ex] {[ex;sy] (ex;sy;orderbook.defaultMaxSpreadBps;orderbook.defaultMinLevels)} [ex] each symbols} each exchanges;
 
-  -1 ".gds.orderbook initialized with ",string[count config]," exchange/symbol pairs";
-  -1 "  Default max spread: ",string[defaultMaxSpreadBps]," bps (basis points)";
-  -1 "  Default min levels: ",string defaultMinLevels;
+  -1 ".gds.orderbook initialized with ",string[count orderbook.config]," exchange/symbol pairs";
+  -1 "  Default max spread: ",string[orderbook.defaultMaxSpreadBps]," bps (basis points)";
+  -1 "  Default min levels: ",string orderbook.defaultMinLevels;
  };
 
 / ============================================================================
@@ -63,7 +63,7 @@ init:{[]
 / @param bids pair - (priceList;sizeList) where priceList is list of floats
 / @param asks pair - (priceList;sizeList) where priceList is list of floats
 / @return dict - `crossed (boolean), `bestBid, `bestAsk
-checkCrossed:{[bids;asks]
+orderbook.checkCrossed:{[bids;asks]
   / Extract best bid and ask from nested structure
   / bids/asks format: (priceList;sizeList) — we want first price
   bestBid:$[count first bids; first first bids; 0f];
@@ -79,7 +79,7 @@ checkCrossed:{[bids;asks]
 / @param bestBid float
 / @param bestAsk float
 / @return long - Spread in basis points (bps)
-calculateSpreadBps:{[bestBid;bestAsk]
+orderbook.calculateSpreadBps:{[bestBid;bestAsk]
   / Spread = (ask - bid) / mid * 10000
   / Mid = (bid + ask) / 2
   mid:(bestBid + bestAsk) % 2;
@@ -92,7 +92,7 @@ calculateSpreadBps:{[bestBid;bestAsk]
 / @param asks pair - (priceList;sizeList)
 / @param maxSpreadBps long - Maximum spread in bps
 / @return dict - `excessive (boolean), `spreadBps, `threshold
-checkSpread:{[bids;asks;maxSpreadBps]
+orderbook.checkSpread:{[bids;asks;maxSpreadBps]
   / Extract best bid and ask from nested structure
   bestBid:$[count first bids; first first bids; 0f];
   bestAsk:$[count first asks; first first asks; 0f];
@@ -103,7 +103,7 @@ checkSpread:{[bids;asks;maxSpreadBps]
   ];
 
   / Calculate spread
-  spreadBps:calculateSpreadBps[bestBid;bestAsk];
+  spreadBps:orderbook.calculateSpreadBps[bestBid;bestAsk];
 
   / Check if excessive
   excessive:spreadBps > maxSpreadBps;
@@ -116,7 +116,7 @@ checkSpread:{[bids;asks;maxSpreadBps]
 / @param asks pair - (priceList;sizeList)
 / @param minLevels long - Minimum required levels
 / @return dict - `insufficient (boolean), `bidLevels, `askLevels, `threshold
-checkLevels:{[bids;asks;minLevels]
+orderbook.checkLevels:{[bids;asks;minLevels]
   / Count levels from the price list (first element of the pair)
   bidLevels:count first bids;
   askLevels:count first asks;
@@ -130,7 +130,7 @@ checkLevels:{[bids;asks;minLevels]
 / @param bids pair - (priceList;sizeList)
 / @param asks pair - (priceList;sizeList)
 / @return dict - `empty (boolean)
-checkEmpty:{[bids;asks]
+orderbook.checkEmpty:{[bids;asks]
   / Check if price lists are empty
   empty:(0 = count first bids) or (0 = count first asks);
   `empty`bidCount`askCount!(empty;count first bids;count first asks)
@@ -142,7 +142,7 @@ checkEmpty:{[bids;asks]
 
 / Run orderbook check on latest snapshot per exchange/symbol
 / @return symbol - `PASS or `FAIL
-check:{[]
+orderbook.check:{[]
   / Check if orderbook table exists
   if[not `orderbook in tables[];
     .gds.alert.raise[`WARN;`orderbook;"Orderbook table does not exist";()!()];
@@ -154,7 +154,7 @@ check:{[]
     by exchange, sym from orderbook;
 
   / Get config for each pair
-  pairs:select exchange, sym from config;
+  pairs:select exchange, sym from orderbook.config;
 
   / Check each pair
   results:raze {[ex;sy]
@@ -171,15 +171,15 @@ check:{[]
     asks:exec first asks from book;
 
     / Get config for this pair
-    cfg:exec first maxSpreadBps, first minLevels from config where exchange=ex, sym=sy;
+    cfg:exec first maxSpreadBps, first minLevels from orderbook.config where exchange=ex, sym=sy;
     maxSpreadBps:cfg 0;
     minLevels:cfg 1;
 
     / Run all checks
-    crossedCheck:checkCrossed[bids;asks];
-    spreadCheck:checkSpread[bids;asks;maxSpreadBps];
-    levelsCheck:checkLevels[bids;asks;minLevels];
-    emptyCheck:checkEmpty[bids;asks];
+    crossedCheck:orderbook.checkCrossed[bids;asks];
+    spreadCheck:orderbook.checkSpread[bids;asks;maxSpreadBps];
+    levelsCheck:orderbook.checkLevels[bids;asks;minLevels];
+    emptyCheck:orderbook.checkEmpty[bids;asks];
 
     / Collect issues
     issues:();
@@ -233,14 +233,14 @@ check:{[]
 / @param maxSpreadBps long - Max spread in basis points
 / @param minLevels long - Min depth levels
 / @return null
-setThresholds:{[exchange;sym;maxSpreadBps;minLevels]
+orderbook.setThresholds:{[exchange;sym;maxSpreadBps;minLevels]
   `.gds.orderbook.config upsert (exchange;sym;maxSpreadBps;minLevels);
   -1 "Set orderbook thresholds for ",string[exchange]," ",string[sym],": maxSpread=",string[maxSpreadBps],"bps, minLevels=",string minLevels;
  };
 
 / Get current config
 / @return table - Current configuration
-getConfig:{[] config};
+orderbook.getConfig:{[] orderbook.config};
 
 -1 ".gds.orderbook namespace loaded: init, check, setThresholds";
 
