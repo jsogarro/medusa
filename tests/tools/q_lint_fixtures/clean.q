@@ -40,6 +40,10 @@ safeUnaryDefinedTuple:{[]
   @[unarySum; (1; 2); {0}]
  };
 
+safeUnaryInv:{[]
+  @[inv; ((1 0f); (0 1f)); {0N}]
+ };
+
 safeAmend:{[d;i;j]
   @[d; (i; j); +; 1]
  };

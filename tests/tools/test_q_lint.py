@@ -56,10 +56,31 @@ def test_protected_apply_paired_unary_and_binary_fixture() -> None:
     proc = _run_linter(rel)
     assert proc.returncode == 1
     assert proc.stdout.strip().splitlines() == [
-        f"{rel}:11:unary-protected-apply",
-        f"{rel}:12:unary-protected-apply",
-        f"{rel}:13:unary-protected-apply",
-        f"{rel}:14:unary-protected-apply",
+        f"{rel}:15:unary-protected-apply",
+        f"{rel}:16:unary-protected-apply",
+        f"{rel}:17:unary-protected-apply",
+        f"{rel}:18:unary-protected-apply",
+        f"{rel}:19:unary-protected-apply",
+        f"{rel}:20:unary-protected-apply",
+        f"{rel}:21:unary-protected-apply",
+    ]
+
+
+def test_protected_apply_lexical_scopes_fixture() -> None:
+    fixture = FIXTURES / "protected_apply_scopes.q"
+    rel = fixture.relative_to(REPO_ROOT).as_posix()
+    proc = _run_linter(rel)
+    assert proc.returncode == 1
+    assert proc.stdout.strip().splitlines() == [
+        f"{rel}:6:unary-protected-apply",
+        f"{rel}:18:unary-protected-apply",
+        f"{rel}:27:unary-protected-apply",
+        f"{rel}:34:unary-protected-apply",
+        f"{rel}:43:unary-protected-apply",
+        f"{rel}:59:unary-protected-apply",
+        f"{rel}:78:unary-protected-apply",
+        f"{rel}:87:unary-protected-apply",
+        f"{rel}:95:unary-protected-apply",
     ]
 
 
@@ -69,13 +90,17 @@ def test_where_operands_paired_fixture() -> None:
     proc = _run_linter(rel)
     assert proc.returncode == 1
     assert proc.stdout.strip().splitlines() == [
-        f"{rel}:9:where-self-compare",
-        f"{rel}:10:where-self-compare",
         f"{rel}:11:where-self-compare",
         f"{rel}:12:where-self-compare",
         f"{rel}:13:where-self-compare",
         f"{rel}:14:where-self-compare",
         f"{rel}:15:where-self-compare",
+        f"{rel}:16:where-self-compare",
+        f"{rel}:17:where-self-compare",
+        f"{rel}:18:where-self-compare",
+        f"{rel}:19:where-self-compare",
+        f"{rel}:20:where-self-compare",
+        f"{rel}:21:where-self-compare",
     ]
 
 

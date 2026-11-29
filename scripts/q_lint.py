@@ -16,12 +16,16 @@ DEFAULT_BASELINE = Path("tests/tools/q_lint_baseline.txt")
 
 WHERE_RE = re.compile(r"\bwhere\b")
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+CALLABLE_IDENT_RE = re.compile(r"\.?[A-Za-z_][A-Za-z0-9_.]*")
 FREE_IMPLICIT_RE = re.compile(r"(?<![A-Za-z0-9_.`])([xyz])(?![A-Za-z0-9_.])")
 NOT_PREFIX_RE = re.compile(r"^not(?=\s|\()")
 MINMAX_RE = re.compile(r"(?<![A-Za-z0-9_.`])(?:min|max)\s*\[")
 AT_APPLY_RE = re.compile(r"@\s*\[")
 NAMESPACE_RE = re.compile(r"^\\d\s+(\.[A-Za-z0-9_.]*)\s*$")
-FUNC_DEF_RE = re.compile(r"(?<![A-Za-z0-9_.`])(\.?[A-Za-z_][A-Za-z0-9_.]*)\s*::?\s*\{")
+ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_.`])(\.?[A-Za-z_][A-Za-z0-9_.]*)\s*(::?)(?![=:])")
+QSQL_SELECT_RE = re.compile(r"\b(?:select|exec|update)\b")
+QSQL_FROM_RE = re.compile(r"\bfrom\b")
+TABLE_LITERAL_RE = re.compile(r"^\(\s*\[")
 
 OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 CLOSERS = frozenset(")]}")
@@ -34,14 +38,14 @@ UNARY_BUILTINS = frozenset(
         "ceiling", "cols", "cos", "count", "deltas", "desc", "dev", "differ",
         "distinct", "enlist", "eval", "exit", "exp", "fills", "first", "flip",
         "floor", "get", "group", "hclose", "hopen", "hsym", "iasc", "idesc",
-        "key", "last", "load", "log", "lower", "ltrim", "max", "maxs", "md5",
-        "med", "meta", "min", "mins", "neg", "next", "not", "null", "parse",
-        "prd", "prds", "prev", "rank", "ratios", "raze", "read0", "read1",
-        "reciprocal", "reval", "reverse", "rtrim", "save", "sdev", "show",
-        "signum", "sin", "sqrt", "string", "sum", "sums", "svar", "system",
-        "tables", "tan", "til", "trim", "type", "ungroup", "upper", "value",
-        "var", "views", "where", ".j.j", ".j.k", ".Q.id", ".Q.s", ".Q.s1",
-        ".Q.ty", ".Q.v", ".Q.V",
+        "inv", "key", "last", "load", "log", "lower", "ltrim", "max", "maxs",
+        "md5", "med", "meta", "min", "mins", "neg", "next", "not", "null",
+        "parse", "prd", "prds", "prev", "rank", "ratios", "raze", "read0",
+        "read1", "reciprocal", "reval", "reverse", "rtrim", "save", "sdev",
+        "show", "signum", "sin", "sqrt", "string", "sum", "sums", "svar",
+        "system", "tables", "tan", "til", "trim", "type", "ungroup", "upper",
+        "value", "var", "views", "where", ".j.j", ".j.k", ".Q.chk", ".Q.id",
+        ".Q.s", ".Q.s1", ".Q.ty", ".Q.v", ".Q.V",
     }
 )
 
@@ -49,13 +53,13 @@ BINARY_BUILTINS = frozenset(
     {
         "+", "-", "*", "%", "=", "<", ">", "<=", ">=", "<>", "~", ",", "#",
         "_", "$", "!", "?", "@", ".", "&", "|", "aj", "aj0", "asof", "bin",
-        "binr", "cor", "cov", "cross", "cut", "div", "dot", "ema", "except",
-        "ij", "in", "insert", "inter", "inv", "lj", "like", "lsq", "mavg",
-        "mcount", "mdev", "mmax", "mmin", "mmu", "mod", "msum", "pj", "rotate",
-        "scov", "set", "ss", "ssr", "sublist", "sv", "uj", "union", "upsert",
-        "vs", "wavg", "within", "wj", "wj1", "wsum", "xasc", "xbar", "xcol",
-        "xcols", "xdesc", "xgroup", "xkey", "xprev", "xrank", ".Q.chk",
-        ".Q.dpft", ".Q.en", ".Q.par",
+        "binr", "cor", "cov", "cross", "cut", "div", "ema", "except", "ij",
+        "in", "insert", "inter", "lj", "like", "lsq", "mavg", "mcount",
+        "mdev", "mmax", "mmin", "mmu", "mod", "msum", "pj", "rotate", "scov",
+        "set", "ss", "ssr", "sublist", "sv", "uj", "union", "upsert", "vs",
+        "wavg", "within", "wj", "wj1", "wsum", "xasc", "xbar", "xcol",
+        "xcols", "xdesc", "xgroup", "xkey", "xprev", "xrank", ".Q.dpft",
+        ".Q.en", ".Q.par",
     }
 )
 
@@ -218,27 +222,31 @@ def _strip_nested_braces(body: str) -> str:
     return "".join(out)
 
 
-def _lambda_arity(lambda_expr: str) -> int:
-    """Return arity of a q lambda expression '{...}'."""
+def _lambda_params(lambda_expr: str) -> set[str]:
+    """Return parameter names bound by a q lambda expression '{...}'."""
     body = lambda_expr[1:-1].lstrip()
     if body.startswith("["):
         close_pos = _find_matching_bracket(body, 0)
         if close_pos is not None:
             header = body[1:close_pos].strip()
             if not header:
-                return 0
-            return len(_split_top_level_semicolons(header))
+                return set()
+            return {p.strip() for p in _split_top_level_semicolons(header) if p.strip()}
     flat_body = _strip_nested_braces(body)
     implicit = {m.group(1) for m in FREE_IMPLICIT_RE.finditer(flat_body)}
     if "z" in implicit:
-        return 3
+        return {"x", "y", "z"}
     if "y" in implicit:
-        return 2
-    return 1
+        return {"x", "y"}
+    return {"x"}
 
 
-def _index_file_arities(orig_lines: list[str], masked: str) -> dict[str, int]:
-    """Collect function name -> arity definitions from a single q file."""
+def _lambda_arity(lambda_expr: str) -> int:
+    """Return arity of a q lambda expression '{...}'."""
+    return len(_lambda_params(lambda_expr))
+
+
+def _namespace_by_line(orig_lines: list[str]) -> list[str]:
     ns_by_line: list[str] = []
     current_ns = "."
     for line in orig_lines:
@@ -247,24 +255,244 @@ def _index_file_arities(orig_lines: list[str], masked: str) -> dict[str, int]:
         if ns_match:
             current_ns = ns_match.group(1)
         ns_by_line.append(current_ns)
+    return ns_by_line
 
-    arities: dict[str, int] = {}
-    for match in FUNC_DEF_RE.finditer(masked):
-        brace_pos = match.end() - 1
-        close_pos = _find_matching_bracket(masked, brace_pos)
-        if close_pos is None:
-            continue
+
+def _collect_bracket_spans(
+    masked: str,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return (lambda_spans, group_spans) of matched {...} and (...)/[...] pairs."""
+    lambda_spans: list[tuple[int, int]] = []
+    group_spans: list[tuple[int, int]] = []
+    stack: list[tuple[str, int]] = []
+    for pos, ch in enumerate(masked):
+        if ch in OPEN_TO_CLOSE:
+            stack.append((OPEN_TO_CLOSE[ch], pos))
+        elif ch in CLOSERS and stack and stack[-1][0] == ch:
+            expected, open_pos = stack.pop()
+            if expected == "}":
+                lambda_spans.append((open_pos, pos))
+            else:
+                group_spans.append((open_pos, pos))
+    return lambda_spans, group_spans
+
+
+def _innermost_lambda(
+    pos: int, lambda_spans: list[tuple[int, int]]
+) -> tuple[int, int] | None:
+    best: tuple[int, int] | None = None
+    for span in lambda_spans:
+        if span[0] < pos < span[1] and (
+            best is None or (span[1] - span[0]) < (best[1] - best[0])
+        ):
+            best = span
+    return best
+
+
+def _enclosing_groups(
+    pos: int,
+    scope: tuple[int, int] | None,
+    group_spans: list[tuple[int, int]],
+) -> frozenset[tuple[int, int]]:
+    return frozenset(
+        span
+        for span in group_spans
+        if span[0] < pos < span[1]
+        and (scope is None or (span[0] > scope[0] and span[1] < scope[1]))
+    )
+
+
+def _is_non_variable_colon(
+    masked: str,
+    assign_start: int,
+    scope: tuple[int, int] | None,
+    groups: frozenset[tuple[int, int]],
+) -> bool:
+    """Return True for table-literal columns or qSQL select/exec/update aliases."""
+    paren_groups = [g for g in groups if masked[g[0]] == "("]
+    if paren_groups:
+        innermost_paren = min(paren_groups, key=lambda g: g[1] - g[0])
+        if TABLE_LITERAL_RE.match(masked[innermost_paren[0] : innermost_paren[1] + 1]):
+            return True
+    floor = scope[0] + 1 if scope is not None else 0
+    stmt_start = floor
+    for pos in range(assign_start - 1, floor - 1, -1):
+        ch = masked[pos]
+        if ch in ";{([})]" or (
+            ch == "\n" and pos + 1 < len(masked) and masked[pos + 1] not in " \t\n"
+        ):
+            stmt_start = pos + 1
+            break
+    prefix = masked[stmt_start:assign_start]
+    return bool(QSQL_SELECT_RE.search(prefix) and not QSQL_FROM_RE.search(prefix))
+
+
+@dataclass(frozen=True)
+class _Assignment:
+    pos: int
+    name: str
+    scope: tuple[int, int] | None
+    is_local: bool
+    global_key: str | None
+    rhs: str
+    enclosing_groups: frozenset[tuple[int, int]]
+
+
+def _static_rhs_arity(rhs: str) -> tuple[bool, int | None, str | None]:
+    """Return (resolved, arity, alias_name) for an assignment RHS expression."""
+    expr = _strip_outer_parens(rhs)
+    if not expr:
+        return True, None, None
+    if (
+        expr.startswith("{")
+        and expr.endswith("}")
+        and _find_matching_bracket(expr, 0) == len(expr) - 1
+    ):
+        return True, _lambda_arity(expr), None
+    if expr in UNARY_BUILTINS:
+        return True, 1, None
+    if expr in BINARY_BUILTINS:
+        return True, 2, None
+    if CALLABLE_IDENT_RE.fullmatch(expr):
+        return False, None, expr
+    return True, None, None
+
+
+def _merge_arity(
+    table: dict[str, int | None], key: str, value: int | None
+) -> None:
+    if key not in table:
+        table[key] = value
+    elif table[key] != value:
+        table[key] = None
+
+
+def _merge_qualified_table(
+    target: dict[str, int | None], source: dict[str, int | None]
+) -> None:
+    for key, value in source.items():
+        if key.startswith("."):
+            _merge_arity(target, key, value)
+
+
+@dataclass(frozen=True)
+class _FileScopeIndex:
+    ns_by_line: list[str]
+    lambda_spans: list[tuple[int, int]]
+    group_spans: list[tuple[int, int]]
+    global_assignments: list[_Assignment]
+    globals_all: dict[str, int | None]
+    locals_by_scope: dict[tuple[int, int], list[_Assignment]]
+
+
+def _build_file_scope_index(orig_lines: list[str], masked: str) -> _FileScopeIndex:
+    ns_by_line = _namespace_by_line(orig_lines)
+    lambda_spans, group_spans = _collect_bracket_spans(masked)
+    global_assignments: list[_Assignment] = []
+    locals_by_scope: dict[tuple[int, int], list[_Assignment]] = {}
+
+    for match in ASSIGN_RE.finditer(masked):
+        pos = match.start()
         name = match.group(1)
-        arity = _lambda_arity(masked[brace_pos : close_pos + 1])
-        arities[name] = arity
-        ns = ns_by_line[_line_number(masked, match.start()) - 1]
-        if ns != "." and not name.startswith("."):
-            arities[f"{ns}.{name}"] = arity
-    return arities
+        op = match.group(2)
+        scope = _innermost_lambda(pos, lambda_spans)
+        groups = _enclosing_groups(pos, scope, group_spans)
+        if _is_non_variable_colon(masked, pos, scope, groups):
+            continue
+        rhs_end = _where_clause_end(masked, match.end())
+        rhs = masked[match.end() : rhs_end].strip()
+        is_local = scope is not None and op == ":" and "." not in name
+        global_key: str | None = None
+        if not is_local:
+            ns = ns_by_line[_line_number(masked, pos) - 1]
+            if name.startswith("."):
+                global_key = name
+            elif ns != ".":
+                global_key = f"{ns}.{name}"
+            else:
+                global_key = name
+        assignment = _Assignment(
+            pos=pos,
+            name=name,
+            scope=scope,
+            is_local=is_local,
+            global_key=global_key,
+            rhs=rhs,
+            enclosing_groups=groups,
+        )
+        if is_local:
+            assert scope is not None
+            locals_by_scope.setdefault(scope, []).append(assignment)
+        else:
+            global_assignments.append(assignment)
+
+    globals_all: dict[str, int | None] = {}
+    for assignment in global_assignments:
+        assert assignment.global_key is not None
+        resolved, arity, alias = _static_rhs_arity(assignment.rhs)
+        if not resolved and alias is not None:
+            ns = ns_by_line[_line_number(masked, assignment.pos) - 1]
+            alias_key = (
+                alias if alias.startswith(".") else (f"{ns}.{alias}" if ns != "." else alias)
+            )
+            arity = globals_all.get(alias_key)
+        _merge_arity(globals_all, assignment.global_key, arity)
+
+    return _FileScopeIndex(
+        ns_by_line=ns_by_line,
+        lambda_spans=lambda_spans,
+        group_spans=group_spans,
+        global_assignments=global_assignments,
+        globals_all=globals_all,
+        locals_by_scope=locals_by_scope,
+    )
 
 
-def _resolve_callable_arity(func_expr: str, known_arities: dict[str, int]) -> int | None:
-    """Establish arity of the callable passed to @[f; ...; h], or None if unknown."""
+def _resolve_global_at_top_level(
+    key: str,
+    call_pos: int,
+    call_groups: frozenset[tuple[int, int]],
+    masked: str,
+    scope_index: _FileScopeIndex,
+    shared_qualified: dict[str, int | None],
+) -> int | None:
+    seen = False
+    value: int | None = None
+    for assignment in scope_index.global_assignments:
+        if assignment.global_key != key or assignment.scope is not None:
+            continue
+        if assignment.pos >= call_pos:
+            continue
+        resolved, arity, alias = _static_rhs_arity(assignment.rhs)
+        if not resolved and alias is not None:
+            ns = scope_index.ns_by_line[_line_number(masked, assignment.pos) - 1]
+            alias_key = (
+                alias if alias.startswith(".") else (f"{ns}.{alias}" if ns != "." else alias)
+            )
+            arity = scope_index.globals_all.get(alias_key)
+        if assignment.enclosing_groups <= call_groups:
+            seen = True
+            value = arity
+        elif not seen or value != arity:
+            seen = True
+            value = None
+    if seen:
+        return value
+    if key in scope_index.globals_all:
+        return scope_index.globals_all[key]
+    if key.startswith("."):
+        return shared_qualified.get(key)
+    return None
+
+
+def _resolve_callable_arity(
+    func_expr: str,
+    call_pos: int,
+    masked: str,
+    scope_index: _FileScopeIndex,
+    shared_qualified: dict[str, int | None],
+) -> int | None:
+    """Establish arity of the callable passed to @[f; ...; h] at call_pos, or None."""
     expr = _strip_outer_parens(func_expr)
     if not expr:
         return None
@@ -278,21 +506,67 @@ def _resolve_callable_arity(func_expr: str, known_arities: dict[str, int]) -> in
         return 1
     if expr in BINARY_BUILTINS:
         return 2
-    return known_arities.get(expr)
+    if not CALLABLE_IDENT_RE.fullmatch(expr):
+        return None
+
+    scope = _innermost_lambda(call_pos, scope_index.lambda_spans)
+    call_ns = scope_index.ns_by_line[_line_number(masked, call_pos) - 1]
+    call_groups = _enclosing_groups(call_pos, scope, scope_index.group_spans)
+
+    def _resolve_global(key: str) -> int | None:
+        if scope is None:
+            return _resolve_global_at_top_level(
+                key, call_pos, call_groups, masked, scope_index, shared_qualified
+            )
+        if key in scope_index.globals_all:
+            return scope_index.globals_all[key]
+        if key.startswith("."):
+            return shared_qualified.get(key)
+        return None
+
+    if expr.startswith("."):
+        return _resolve_global(expr)
+
+    if scope is not None:
+        local_env: dict[str, int | None] = {
+            param: None for param in _lambda_params(masked[scope[0] : scope[1] + 1])
+        }
+        for assignment in scope_index.locals_by_scope.get(scope, ()):
+            resolved, arity, alias = _static_rhs_arity(assignment.rhs)
+            if not resolved and alias is not None:
+                if alias.startswith("."):
+                    arity = _resolve_global(alias)
+                elif alias in local_env:
+                    arity = local_env[alias]
+                else:
+                    alias_key = f"{call_ns}.{alias}" if call_ns != "." else alias
+                    arity = _resolve_global(alias_key)
+            if assignment.pos < call_pos and assignment.enclosing_groups <= call_groups:
+                local_env[assignment.name] = arity
+            elif assignment.name not in local_env or local_env[assignment.name] != arity:
+                local_env[assignment.name] = None
+        if expr in local_env:
+            return local_env[expr]
+
+    global_key = f"{call_ns}.{expr}" if call_ns != "." else expr
+    return _resolve_global(global_key)
 
 
 def _is_multi_arg_tuple(arg: str) -> bool:
     stripped = arg.strip()
-    if not stripped.startswith("(") or not stripped.endswith(")"):
-        return False
-    close_pos = _find_matching_bracket(stripped, 0)
-    if close_pos != len(stripped) - 1:
-        return False
-    return len(_split_top_level_semicolons(stripped[1:-1])) > 1
+    while stripped.startswith("(") and stripped.endswith(")"):
+        if _find_matching_bracket(stripped, 0) != len(stripped) - 1:
+            return False
+        inner = stripped[1:-1].strip()
+        if len(_split_top_level_semicolons(inner)) > 1:
+            return True
+        stripped = inner
+    return False
 
 
-def _find_top_level_eq(expr: str) -> int | None:
-    """Return index of first standalone '=' at bracket depth 0, or None."""
+def _iter_top_level_eqs(expr: str) -> list[int]:
+    """Return indices of standalone '=' operators at bracket depth 0."""
+    positions: list[int] = []
     depth = 0
     for idx, ch in enumerate(expr):
         if ch in OPEN_TO_CLOSE:
@@ -303,12 +577,12 @@ def _find_top_level_eq(expr: str) -> int | None:
             prev_ch = expr[idx - 1] if idx > 0 else ""
             next_ch = expr[idx + 1] if idx + 1 < len(expr) else ""
             if prev_ch not in EQ_PREV_DISALLOWED and next_ch not in EQ_NEXT_DISALLOWED:
-                return idx
-    return None
+                positions.append(idx)
+    return positions
 
 
 def _peel_boolean_lhs_prefix(lhs: str) -> str:
-    """For '(pred) & col' on the LHS of '=', return 'col' while leaving arithmetic intact."""
+    """Return the subexpression after the last top-level '&' or '|' on the LHS of '='."""
     depth = 0
     split_pos: int | None = None
     for idx, ch in enumerate(lhs):
@@ -316,7 +590,7 @@ def _peel_boolean_lhs_prefix(lhs: str) -> str:
             depth += 1
         elif ch in CLOSERS and depth > 0:
             depth -= 1
-        elif ch in "&|" and depth == 0 and lhs[:idx].rstrip().endswith(")"):
+        elif ch in "&|" and depth == 0 and (idx + 1 >= len(lhs) or lhs[idx + 1] != ":"):
             split_pos = idx
     return lhs[split_pos + 1 :] if split_pos is not None else lhs
 
@@ -344,8 +618,7 @@ def _check_where_expr(expr: str, offset: int, masked: str, hit_lines: set[int]) 
         text, base = _unwrap_outer_parens_with_offset(
             text[not_match.end() :], base + not_match.end()
         )
-    eq_idx = _find_top_level_eq(text)
-    if eq_idx is not None:
+    for eq_idx in _iter_top_level_eqs(text):
         lhs_raw = _peel_boolean_lhs_prefix(text[:eq_idx]).lstrip()
         lhs_not = NOT_PREFIX_RE.match(lhs_raw)
         if lhs_not:
@@ -396,7 +669,11 @@ def _check_two_arg_minmax(
 
 
 def _check_unary_protected_apply(
-    display_path: str, masked: str, orig_lines: list[str], known_arities: dict[str, int]
+    display_path: str,
+    masked: str,
+    orig_lines: list[str],
+    scope_index: _FileScopeIndex,
+    shared_qualified: dict[str, int | None],
 ) -> list[Finding]:
     seen_lines: set[int] = set()
     findings: list[Finding] = []
@@ -408,7 +685,9 @@ def _check_unary_protected_apply(
         parts = _split_top_level_semicolons(masked[open_pos + 1 : close_pos])
         if len(parts) != 3 or not _is_multi_arg_tuple(parts[1]):
             continue
-        arity = _resolve_callable_arity(parts[0], known_arities)
+        arity = _resolve_callable_arity(
+            parts[0], match.start(), masked, scope_index, shared_qualified
+        )
         if arity is not None and arity >= 2:
             line_no = _line_number(masked, match.start())
             if line_no not in seen_lines:
@@ -424,32 +703,32 @@ def _check_unary_protected_apply(
     return findings
 
 
-def _load_repo_qualified_arities() -> dict[str, int]:
-    """Index qualified function definitions (.ns.fn) under src/q for cross-file lookup."""
+def _load_repo_qualified_arities() -> tuple[dict[str, int | None], set[Path]]:
+    """Index qualified global definitions (.ns.fn) under src/q for cross-file lookup."""
     src_q = REPO_ROOT / DEFAULT_TARGET
     if not src_q.is_dir():
-        return {}
-    qualified: dict[str, int] = {}
+        return {}, set()
+    qualified: dict[str, int | None] = {}
+    indexed: set[Path] = set()
     for child in sorted(src_q.rglob("*.q")):
+        resolved = child.resolve()
+        indexed.add(resolved)
         orig_lines = child.read_text(encoding="utf-8", errors="replace").splitlines()
         masked, _ = _mask_q_source(orig_lines)
-        qualified.update(
-            {
-                name: arity
-                for name, arity in _index_file_arities(orig_lines, masked).items()
-                if name.startswith(".")
-            }
-        )
-    return qualified
+        scope_index = _build_file_scope_index(orig_lines, masked)
+        _merge_qualified_table(qualified, scope_index.globals_all)
+    return qualified, indexed
 
 
 def lint_file(
-    path: Path, display_path: str, extra_arities: dict[str, int] | None = None
+    path: Path,
+    display_path: str,
+    extra_arities: dict[str, int | None] | None = None,
 ) -> list[Finding]:
     orig_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     masked, unclosed_line = _mask_q_source(orig_lines)
-    known_arities = dict(extra_arities) if extra_arities else {}
-    known_arities.update(_index_file_arities(orig_lines, masked))
+    scope_index = _build_file_scope_index(orig_lines, masked)
+    shared_qualified = dict(extra_arities) if extra_arities else {}
 
     findings: list[Finding] = []
     if unclosed_line is not None:
@@ -463,7 +742,11 @@ def lint_file(
         )
     findings.extend(_check_where_self_compare(display_path, masked, orig_lines))
     findings.extend(_check_two_arg_minmax(display_path, masked, orig_lines))
-    findings.extend(_check_unary_protected_apply(display_path, masked, orig_lines, known_arities))
+    findings.extend(
+        _check_unary_protected_apply(
+            display_path, masked, orig_lines, scope_index, shared_qualified
+        )
+    )
     findings.sort(key=lambda item: (item.path, item.line, item.rule))
     return findings
 
@@ -544,17 +827,16 @@ def main(argv: list[str] | None = None) -> int:
         baseline_path = cwd / DEFAULT_BASELINE
 
     files = _collect_q_files(raw_paths, cwd)
-    shared_arities = _load_repo_qualified_arities()
+    shared_arities, indexed_paths = _load_repo_qualified_arities()
     for file_path, _ in files:
+        resolved_path = file_path.resolve()
+        if resolved_path in indexed_paths:
+            continue
+        indexed_paths.add(resolved_path)
         orig_lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
         masked, _ = _mask_q_source(orig_lines)
-        shared_arities.update(
-            {
-                name: arity
-                for name, arity in _index_file_arities(orig_lines, masked).items()
-                if name.startswith(".")
-            }
-        )
+        scope_index = _build_file_scope_index(orig_lines, masked)
+        _merge_qualified_table(shared_arities, scope_index.globals_all)
 
     all_findings: list[Finding] = []
     for file_path, display_path in files:
