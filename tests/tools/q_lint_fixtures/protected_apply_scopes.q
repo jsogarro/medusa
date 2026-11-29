@@ -95,3 +95,19 @@ callBQualifiedA:{[]
   @[.scopeA.nsFn; (1; 2); {0}]
  };
 \d .
+
+/ 6. Chronological local rebinding preserves call-site binding (both directions).
+rebindBinThenUnary:{[cb]
+  cb:{[a;b] a + b};
+  r1:@[cb; (1; 2); {0}];
+  cb:sum;
+  r2:@[cb; (1; 2); {0}];
+  (r1; r2)
+ };
+rebindUnaryThenBin:{[cb]
+  cb:sum;
+  r1:@[cb; (1; 2); {0}];
+  cb:{[a;b] a + b};
+  r2:@[cb; (1; 2); {0}];
+  (r1; r2)
+ };

@@ -541,9 +541,12 @@ def _resolve_callable_arity(
                 else:
                     alias_key = f"{call_ns}.{alias}" if call_ns != "." else alias
                     arity = _resolve_global(alias_key)
-            if assignment.pos < call_pos and assignment.enclosing_groups <= call_groups:
-                local_env[assignment.name] = arity
-            elif assignment.name not in local_env or local_env[assignment.name] != arity:
+            if assignment.pos < call_pos:
+                if assignment.enclosing_groups <= call_groups:
+                    local_env[assignment.name] = arity
+                elif assignment.name not in local_env or local_env[assignment.name] != arity:
+                    local_env[assignment.name] = None
+            elif assignment.name not in local_env:
                 local_env[assignment.name] = None
         if expr in local_env:
             return local_env[expr]

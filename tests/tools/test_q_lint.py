@@ -81,6 +81,8 @@ def test_protected_apply_lexical_scopes_fixture() -> None:
         f"{rel}:78:unary-protected-apply",
         f"{rel}:87:unary-protected-apply",
         f"{rel}:95:unary-protected-apply",
+        f"{rel}:102:unary-protected-apply",
+        f"{rel}:111:unary-protected-apply",
     ]
 
 
