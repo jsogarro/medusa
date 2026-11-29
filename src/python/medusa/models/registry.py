@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -31,6 +32,8 @@ except ImportError:
 
 _INIT_THREAD_LOCKS_GUARD = threading.Lock()
 _INIT_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_RUN_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_RUN_DATA_DIRS = frozenset({"metrics", "params", "tags"})
 
 
 def _redact_tracking_uri(uri: str) -> str:
@@ -79,21 +82,53 @@ def _ensure_no_stale_staging(db_path: Path) -> None:
         _raise_stale_staging_error(db_path, staging_files)
 
 
-def _is_legacy_entity_subdir(local_dir: Path) -> bool:
-    return (local_dir / "meta.yaml").is_file() or all(
-        (local_dir / name).is_dir() for name in ("metrics", "params", "tags")
+def _is_run_uuid(name: str) -> bool:
+    return bool(_RUN_ID_RE.fullmatch(name))
+
+
+def _is_allowed_sqlite_store_entry(entry: os.DirEntry[str], db_name: str) -> bool:
+    name = entry.name
+    if name == "artifacts":
+        return entry.is_dir()
+    if entry.is_dir():
+        return False
+    return (
+        name
+        in {
+            db_name,
+            f"{db_name}-wal",
+            f"{db_name}-shm",
+            f"{db_name}-journal",
+            f".{db_name}.init.lock",
+        }
+        or name.startswith(f"{db_name}.migrating")
     )
 
 
-def _has_existing_file_store(local_dir: Path) -> bool:
+def _is_legacy_entity_subdir(local_dir: Path) -> bool:
+    if (local_dir / "meta.yaml").is_file() or local_dir.name == ".trash":
+        return True
+    with os.scandir(local_dir) as entries:
+        child_names = {entry.name for entry in entries if entry.is_dir()}
+    if _RUN_DATA_DIRS.issubset(child_names) or (
+        _is_run_uuid(local_dir.name) and bool(_RUN_DATA_DIRS.intersection(child_names))
+    ):
+        return True
+    for name in child_names:
+        if _is_run_uuid(name):
+            return True
+        if name.startswith("version-") and name.removeprefix("version-").isdigit():
+            return True
+    return False
+
+
+def _has_existing_file_store(local_dir: Path, db_name: str | None = None) -> bool:
     if not local_dir.is_dir():
         return False
-    for _root, dirnames, filenames in os.walk(local_dir):
-        if "meta.yaml" in filenames:
-            return True
-        dirnames[:] = [name for name in dirnames if name != "artifacts"]
-        if {"metrics", "params", "tags"}.issubset(dirnames):
-            return True
+    with os.scandir(local_dir) as entries:
+        for entry in entries:
+            if db_name is None or not _is_allowed_sqlite_store_entry(entry, db_name):
+                return True
     return False
 
 
@@ -196,7 +231,7 @@ def _normalize_tracking_uri(tracking_uri: str | None) -> tuple[str, str | None]:
         return tracking_uri, None
 
     db_path = local_dir / "mlflow.db"
-    if _has_existing_file_store(local_dir):
+    if _has_existing_file_store(local_dir, db_name=db_path.name):
         return _handle_existing_file_store(local_dir, db_path)
     _ensure_no_stale_staging(db_path)
 

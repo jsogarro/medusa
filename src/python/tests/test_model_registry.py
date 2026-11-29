@@ -1600,6 +1600,176 @@ class TestModelRegistry:
         parent_reg = ModelRegistry(experiment_name="parent_exp", tracking_uri=str(legacy_dir))
         assert parent_reg.compare_runs(metric="sharpe").iloc[0]["metrics.sharpe"] == 1.8
 
+    @pytest.mark.parametrize("mode", ["default_cwd", "explicit_local", "explicit_file_uri"])
+    @pytest.mark.parametrize(
+        ("rel_dir", "filename"),
+        [
+            ("12/0123456789abcdef0123456789abcdef/metrics", "loss"),
+            ("12/0123456789abcdef0123456789abcdef/params", "lr"),
+            ("12/0123456789abcdef0123456789abcdef/tags", "mlflow.user"),
+            (".trash/12/0123456789abcdef0123456789abcdef/metrics", "loss"),
+        ],
+    )
+    def test_single_run_data_dir_damaged_run_fails_closed_before_opening_sqlite(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+        rel_dir: str,
+        filename: str,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(
+            tmp_path, monkeypatch, mode
+        )
+        data_dir = legacy_dir / rel_dir
+        data_dir.mkdir(parents=True)
+        (data_dir / filename).write_text("0.42\n", encoding="utf-8")
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("SQLite/MLflow must not be opened for damaged single-dir run")
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(ValueError, match="Manual migration is required") as exc_info:
+                ModelRegistry(experiment_name="single_dir_damaged_exp", tracking_uri=tracking_uri)
+
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+        assert not final_db.exists()
+
+    @pytest.mark.parametrize("opt_in_value", ["true", "1"])
+    def test_opt_in_rejects_damaged_experiment_and_run_subdirs_without_meta_yaml(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        opt_in_value: str,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        run_uuid = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        legacy_root = tmp_path / "damaged_legacy_root"
+
+        # Experiment subdir '12' missing 12/meta.yaml, but run meta.yaml survives.
+        exp_with_run_meta = legacy_root / "12"
+        (exp_with_run_meta / run_uuid).mkdir(parents=True)
+        (exp_with_run_meta / run_uuid / "meta.yaml").write_text(
+            f"run_id: {run_uuid}\n", encoding="utf-8"
+        )
+
+        # Experiment subdir '13' missing all meta.yaml, only metrics/loss survives.
+        exp_with_metrics_only = legacy_root / "13"
+        metrics_only_run = exp_with_metrics_only / run_uuid
+        (metrics_only_run / "metrics").mkdir(parents=True)
+        (metrics_only_run / "metrics" / "loss").write_text("1700000000 0.1 1\n", encoding="utf-8")
+
+        # Registered model subdir missing model meta.yaml, but version-1/meta.yaml survives.
+        damaged_model_subdir = legacy_root / "models" / "alpha_model"
+        (damaged_model_subdir / "version-1").mkdir(parents=True)
+        (damaged_model_subdir / "version-1" / "meta.yaml").write_text(
+            "version: 1\n", encoding="utf-8"
+        )
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("Must not open FileStore or SQLite on damaged entity subdir")
+
+        bad_targets = [
+            str(exp_with_run_meta),
+            exp_with_run_meta.as_uri(),
+            str(exp_with_metrics_only),
+            str(metrics_only_run),
+            str(damaged_model_subdir),
+        ]
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            for target in bad_targets:
+                with pytest.raises(ValueError, match="subdirectory") as exc_info:
+                    ModelRegistry(experiment_name="damaged_subdir_exp", tracking_uri=target)
+                self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+
+        assert not (exp_with_run_meta / ".trash").exists()
+        assert not (exp_with_run_meta / "mlflow.db").exists()
+        assert not (exp_with_metrics_only / "mlflow.db").exists()
+        assert not (metrics_only_run / "mlflow.db").exists()
+
+    @pytest.mark.parametrize("mode", ["default_cwd", "explicit_local", "explicit_file_uri"])
+    def test_injected_scandir_permission_error_prevents_sqlite_init(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(
+            tmp_path, monkeypatch, mode
+        )
+        legacy_dir.mkdir()
+
+        def _failing_scandir(_path: object) -> object:
+            raise PermissionError("unreadable legacy directory")
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("SQLite/MLflow must not be opened after scan PermissionError")
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.os, "scandir", _failing_scandir)
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(PermissionError, match="unreadable legacy directory"):
+                ModelRegistry(experiment_name="unreadable_exp", tracking_uri=tracking_uri)
+
+        assert not final_db.exists()
+
+    def test_unreadable_filesystem_directory_prevents_sqlite_init(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import os
+
+        import medusa.models.registry as registry_mod
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("Root ignores chmod 000 directory permissions")
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("SQLite/MLflow must not be opened when directory is unreadable")
+
+        # Unreadable tracking directory raises PermissionError via os.scandir.
+        unreadable_root = tmp_path / "unreadable_root"
+        unreadable_root.mkdir()
+        unreadable_root.chmod(0o000)
+        try:
+            with monkeypatch.context() as spy:
+                spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+                spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+                with pytest.raises(PermissionError):
+                    ModelRegistry(experiment_name="chmod_root_exp", tracking_uri=str(unreadable_root))
+        finally:
+            unreadable_root.chmod(0o700)
+        assert not (unreadable_root / "mlflow.db").exists()
+
+        # Unreadable child experiment subdir still fails closed without opening SQLite.
+        store_dir = tmp_path / "unreadable_child_store"
+        blocked_exp = store_dir / "12"
+        blocked_exp.mkdir(parents=True)
+        (blocked_exp / "meta.yaml").write_text("experiment_id: '12'\n", encoding="utf-8")
+        blocked_exp.chmod(0o000)
+        try:
+            with monkeypatch.context() as spy:
+                spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+                spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+                with pytest.raises(ValueError, match="Manual migration is required"):
+                    ModelRegistry(experiment_name="chmod_child_exp", tracking_uri=str(store_dir))
+            assert not (store_dir / "mlflow.db").exists()
+        finally:
+            blocked_exp.chmod(0o700)
+
 
 def test_registry_import_error() -> None:
     """Test that ImportError is raised when MLflow not installed."""
