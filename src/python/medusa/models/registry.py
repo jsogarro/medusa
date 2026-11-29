@@ -49,7 +49,7 @@ def _sqlite_uri_for_path(db_path: Path) -> str:
 def _local_sqlite_db_path(tracking_uri: str) -> Path | None:
     if tracking_uri[:10].lower() != "sqlite:///":
         return None
-    raw_path = tracking_uri[10:].split("?", 1)[0].split("#", 1)[0]
+    raw_path = tracking_uri[10:].split("?", 1)[0]
     if not raw_path or raw_path == ":memory:":
         return None
     return Path(unquote(raw_path)).expanduser().resolve()
@@ -79,26 +79,32 @@ def _ensure_no_stale_staging(db_path: Path) -> None:
         _raise_stale_staging_error(db_path, staging_files)
 
 
+def _is_legacy_entity_subdir(local_dir: Path) -> bool:
+    return (local_dir / "meta.yaml").is_file() or all(
+        (local_dir / name).is_dir() for name in ("metrics", "params", "tags")
+    )
+
+
 def _has_existing_file_store(local_dir: Path) -> bool:
     if not local_dir.is_dir():
         return False
-    if (local_dir / "meta.yaml").is_file():
-        return True
-    for child in local_dir.iterdir():
-        if not child.is_dir() or child.name == "artifacts":
-            continue
-        if (child / "meta.yaml").is_file():
+    for _root, dirnames, filenames in os.walk(local_dir):
+        if "meta.yaml" in filenames:
             return True
-        if any(
-            (nested / "meta.yaml").is_file()
-            for nested in child.iterdir()
-            if nested.is_dir() and nested.name != "artifacts"
-        ):
+        dirnames[:] = [name for name in dirnames if name != "artifacts"]
+        if {"metrics", "params", "tags"}.issubset(dirnames):
             return True
     return False
 
 
 def _handle_existing_file_store(source_dir: Path, db_path: Path) -> tuple[str, str | None]:
+    if _is_legacy_entity_subdir(source_dir):
+        raise ValueError(
+            f"'{source_dir}' appears to be an MLflow experiment or entity subdirectory "
+            "rather than a tracking store root. Manual migration is required on the parent "
+            "legacy MLflow store instead; refusing to open SQLite or direct file-store "
+            "access on a subdirectory."
+        )
     if os.environ.get("MLFLOW_ALLOW_FILE_STORE", "").lower() in {"true", "1"}:
         return source_dir.as_uri(), None
     details: list[str] = []
@@ -115,9 +121,10 @@ def _handle_existing_file_store(source_dir: Path, db_path: Path) -> tuple[str, s
     raise ValueError(
         f"Legacy MLflow file store detected at '{source_dir}'.{detail_text} "
         f"Manual migration is required before opening SQLite at '{db_path}'. "
-        "Migrate the legacy store manually and move or remove the legacy file-store "
-        "directories before retrying, or set MLFLOW_ALLOW_FILE_STORE=true to use "
-        "the legacy file store directly."
+        "Migrate the legacy store manually into a separate SQLite database and pass its "
+        "explicit SQLite tracking URI (keeping the legacy directory in place to preserve "
+        "existing run artifact paths), or set MLFLOW_ALLOW_FILE_STORE=true to use the "
+        "legacy file store directly."
     )
 
 
@@ -144,6 +151,11 @@ def _resolve_file_uri_dir(tracking_uri: str, parsed: SplitResult) -> Path:
 
 
 def _normalize_sqlite_uri(tracking_uri: str) -> tuple[str, str | None]:
+    if "#" in tracking_uri:
+        raise ValueError(
+            "Fragments and unencoded '#' characters are not supported in SQLite tracking URIs; "
+            "percent-encode literal '#' characters as '%23'."
+        )
     db_path = _local_sqlite_db_path(tracking_uri)
     if db_path is not None:
         _ensure_no_stale_staging(db_path)

@@ -1227,6 +1227,8 @@ class TestModelRegistry:
     ) -> None:
         store_dir = tmp_path / "sqlite_with_artifact_meta"
         (store_dir / "artifacts" / "run1").mkdir(parents=True)
+        for sub in ("metrics", "params", "tags"):
+            (store_dir / "artifacts" / "run1" / sub).mkdir()
         (store_dir / "artifacts" / "meta.yaml").write_text(
             "user_artifact: true\n", encoding="utf-8"
         )
@@ -1382,6 +1384,221 @@ class TestModelRegistry:
             assert (target_dir / "mlflow.db").is_file()
 
         assert not (tmp_path / "odd").exists()
+
+    @pytest.mark.parametrize("mode", ["default_cwd", "explicit_local", "explicit_file_uri"])
+    def test_manual_migration_preserves_real_artifact_when_legacy_dir_kept_in_place(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        from urllib.parse import quote
+
+        legacy_dir, _final_db, tracking_uri = self._setup_legacy_target(
+            tmp_path, monkeypatch, mode
+        )
+        legacy_dir.mkdir()
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        exp_id = legacy_client.create_experiment("artifact_migration_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_param(run.info.run_id, "window", "15")
+        legacy_client.log_metric(run.info.run_id, "sharpe", 2.3)
+        source_artifact = tmp_path / "report.txt"
+        source_artifact.write_text("alpha-report-42", encoding="utf-8")
+        legacy_client.log_artifact(run.info.run_id, str(source_artifact))
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="Manual migration is required") as exc_info:
+            ModelRegistry(experiment_name="artifact_migration_exp", tracking_uri=tracking_uri)
+
+        msg = str(exc_info.value)
+        self._assert_no_unsafe_shell_migration_command(msg)
+        assert "artifact" in msg.lower()
+        assert "move or remove" not in msg.lower()
+
+        migrated_dir = tmp_path / "migrated_sqlite_store"
+        migrated_dir.mkdir()
+        migrated_db = migrated_dir / "mlflow.db"
+        self._migrate_filestore_manually(legacy_dir, migrated_db)
+
+        # Original legacy target remains blocked while legacy store stays in place.
+        with pytest.raises(ValueError, match="Manual migration is required"):
+            ModelRegistry(experiment_name="artifact_migration_exp", tracking_uri=tracking_uri)
+
+        sqlite_uri = f"sqlite:///{quote(migrated_db.resolve().as_posix(), safe='/:')}"
+        migrated = ModelRegistry(
+            experiment_name="artifact_migration_exp",
+            tracking_uri=sqlite_uri,
+        )
+        runs = migrated.compare_runs(metric="sharpe")
+        assert len(runs) == 1
+        assert runs.iloc[0]["params.window"] == "15"
+        assert runs.iloc[0]["metrics.sharpe"] == 2.3
+
+        client = mlflow.tracking.MlflowClient(tracking_uri=migrated.tracking_uri)
+        artifacts = client.list_artifacts(run.info.run_id)
+        assert any(a.path == "report.txt" for a in artifacts)
+        downloaded = Path(client.download_artifacts(run.info.run_id, "report.txt"))
+        assert downloaded.read_text(encoding="utf-8") == "alpha-report-42"
+
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            "trashed_run_missing_exp_meta",
+            "model_version_missing_model_meta",
+            "logged_model_missing_exp_meta",
+            "trashed_logged_model_missing_exp_meta",
+            "run_subdirs_without_any_meta_yaml",
+        ],
+    )
+    @pytest.mark.parametrize("mode", ["default_cwd", "explicit_local", "explicit_file_uri"])
+    def test_damaged_nested_legacy_layouts_fail_closed_before_opening_sqlite(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        layout: str,
+        mode: str,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(
+            tmp_path, monkeypatch, mode
+        )
+        if layout == "trashed_run_missing_exp_meta":
+            target = legacy_dir / ".trash" / "12" / "run_abc"
+            target.mkdir(parents=True)
+            (target / "meta.yaml").write_text("run_id: run_abc\n", encoding="utf-8")
+        elif layout == "model_version_missing_model_meta":
+            target = legacy_dir / "models" / "alpha_model" / "version-1"
+            target.mkdir(parents=True)
+            (target / "meta.yaml").write_text("version: 1\n", encoding="utf-8")
+        elif layout == "logged_model_missing_exp_meta":
+            target = legacy_dir / "12" / "models" / "m-123"
+            target.mkdir(parents=True)
+            (target / "meta.yaml").write_text("model_id: m-123\n", encoding="utf-8")
+        elif layout == "trashed_logged_model_missing_exp_meta":
+            target = legacy_dir / ".trash" / "12" / "models" / "m-123"
+            target.mkdir(parents=True)
+            (target / "meta.yaml").write_text("model_id: m-123\n", encoding="utf-8")
+        else:
+            run_dir = legacy_dir / "12" / "run_no_meta"
+            for sub in ("metrics", "params", "tags"):
+                (run_dir / sub).mkdir(parents=True)
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError(f"SQLite/MLflow must not be opened for damaged layout: {layout}")
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(ValueError, match="Manual migration is required") as exc_info:
+                ModelRegistry(experiment_name="damaged_layout_exp", tracking_uri=tracking_uri)
+
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+        assert not final_db.exists()
+
+    def test_sqlite_uri_rejects_raw_hash_and_accepts_encoded_hash(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from urllib.parse import quote
+
+        import medusa.models.registry as registry_mod
+
+        base = tmp_path.resolve().as_posix()
+        raw_hash_uris = [
+            f"sqlite:///{base}/odd#dir/mlflow.db",
+            f"sqlite:///{base}/custom.db#frag",
+            f"sqlite:///{base}/custom.db#",
+            "sqlite:///:memory:#frag",
+        ]
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("SQLite/MLflow must not be opened for raw '#' SQLite URI")
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            for bad_uri in raw_hash_uris:
+                with pytest.raises(ValueError, match="#"):
+                    ModelRegistry(experiment_name="bad_sqlite_hash", tracking_uri=bad_uri)
+
+        assert not (tmp_path / "odd").exists()
+        assert not (tmp_path / "odd#dir").exists()
+
+        hash_dir = tmp_path / "odd#dir"
+        hash_dir.mkdir()
+        db_path = hash_dir / "mlflow.db"
+        encoded_uri = f"sqlite:///{quote(db_path.resolve().as_posix(), safe='/:')}"
+        assert "%23" in encoded_uri
+
+        reg = ModelRegistry(experiment_name="encoded_sqlite_hash", tracking_uri=encoded_uri)
+        assert reg.tracking_uri == encoded_uri
+        assert db_path.is_file()
+        with mlflow.start_run():
+            reg.log_artifact_from_dict({"ok": True}, "hash_meta.json")
+            run_id = mlflow.active_run().info.run_id
+        client = mlflow.tracking.MlflowClient(tracking_uri=encoded_uri)
+        assert any(a.path == "hash_meta.json" for a in client.list_artifacts(run_id))
+
+        staging = db_path.with_name(f"{db_path.name}.migrating")
+        staging.write_bytes(b"stale")
+        with pytest.raises(ValueError, match="migrating"):
+            ModelRegistry(experiment_name="encoded_sqlite_hash", tracking_uri=encoded_uri)
+
+    @pytest.mark.parametrize("opt_in_value", ["true", "1"])
+    def test_opt_in_rejects_experiment_and_entity_subdirectories(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        opt_in_value: str,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        legacy_dir = tmp_path / "legacy_root"
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        exp_id = legacy_client.create_experiment("parent_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_metric(run.info.run_id, "sharpe", 1.8)
+        legacy_client.create_registered_model("alpha_model")
+
+        exp_subdir = legacy_dir / exp_id
+        run_subdir = exp_subdir / run.info.run_id
+        model_subdir = legacy_dir / "models" / "alpha_model"
+        damaged_run_subdir = tmp_path / "damaged_run_subdir"
+        for sub in ("metrics", "params", "tags"):
+            (damaged_run_subdir / sub).mkdir(parents=True)
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("Must not open FileStore or SQLite on an entity subdirectory")
+
+        bad_targets = [
+            str(exp_subdir),
+            exp_subdir.as_uri(),
+            str(run_subdir),
+            str(model_subdir),
+            str(damaged_run_subdir),
+        ]
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            for target in bad_targets:
+                with pytest.raises(ValueError, match="subdirectory") as exc_info:
+                    ModelRegistry(experiment_name="subdir_exp", tracking_uri=target)
+                self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+
+        assert not (exp_subdir / ".trash").exists()
+        assert not (exp_subdir / "mlflow.db").exists()
+        assert not (damaged_run_subdir / "mlflow.db").exists()
+
+        # Parent legacy store root still works with opt-in enabled.
+        parent_reg = ModelRegistry(experiment_name="parent_exp", tracking_uri=str(legacy_dir))
+        assert parent_reg.compare_runs(metric="sharpe").iloc[0]["metrics.sharpe"] == 1.8
 
 
 def test_registry_import_error() -> None:
