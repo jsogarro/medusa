@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import ParseResult, quote, unquote, urlparse, urlsplit, urlunsplit
 from urllib.request import url2pathname
 
 import pandas as pd
@@ -13,11 +14,55 @@ from loguru import logger
 try:
     import mlflow
     import mlflow.pytorch
+    from mlflow.exceptions import MlflowException
     from mlflow.tracking import MlflowClient
 
     HAS_MLFLOW = True
 except ImportError:
     HAS_MLFLOW = False
+
+
+def _redact_tracking_uri(uri: str) -> str:
+    """Strip userinfo, query parameters, and fragments before logging a URI."""
+    parsed = urlsplit(uri)
+    if not parsed.scheme or not parsed.netloc:
+        return uri.split("?", 1)[0].split("#", 1)[0]
+    safe_netloc = parsed.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parsed.scheme, safe_netloc, parsed.path, "", ""))
+
+
+def _has_existing_file_store(local_dir: Path) -> bool:
+    if not local_dir.is_dir():
+        return False
+    for child in local_dir.iterdir():
+        if not child.is_dir():
+            continue
+        if (child / "meta.yaml").is_file():
+            return True
+        if child.name in {".trash", "models"} and any(
+            (nested / "meta.yaml").is_file() for nested in child.iterdir() if nested.is_dir()
+        ):
+            return True
+    return False
+
+
+def _resolve_file_uri_dir(parsed: ParseResult) -> Path:
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raise ValueError(
+            f"Unsupported remote host '{parsed.netloc}' in file tracking URI; "
+            "use a local file:/// URI or a remote tracking server URI."
+        )
+    return Path(url2pathname(parsed.path)).expanduser().resolve()
+
+
+def _normalize_sqlite_uri(tracking_uri: str) -> tuple[str, str | None]:
+    if tracking_uri.startswith("sqlite:///"):
+        raw_path = tracking_uri.removeprefix("sqlite:///").split("?", 1)[0]
+        if raw_path and raw_path != ":memory:":
+            db_path = Path(unquote(raw_path)).expanduser().resolve()
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            return tracking_uri, (db_path.parent / "artifacts").as_uri()
+    return tracking_uri, None
 
 
 def _normalize_tracking_uri(tracking_uri: str) -> tuple[str, str | None]:
@@ -29,24 +74,28 @@ def _normalize_tracking_uri(tracking_uri: str) -> tuple[str, str | None]:
     scheme = parsed.scheme.lower()
 
     if scheme == "sqlite":
-        if tracking_uri.startswith("sqlite:///"):
-            raw_path = tracking_uri.removeprefix("sqlite:///").split("?", 1)[0]
-            if raw_path and raw_path != ":memory:":
-                db_path = Path(raw_path).expanduser().resolve()
-                db_path.parent.mkdir(parents=True, exist_ok=True)
-                return tracking_uri, (db_path.parent / "artifacts").as_uri()
-        return tracking_uri, None
-
+        return _normalize_sqlite_uri(tracking_uri)
     if scheme == "file":
-        local_dir = Path(url2pathname(unquote(parsed.path))).expanduser().resolve()
+        local_dir = _resolve_file_uri_dir(parsed)
     elif scheme == "" or len(scheme) == 1:
         local_dir = Path(tracking_uri).expanduser().resolve()
     else:
         return tracking_uri, None
 
-    local_dir.mkdir(parents=True, exist_ok=True)
     db_path = local_dir / "mlflow.db"
-    return f"sqlite:///{db_path.as_posix()}", (local_dir / "artifacts").as_uri()
+    sqlite_uri = f"sqlite:///{quote(db_path.as_posix(), safe='/:')}"
+    if not db_path.exists() and _has_existing_file_store(local_dir):
+        if os.environ.get("MLFLOW_ALLOW_FILE_STORE", "").lower() in {"true", "1"}:
+            return local_dir.as_uri(), None
+        raise ValueError(
+            f"Existing MLflow file store detected at '{local_dir}'. "
+            f"Migrate it with: mlflow migrate-filestore --source {local_dir} "
+            f"--target {sqlite_uri} "
+            "or set MLFLOW_ALLOW_FILE_STORE=true to keep using the file store."
+        )
+
+    local_dir.mkdir(parents=True, exist_ok=True)
+    return sqlite_uri, (local_dir / "artifacts").as_uri()
 
 
 class ModelRegistry:
@@ -83,23 +132,41 @@ class ModelRegistry:
 
         mlflow.set_tracking_uri(resolved_uri)
         self.client = MlflowClient(tracking_uri=resolved_uri)
-        self.experiment = self.client.get_experiment_by_name(experiment_name)
-
-        if self.experiment is None:
-            self.experiment_id = self.client.create_experiment(
-                experiment_name,
-                artifact_location=artifact_location,
-            )
-            self.experiment = self.client.get_experiment(self.experiment_id)
-        else:
-            self.experiment_id = self.experiment.experiment_id
+        self.experiment, self.experiment_id = self._ensure_experiment(
+            experiment_name,
+            artifact_location,
+        )
 
         mlflow.set_experiment(experiment_name)
 
         logger.info(
             f"MLflow registry initialized: experiment={experiment_name}, "
-            f"tracking_uri={resolved_uri}"
+            f"tracking_uri={_redact_tracking_uri(resolved_uri)}"
         )
+
+    def _ensure_experiment(
+        self,
+        experiment_name: str,
+        artifact_location: str | None,
+    ) -> tuple[Any, str]:
+        experiment = self.client.get_experiment_by_name(experiment_name)
+        if experiment is not None:
+            return experiment, experiment.experiment_id
+
+        try:
+            experiment_id = self.client.create_experiment(
+                experiment_name,
+                artifact_location=artifact_location,
+            )
+        except MlflowException as exc:
+            if exc.error_code != "RESOURCE_ALREADY_EXISTS":
+                raise
+            experiment = self.client.get_experiment_by_name(experiment_name)
+            if experiment is None:
+                raise
+            return experiment, experiment.experiment_id
+
+        return self.client.get_experiment(experiment_id), experiment_id
 
     def log_training_run(
         self,

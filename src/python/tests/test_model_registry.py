@@ -267,6 +267,182 @@ class TestModelRegistry:
         assert seen["client_uri"] == remote_uri
         assert seen["artifact_location"] is None
 
+    def test_existing_file_store_stops_with_migration_instruction(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        legacy_dir = tmp_path / "legacy_mlruns"
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("legacy_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_param(run.info.run_id, "alpha", "0.5")
+        legacy_client.log_metric(run.info.run_id, "sharpe", 1.7)
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="mlflow migrate-filestore"):
+            ModelRegistry(experiment_name="legacy_exp", tracking_uri=str(legacy_dir))
+
+        assert not (legacy_dir / "mlflow.db").exists()
+
+    def test_existing_file_store_preserves_history_when_opt_in_enabled(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        legacy_dir = tmp_path / "legacy_mlruns_opt_in"
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("legacy_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_param(run.info.run_id, "alpha", "0.5")
+        legacy_client.log_metric(run.info.run_id, "sharpe", 1.7)
+
+        registry = ModelRegistry(experiment_name="legacy_exp", tracking_uri=str(legacy_dir))
+
+        assert not (legacy_dir / "mlflow.db").exists()
+        runs = registry.compare_runs(metric="sharpe")
+        assert len(runs) == 1
+        assert runs.iloc[0]["params.alpha"] == "0.5"
+        assert runs.iloc[0]["metrics.sharpe"] == 1.7
+
+    def test_init_redacts_credentials_and_query_params_in_logs(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from loguru import logger
+
+        import medusa.models.registry as registry_mod
+
+        class _FakeClient:
+            def __init__(self, tracking_uri: str) -> None:
+                self.tracking_uri = tracking_uri
+
+            def get_experiment_by_name(self, name: str) -> SimpleNamespace:
+                return SimpleNamespace(experiment_id="exp-1")
+
+        monkeypatch.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        monkeypatch.setattr(registry_mod, "MlflowClient", _FakeClient)
+
+        secret_uri = (
+            "postgresql://dbuser:s3cr3t_pw@mlflow.internal:5432/tracking"
+            "?token=tok_999&sslmode=require"
+        )
+        messages: list[str] = []
+        sink_id = logger.add(messages.append)
+        try:
+            registry = ModelRegistry(experiment_name="secure_exp", tracking_uri=secret_uri)
+        finally:
+            logger.remove(sink_id)
+
+        logged = "\n".join(messages)
+        assert registry.tracking_uri == secret_uri
+        assert "postgresql://mlflow.internal:5432/tracking" in logged
+        assert "dbuser" not in logged
+        assert "s3cr3t_pw" not in logged
+        assert "tok_999" not in logged
+        assert "token=" not in logged
+
+    def test_create_experiment_race_recovers_winning_id(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mlflow.exceptions import MlflowException
+        from mlflow.protos.databricks_pb2 import RESOURCE_ALREADY_EXISTS
+
+        import medusa.models.registry as registry_mod
+
+        lookups = 0
+
+        class _RacingClient:
+            def __init__(self, tracking_uri: str) -> None:
+                self.tracking_uri = tracking_uri
+
+            def get_experiment_by_name(self, name: str) -> SimpleNamespace | None:
+                nonlocal lookups
+                lookups += 1
+                if lookups == 1:
+                    return None
+                return SimpleNamespace(experiment_id="winning-42")
+
+            def create_experiment(self, name: str, artifact_location: str | None = None) -> str:
+                raise MlflowException("Experiment already exists", error_code=RESOURCE_ALREADY_EXISTS)
+
+        monkeypatch.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        monkeypatch.setattr(registry_mod, "MlflowClient", _RacingClient)
+
+        registry = ModelRegistry(experiment_name="raced_exp", tracking_uri="http://127.0.0.1:5000")
+
+        assert registry.experiment_id == "winning-42"
+        assert lookups == 2
+
+    def test_create_experiment_non_conflict_mlflow_error_propagates(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from mlflow.exceptions import MlflowException
+        from mlflow.protos.databricks_pb2 import PERMISSION_DENIED
+
+        import medusa.models.registry as registry_mod
+
+        class _DeniedClient:
+            def __init__(self, tracking_uri: str) -> None:
+                self.tracking_uri = tracking_uri
+
+            def get_experiment_by_name(self, name: str) -> None:
+                return None
+
+            def create_experiment(self, name: str, artifact_location: str | None = None) -> str:
+                raise MlflowException("Permission denied", error_code=PERMISSION_DENIED)
+
+        monkeypatch.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        monkeypatch.setattr(registry_mod, "MlflowClient", _DeniedClient)
+
+        with pytest.raises(MlflowException, match="Permission denied"):
+            ModelRegistry(experiment_name="denied_exp", tracking_uri="http://127.0.0.1:5000")
+
+    def test_file_uri_single_decodes_literal_percent_encoding(self, tmp_path: Path) -> None:
+        from urllib.parse import quote
+
+        store_dir = tmp_path / "literal%20dir"
+        registry = ModelRegistry(
+            experiment_name="test_percent_uri",
+            tracking_uri=store_dir.as_uri(),
+        )
+
+        expected_uri = f"sqlite:///{quote((store_dir.resolve() / 'mlflow.db').as_posix(), safe='/:')}"
+        assert registry.tracking_uri == expected_uri
+        assert (store_dir / "mlflow.db").exists()
+        assert not (tmp_path / "literal dir").exists()
+
+    def test_file_uri_with_localhost_authority_accepted(self, tmp_path: Path) -> None:
+        store_dir = (tmp_path / "localhost_store").resolve()
+        registry = ModelRegistry(
+            experiment_name="test_localhost_file_uri",
+            tracking_uri=f"file://localhost{store_dir.as_posix()}",
+        )
+
+        expected_uri = f"sqlite:///{(store_dir / 'mlflow.db').as_posix()}"
+        assert registry.tracking_uri == expected_uri
+        assert registry.experiment_id is not None
+
+    def test_file_uri_with_remote_host_authority_rejected(self) -> None:
+        with pytest.raises(ValueError, match="remote-host"):
+            ModelRegistry(
+                experiment_name="test_remote_file_uri",
+                tracking_uri="file://remote-host/share/mlruns",
+            )
+
 
 def test_registry_import_error() -> None:
     """Test that ImportError is raised when MLflow not installed."""
