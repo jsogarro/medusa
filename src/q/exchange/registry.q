@@ -14,7 +14,7 @@
 /   - isRegistered: Check if exchange is registered
 / ============================================================================
 
-\d .exchange.registry
+\d .exchange
 
 // ============================================================================
 // REGISTRY STATE
@@ -23,10 +23,10 @@
 / Dictionary of registered exchange implementations
 / Key: exchangeName (symbol)
 / Value: implementation dict with functions
-implementations:()!();
+registry.implementations:()!();
 
 / Required implementation functions
-REQUIRED_FUNCTIONS:`placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition;
+registry.REQUIRED_FUNCTIONS:`placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition;
 
 // ============================================================================
 // IMPLEMENTATION VALIDATION
@@ -35,13 +35,13 @@ REQUIRED_FUNCTIONS:`placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders
 / Validate implementation dict has all required functions
 / @param impl dict - Implementation dictionary
 / @return boolean - True if valid
-validateImplementation:{[impl]
+registry.validateImplementation:{[impl]
   / Check is dictionary
   if[not 99h = type impl;
     '"Implementation must be a dictionary"];
 
   / Check all required functions are present
-  missingFunctions:REQUIRED_FUNCTIONS except key impl;
+  missingFunctions:registry.REQUIRED_FUNCTIONS except key impl;
   if[count missingFunctions;
     '"Missing required functions: ",", " sv string missingFunctions];
 
@@ -62,16 +62,16 @@ validateImplementation:{[impl]
 / @param impl dict - Implementation dictionary with required functions
 / @param assetClass symbol - Asset class (optional, default `crypto)
 / @return symbol - Exchange name (for chaining)
-register:{[exchangeName;impl]
+registry.register:{[exchangeName;impl]
   / Validate exchange name
   if[not .qg.isValidExchange[exchangeName];
     '"Invalid exchange name: ",string exchangeName];
 
   / Validate implementation
-  validateImplementation[impl];
+  registry.validateImplementation[impl];
 
   / Store implementation
-  implementations[exchangeName]:impl;
+  registry.implementations[exchangeName]:impl;
 
   / Log registration
   -1 "  Registered exchange implementation: ",string exchangeName;
@@ -82,30 +82,30 @@ register:{[exchangeName;impl]
 / Get implementation for exchange
 / @param exchangeName symbol - Exchange name
 / @return dict - Implementation dictionary
-getImplementation:{[exchangeName]
-  if[not exchangeName in key implementations;
+registry.getImplementation:{[exchangeName]
+  if[not exchangeName in key registry.implementations;
     '"Exchange not registered: ",string exchangeName];
 
-  implementations[exchangeName]
+  registry.implementations[exchangeName]
  };
 
 / List all registered exchanges
 / @return symbol[] - List of registered exchange names
-listExchanges:{[]
-  key implementations
+registry.listExchanges:{[]
+  key registry.implementations
  };
 
 / Check if exchange is registered
 / @param exchangeName symbol - Exchange name
 / @return boolean - True if registered
-isRegistered:{[exchangeName]
-  exchangeName in key implementations
+registry.isRegistered:{[exchangeName]
+  exchangeName in key registry.implementations
  };
 
 / Unregister exchange (for testing)
 / @param exchangeName symbol - Exchange name
-unregister:{[exchangeName]
-  implementations::enlist[exchangeName] _ implementations;
+registry.unregister:{[exchangeName]
+  registry.implementations::enlist[exchangeName] _ registry.implementations;
   exchangeName
  };
 

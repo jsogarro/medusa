@@ -25,32 +25,32 @@ orders.fetch:{[harness;strategyId]
 / Get cached orders for strategy
 / @param strategyId symbol - strategy identifier
 / @return table - cached orders
-orders.getCached:{[strategyId]
-  select from orders.cache where strategyId=strategyId
+orders.getCached:{[sid]
+  select from orders.cache where strategyId=sid
  }
 
 / Update order status
 / @param orderId symbol - order identifier
 / @param status symbol - new status (open, filled, cancelled)
 / @param filled float - filled volume
-orders.updateStatus:{[orderId;status;filled]
+orders.updateStatus:{[oid;newStatus;newFilled]
   / Update cache
-  update status:status, filled:filled, lastUpdate:.z.p from `orders.cache where orderId=orderId;
+  update status:newStatus, filled:newFilled, lastUpdate:.z.p from `.engine.orders.cache where orderId=oid;
 
   / Log update
   if[.engine.config.baseSchema[`enableLogging];
-    -1"[ORDERS] Updated order ",string[orderId]," status: ",string status;
+    -1"[ORDERS] Updated order ",string[oid]," status: ",string newStatus;
   ];
  }
 
 / Remove order from cache
 / @param orderId symbol - order identifier
-orders.remove:{[orderId]
-  orders.cache:delete from orders.cache where orderId=orderId;
+orders.remove:{[oid]
+  orders.cache:delete from orders.cache where orderId=oid;
 
   / Log removal
   if[.engine.config.baseSchema[`enableLogging];
-    -1"[ORDERS] Removed order from cache: ",string orderId;
+    -1"[ORDERS] Removed order from cache: ",string oid;
   ];
  }
 

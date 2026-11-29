@@ -1,7 +1,7 @@
 / ============================================================================
 / gds_init.q - GDS (Guaranteed Data Service) Initialization
 / ============================================================================
-/
+//
 / Initializes all GDS components:
 /   - Alert manager (centralized alert routing)
 /   - Heartbeat auditor (staleness detection)
@@ -9,11 +9,11 @@
 /   - Trade auditor (anomaly detection)
 /   - Performance auditor (latency monitoring)
 /   - Audit dashboard (real-time view)
-/
+//
 / Sets up timer-based execution for continuous monitoring.
-/
+//
 / Usage:
-/   \l gds/gds_init.q
+/   \l src/q/gds/gds_init.q
 /   .gds.init[]        / Initialize all components
 /   .gds.start[]       / Start timer-based monitoring
 /   .gds.stop[]        / Stop monitoring
@@ -34,22 +34,22 @@
 
 / Load modules in dependency order
 -1 "Loading alert_manager.q...";
-\l gds/alert_manager.q
+\l src/q/gds/alert_manager.q
 
 -1 "Loading heartbeat_auditor.q...";
-\l gds/heartbeat_auditor.q
+\l src/q/gds/heartbeat_auditor.q
 
 -1 "Loading orderbook_auditor.q...";
-\l gds/orderbook_auditor.q
+\l src/q/gds/orderbook_auditor.q
 
 -1 "Loading trade_auditor.q...";
-\l gds/trade_auditor.q
+\l src/q/gds/trade_auditor.q
 
 -1 "Loading perf_auditor.q...";
-\l gds/perf_auditor.q
+\l src/q/gds/perf_auditor.q
 
 -1 "Loading audit_dashboard.q...";
-\l gds/audit_dashboard.q
+\l src/q/gds/audit_dashboard.q
 
 -1 "";
 -1 "All GDS modules loaded successfully";
@@ -191,7 +191,7 @@ start:{[intervalMs]
   ];
 
   / Set timer interval
-  \t intervalMs;
+  system "t ",string intervalMs;
 
   / Enable timer
   timer[`enabled]:1b;
@@ -223,7 +223,7 @@ stop:{[]
   ];
 
   / Disable timer
-  \t 0;
+  system "t 0";
   timer[`enabled]:0b;
 
   -1 "GDS monitoring stopped";

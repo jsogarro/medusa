@@ -34,15 +34,15 @@ history.record:{[trade]
 / Get all trades for a strategy
 / @param strategyId symbol - strategy identifier
 / @return table - trades for strategy
-history.getStrategyTrades:{[strategyId]
-  select from history.cache where strategyId=strategyId
+history.getStrategyTrades:{[sid]
+  select from history.cache where strategyId=sid
  }
 
 / Get all trades for an actor
 / @param actor symbol - actor identifier
 / @return table - trades for actor
-history.getActorTrades:{[actor]
-  select from history.cache where actor=actor
+history.getActorTrades:{[who]
+  select from history.cache where actor=who
  }
 
 / Get recent trades (last N)
@@ -55,15 +55,15 @@ history.getRecent:{[n]
 / Get trades by exchange
 / @param exchange symbol - exchange identifier
 / @return table - trades on exchange
-history.getByExchange:{[exchange]
-  select from history.cache where exchange=exchange
+history.getByExchange:{[ex]
+  select from history.cache where exchange=ex
  }
 
 / Get trades by asset
 / @param asset symbol - asset identifier
 / @return table - trades for asset
-history.getByAsset:{[asset]
-  select from history.cache where asset=asset
+history.getByAsset:{[ast]
+  select from history.cache where asset=ast
  }
 
 / Get trades in time range

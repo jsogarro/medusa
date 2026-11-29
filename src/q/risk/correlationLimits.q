@@ -21,7 +21,7 @@ initCorrelationGroups:{[]
     members:(`BTCUSD`BTCEUR;`ETHUSD`ETHEUR;`ADAUSD`SOLUSD`AVAXUSD;`USDTUSD`USDCUSD);
     maxExposure:250000 200000 150000 500000f;
     currentExposure:0 0 0 0f;
-    lastUpdate:.z.p .z.p .z.p .z.p
+    lastUpdate:4#.z.p
   );
 
   / Initialize empty correlation matrix (populated by background updater)
@@ -127,36 +127,36 @@ updateCorrelationExposure:{[sym;qty;price]
 
   / If symbol not in any group, return
   if[0=count groupIds; :(::)];
-  groupId:first groupIds;
+  gid:first groupIds;
 
   notional:.money.mul[.money.new[abs qty;`USD]; price]`amount;
 
   / SAFETY CHECK: Ensure group entry exists
-  if[not groupId in key .risk.correlationGroups;
-    .risk.logRiskEvent[.z.p;`unconfiguredCorrelationGroup;`;sym;`;`groupId`qty`price!(groupId;qty;price);`reject;`critical];
-    -1 "CRITICAL: Attempted to update correlation exposure for unconfigured group: ",string[groupId];
+  if[not gid in key .risk.correlationGroups;
+    .risk.logRiskEvent[.z.p;`unconfiguredCorrelationGroup;`;sym;`;`groupId`qty`price!(gid;qty;price);`reject;`critical];
+    -1 "CRITICAL: Attempted to update correlation exposure for unconfigured group: ",string[gid];
     :(::)
   ];
 
   / Update group exposure atomically
-  update currentExposure:currentExposure+notional, lastUpdate:.z.p from `.risk.correlationGroups where groupId=groupId;
+  update currentExposure:currentExposure+notional, lastUpdate:.z.p from `.risk.correlationGroups where groupId=gid;
 
   / Log event (single keyed lookup instead of triple table scan)
-  grp:.risk.correlationGroups[groupId];
-  `.risk.correlationEvents insert (.z.p;groupId;sym;`updated;grp[`currentExposure]-notional;notional;grp`currentExposure;grp`maxExposure);
+  grp:.risk.correlationGroups[gid];
+  `.risk.correlationEvents insert (.z.p;gid;sym;`updated;grp[`currentExposure]-notional;notional;grp`currentExposure;grp`maxExposure);
  };
 
 / Set correlation group exposure limit
-setCorrelationGroupLimit:{[groupId;maxExposure]
+setCorrelationGroupLimit:{[gid;newMax]
   / Validation: group must exist
-  if[not groupId in exec groupId from .risk.correlationGroups;
-    -1 "ERROR: Cannot set limit for non-existent group: ",string[groupId];
+  if[not gid in exec groupId from .risk.correlationGroups;
+    -1 "ERROR: Cannot set limit for non-existent group: ",string[gid];
     :0b
   ];
 
   / Update limit
-  update maxExposure:maxExposure from `.risk.correlationGroups where groupId=groupId;
-  -1 "Correlation group limit set: ",string[groupId]," [",string[maxExposure]," USD]";
+  update maxExposure:newMax from `.risk.correlationGroups where groupId=gid;
+  -1 "Correlation group limit set: ",string[gid]," [",string[newMax]," USD]";
   1b
  };
 

@@ -230,7 +230,7 @@ test_checkLevels_insufficientDepth:{[]
 \d .test.trade
 
 / Test initialization
-test_init:{[]
+test_init_second:{[]
   / Execute
   .gds.trade.init[];
 

@@ -119,10 +119,11 @@ harness.placeOrder:{[harness;exchange;side;price;volume]
 / @param harness dict - harness state
 / @param orderId symbol - order identifier
 / @return dict - updated harness
-harness.cancelOrder:{[harness;orderId]
+harness.cancelOrder:{[harness;oid]
   / In dry-run mode, update mock orders table
   if[harness[`mode]~`dryrun;
-    harness[`dryRunOrders]:update status:`cancelled where orderId=orderId from harness[`dryRunOrders];
+    mockOrders:harness`dryRunOrders;
+    harness[`dryRunOrders]:update status:`cancelled from mockOrders where orderId=oid;
   ];
 
   / In live mode, would cancel on real exchange

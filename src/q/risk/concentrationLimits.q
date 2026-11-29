@@ -44,10 +44,12 @@ initConcentrationLimits:{[]
 / Returns: (pass:boolean; reason:symbol; detail:dictionary)
 / HOT PATH: <10μs per check
 checkExchangeConcentration:{[exchange;qty;price]
+  if[isInvalidPrice[price]; :(0b;`invalidPrice;(enlist `exchange)!enlist exchange)];
+
   / ROBUSTNESS: Validate single-row table integrity
   if[1<>count .risk.portfolioValue;
     -1 "CRITICAL: portfolioValue table corrupted (row count: ",string[count .risk.portfolioValue],")";
-    :(0b;`portfolioValueCorrupted;`exchange!exchange)
+    :(0b;`portfolioValueCorrupted;(enlist `exchange)!enlist exchange)
   ];
 
   / Calculate notional value of this order (use .money for precision)
@@ -56,12 +58,12 @@ checkExchangeConcentration:{[exchange;qty;price]
   / Get current portfolio value
   totalValue:first .risk.portfolioValue`totalValue;
 
-  / Handle zero portfolio value case (startup)
-  if[totalValue = 0.0; :(1b;`;()!())];
+  / FAIL-SAFE: with no portfolio value to measure against, reject
+  if[(null totalValue) or totalValue <= 0.0; :(0b;`portfolioValueUnknown;(enlist `exchange)!enlist exchange)];
 
   / FAIL-SAFE: reject if no limits configured for this exchange
   if[not exchange in key .risk.exchangeConcentration;
-    :(0b;`noExchangeConcentrationConfigured;`exchange!exchange)
+    :(0b;`noExchangeConcentrationConfigured;(enlist `exchange)!enlist exchange)
   ];
 
   / Use keyed table indexing for O(1) lookup
@@ -86,10 +88,12 @@ checkExchangeConcentration:{[exchange;qty;price]
 / Returns: (pass:boolean; reason:symbol; detail:dictionary)
 / HOT PATH: <10μs per check
 checkAssetConcentration:{[sym;qty;price]
+  if[isInvalidPrice[price]; :(0b;`invalidPrice;(enlist `sym)!enlist sym)];
+
   / ROBUSTNESS: Validate single-row table integrity
   if[1<>count .risk.portfolioValue;
     -1 "CRITICAL: portfolioValue table corrupted (row count: ",string[count .risk.portfolioValue],")";
-    :(0b;`portfolioValueCorrupted;`sym!sym)
+    :(0b;`portfolioValueCorrupted;(enlist `sym)!enlist sym)
   ];
 
   / Calculate notional value of this order (use .money for precision)
@@ -98,8 +102,8 @@ checkAssetConcentration:{[sym;qty;price]
   / Get current portfolio value
   totalValue:first .risk.portfolioValue`totalValue;
 
-  / Handle zero portfolio value case (startup)
-  if[totalValue = 0.0; :(1b;`;()!())];
+  / FAIL-SAFE: with no portfolio value to measure against, reject
+  if[(null totalValue) or totalValue <= 0.0; :(0b;`portfolioValueUnknown;(enlist `sym)!enlist sym)];
 
   / Get asset limit if it exists (some assets may not have explicit limits)
   if[not sym in key .risk.assetConcentration;
@@ -135,24 +139,24 @@ checkAssetConcentration:{[sym;qty;price]
  };
 
 / Update concentration after fill (post-fill)
-updateConcentration:{[exchange;sym;qty;price]
+updateConcentration:{[ex;sy;qty;price]
   notional:.money.mul[.money.new[abs qty;`USD]; price]`amount;
 
   / Update exchange concentration
-  if[exchange in key .risk.exchangeConcentration;
-    update currentValue:currentValue+notional from `.risk.exchangeConcentration where exchange=exchange;
+  if[ex in key .risk.exchangeConcentration;
+    update currentValue:currentValue+notional from `.risk.exchangeConcentration where exchange=ex;
   ];
 
   / Update asset concentration
-  if[sym in key .risk.assetConcentration;
-    update currentValue:currentValue+notional from `.risk.assetConcentration where sym=sym;
+  if[sy in key .risk.assetConcentration;
+    update currentValue:currentValue+notional from `.risk.assetConcentration where sym=sy;
   ];
 
   / Recalculate percentages
   recalcConcentration[];
 
   / Log event
-  `.risk.concentrationEvents insert (.z.p;`updated;exchange;sym;`accepted;0.0;0.0;0.0);
+  `.risk.concentrationEvents insert (.z.p;`updated;ex;sy;`accepted;0.0;0.0;0.0);
  };
 
 / Update portfolio total value (called periodically or on major events)

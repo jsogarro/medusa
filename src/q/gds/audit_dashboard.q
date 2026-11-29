@@ -1,18 +1,18 @@
 / ============================================================================
 / audit_dashboard.q - GDS Real-time Monitoring Dashboard
 / ============================================================================
-/
+//
 / Provides real-time view of auditor status, recent alerts, and summary stats.
-/
+//
 / Dependencies:
 /   - alert_manager.q (.gds.auditLog)
 /   - All auditor modules
-/
+//
 / Usage:
 /   .gds.dashboard.show[]
 / ============================================================================
 
-\d .gds.dashboard
+\d .gds
 
 / ============================================================================
 / DASHBOARD DISPLAY
@@ -20,7 +20,7 @@
 
 / Display real-time GDS monitoring dashboard
 / @return null
-show:{[]
+dashboard.show:{[]
   -1 "";
   -1 "╔════════════════════════════════════════════════════════════════════════╗";
   -1 "║                    GDS MONITORING DASHBOARD                            ║";
@@ -30,17 +30,17 @@ show:{[]
   -1 "";
 
   / Auditor status section
-  showAuditorStatus[];
+  dashboard.showAuditorStatus[];
 
   -1 "";
 
   / Recent alerts section
-  showRecentAlerts[30];  / Last 30 minutes
+  dashboard.showRecentAlerts[30];  / Last 30 minutes
 
   -1 "";
 
   / Summary stats
-  showSummaryStats[];
+  dashboard.showSummaryStats[];
 
   -1 "";
   -1 "═══════════════════════════════════════════════════════════════════════";
@@ -53,7 +53,7 @@ show:{[]
 
 / Display status of all auditors
 / @return null
-showAuditorStatus:{[]
+dashboard.showAuditorStatus:{[]
   -1 "┌─────────────────────────────────────────────────────────────────────┐";
   -1 "│ AUDITOR STATUS                                                      │";
   -1 "├─────────────────────────────────────────────────────────────────────┤";
@@ -88,7 +88,7 @@ showAuditorStatus:{[]
 / Display recent alerts
 / @param minutes long - Number of minutes to look back
 / @return null
-showRecentAlerts:{[minutes]
+dashboard.showRecentAlerts:{[minutes]
   -1 "┌─────────────────────────────────────────────────────────────────────┐";
   -1 "│ RECENT ALERTS (Last ",string[minutes]," minutes)                                    │";
   -1 "├─────────────────────────────────────────────────────────────────────┤";
@@ -135,7 +135,7 @@ showRecentAlerts:{[minutes]
 
 / Display summary statistics
 / @return null
-showSummaryStats:{[]
+dashboard.showSummaryStats:{[]
   -1 "┌─────────────────────────────────────────────────────────────────────┐";
   -1 "│ SUMMARY STATISTICS                                                  │";
   -1 "├─────────────────────────────────────────────────────────────────────┤";
@@ -176,7 +176,7 @@ showSummaryStats:{[]
 / Show detailed view of a specific auditor
 / @param auditor symbol - Auditor name
 / @return null
-showAuditor:{[auditor]
+dashboard.showAuditor:{[auditor]
   -1 "";
   -1 "════════════════════════════════════════════════════════════════════";
   -1 " AUDITOR: ",string auditor;
@@ -208,7 +208,7 @@ showAuditor:{[auditor]
 / Show performance metrics for a specific metric
 / @param metric symbol - Metric name (e.g., `orderbook_ingest)
 / @return null
-showMetric:{[metric]
+dashboard.showMetric:{[metric]
   -1 "";
   -1 "════════════════════════════════════════════════════════════════════";
   -1 " METRIC: ",string metric;

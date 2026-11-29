@@ -330,8 +330,8 @@ stub.submitOrder:{[pair;orderType;side;price;quantity]
 / @param baseCurrency symbol - Base currency
 / @param quoteCurrency symbol - Quote currency
 / @return dict - Match result
-stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
-  ord:first select from stub.orders where orderId=orderId;
+stub.matchOrder:{[oid;baseCurrency;quoteCurrency]
+  ord:first select from stub.orders where orderId=oid;
   if[0 = count ord; '"Order not found"];
   if[not ord[`status] in `open`partially_filled; :()];
 
@@ -374,7 +374,7 @@ stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
 
       fee:fillQty * fillPrice * (stub.config`feeRate);
       stub.fills::stub.fills,enlist `fillId`orderId`price`quantity`fee`timestamp!(
-        fillId;orderId;fillPrice;fillQty;fee;.z.p
+        fillId;oid;fillPrice;fillQty;fee;.z.p
       );
 
       / Update stub.balances
@@ -407,7 +407,7 @@ stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
     `open
   ];
 
-  stub.orders::update filled:newFilled, status:newStatus from stub.orders where orderId=orderId;
+  stub.orders::update filled:newFilled, status:newStatus from stub.orders where orderId=oid;
 
   `filled`remaining!(newFilled;.qg.toVolume[remaining])
  };
@@ -415,8 +415,8 @@ stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
 / Cancel order
 / @param orderId long - Order ID
 / @return dict - Cancelled order
-stub.cancelOrder:{[orderId]
-  ord:first select from stub.orders where orderId=orderId;
+stub.cancelOrder:{[oid]
+  ord:first select from stub.orders where orderId=oid;
   if[0 = count ord; '"Order not found"];
   if[not ord[`status] in `open`partially_filled;
     '"Cannot stub.cancel order in status: ",string ord`status
@@ -445,9 +445,9 @@ stub.cancelOrder:{[orderId]
   ];
 
   / Update status
-  stub.orders::update status:`cancelled from stub.orders where orderId=orderId;
+  stub.orders::update status:`cancelled from stub.orders where orderId=oid;
 
-  `orderId`status!(orderId;`cancelled)
+  `orderId`status!(oid;`cancelled)
  };
 
 // ============================================================================

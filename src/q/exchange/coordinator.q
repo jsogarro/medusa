@@ -23,14 +23,14 @@
 /   - getHealthStatus: Get exchange health status
 / ============================================================================
 
-\d .exchange.coordinator
+\d .exchange
 
 // ============================================================================
 // STATE TABLES
 // ============================================================================
 
 / Exchange connections (keyed by exchange)
-connections:([exchange:`symbol$()]
+coordinator.connections:([exchange:`symbol$()]
   connected:`boolean$();
   lastHeartbeat:`timestamp$();
   errorCount:`long$();
@@ -38,7 +38,7 @@ connections:([exchange:`symbol$()]
  );
 
 / Balance cache (keyed by exchange and currency)
-balances:([exchange:`symbol$(); currency:`symbol$()]
+coordinator.balances:([exchange:`symbol$(); currency:`symbol$()]
   amount:`float$();
   available:`float$();
   reserved:`float$();
@@ -46,7 +46,7 @@ balances:([exchange:`symbol$(); currency:`symbol$()]
  );
 
 / Position cache (keyed by exchange and pair)
-positions:([exchange:`symbol$(); pair:`symbol$()]
+coordinator.positions:([exchange:`symbol$(); pair:`symbol$()]
   quantity:`float$();
   avgPrice:`float$();
   unrealizedPnL:`float$();
@@ -54,31 +54,42 @@ positions:([exchange:`symbol$(); pair:`symbol$()]
  );
 
 / Order routing state (keyed by order ID)
-orderRouting:([orderId:`symbol$()]
+coordinator.orderRouting:([orderId:`symbol$()]
   exchange:`symbol$();
   routedAt:`timestamp$();
   status:`symbol$()
  );
 
+/ Strategy, pair and side of each routed order, so a later fill can be booked against
+/ the strategy that placed it (keyed by coordinator order ID)
+coordinator.orderOwners:([orderId:`symbol$()] strategy:`symbol$(); pair:`symbol$(); side:`symbol$());
+
+/ Cumulative filled quantity already booked into risk, per coordinator order ID
+coordinator.bookedFills:()!();
+
+/ The exchange's own order ID for each coordinator order ID (what cancelOrder must send).
+/ Each value is a one-element list so venues with different ID types (long, symbol) can coexist.
+coordinator.exchangeOrderIds:()!();
+
 / Coordinator mode (dryrun or live)
-coordinatorMode:`dryrun;
+coordinator.coordinatorMode:`dryrun;
 
 / Atomic order ID counter
-orderIdCounter:0;
+coordinator.orderIdCounter:0;
 
 // ============================================================================
 / CONFIGURATION
 // ============================================================================
 
 / Cache TTL in milliseconds
-balanceCacheTTL:5000;
-positionCacheTTL:5000;
+coordinator.balanceCacheTTL:5000;
+coordinator.positionCacheTTL:5000;
 
 / Health check interval in milliseconds
-healthCheckInterval:10000;
+coordinator.healthCheckInterval:10000;
 
 / Maximum error count before marking exchange unhealthy
-maxErrorCount:5;
+coordinator.maxErrorCount:5;
 
 // ============================================================================
 / INITIALIZATION
@@ -86,14 +97,18 @@ maxErrorCount:5;
 
 / Initialize coordinator
 / @return boolean - Success status
-init:{[]
+coordinator.init:{[]
   / Clear all state
-  connections::0#connections;
-  balances::0#balances;
-  positions::0#positions;
-  orderRouting::0#orderRouting;
-  coordinatorMode::`dryrun;
-  orderIdCounter::0;
+  coordinator.connections::0#coordinator.connections;
+  coordinator.balances::0#coordinator.balances;
+  coordinator.holdings::0#coordinator.holdings;
+  coordinator.positions::0#coordinator.positions;
+  coordinator.orderRouting::0#coordinator.orderRouting;
+  coordinator.orderOwners::0#coordinator.orderOwners;
+  coordinator.bookedFills::()!();
+  coordinator.exchangeOrderIds::()!();
+  coordinator.coordinatorMode::`dryrun;
+  coordinator.orderIdCounter::0;
 
   / Log initialization
   -1 "  Exchange coordinator initialized (mode: dryrun)";
@@ -104,11 +119,11 @@ init:{[]
 / Set coordinator mode (dryrun or live)
 / @param mode symbol - Mode to set (`dryrun or `live)
 / @return boolean - Success status
-setMode:{[mode]
+coordinator.setMode:{[mode]
   if[not mode in `dryrun`live;
     '"Invalid mode. Must be `dryrun or `live"];
 
-  coordinatorMode::mode;
+  coordinator.coordinatorMode::mode;
   -1 "  Coordinator mode set to: ",string mode;
 
   1b
@@ -121,22 +136,21 @@ setMode:{[mode]
 / Connect to exchange
 / @param exchangeName symbol - Exchange name
 / @return boolean - Success status
-connect:{[exchangeName]
+coordinator.connect:{[exchangeName]
   / Validate exchange is registered
   if[not .exchange.registry.isRegistered[exchangeName];
     '"Exchange not registered: ",string exchangeName];
 
   / Check if already connected
-  if[exchangeName in key connections;
-    if[connections[exchangeName;`connected];
+  if[exchangeName in key coordinator.connections;
+    if[coordinator.connections[exchangeName;`connected];
       -1 "  Exchange already connected: ",string exchangeName;
       :1b;
     ];
   ];
 
   / Add to connections table
-  newRow:(enlist exchangeName)!(1b;.z.p;0j;());
-  connections,:newRow;
+  coordinator.connections,:([exchange:enlist exchangeName] connected:enlist 1b; lastHeartbeat:enlist .z.p; errorCount:enlist 0j; lastError:enlist ());
 
   / Initialize balances for this exchange
   / (Will be populated on first getBalance call)
@@ -150,13 +164,14 @@ connect:{[exchangeName]
 / Disconnect from exchange
 / @param exchangeName symbol - Exchange name
 / @return boolean - Success status
-disconnect:{[exchangeName]
+coordinator.disconnect:{[exchangeName]
   / Remove from connections
-  connections::delete exchangeName from connections;
+  coordinator.connections::delete exchangeName from coordinator.connections;
 
   / Clear cached data for this exchange
-  balances::delete from balances where exchange=exchangeName;
-  positions::delete from positions where exchange=exchangeName;
+  coordinator.balances::delete from coordinator.balances where exchange=exchangeName;
+  coordinator.holdings::delete from coordinator.holdings where exchange=exchangeName;
+  coordinator.positions::delete from coordinator.positions where exchange=exchangeName;
 
   / Log disconnection
   -1 "  Disconnected from exchange: ",string exchangeName;
@@ -167,15 +182,16 @@ disconnect:{[exchangeName]
 / Check if exchange is connected
 / @param exchangeName symbol - Exchange name
 / @return boolean - True if connected
-isConnected:{[exchangeName]
-  (exchangeName in key connections) and connections[exchangeName;`connected]
+coordinator.isConnected:{[exchangeName]
+  (exchangeName in key coordinator.connections) and coordinator.connections[exchangeName;`connected]
  };
 
 // ============================================================================
 / ORDER ROUTING
 // ============================================================================
 
-/ Place order with routing
+/ Place order with routing, checked by pre-trade risk as strategy `direct
+/ (callers that know their strategy should use placeOrderAs)
 / @param exchangeName symbol - Exchange name
 / @param pair symbol - Trading pair
 / @param orderType symbol - Order type
@@ -183,9 +199,18 @@ isConnected:{[exchangeName]
 / @param price long - Order price (null for market)
 / @param quantity long - Order quantity
 / @return dict - Order response
-placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
+coordinator.placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
+  coordinator.placeOrderAs[`direct;exchangeName;pair;orderType;side;price;quantity]
+ };
+
+/ Place order with routing on behalf of a strategy.
+/ Runs .risk.validateOrder first (when the risk module is loaded) and rejects with
+/ 'Risk check failed: <reason>; any fill the exchange reports is booked into risk state.
+/ @param strat symbol - Strategy placing the order (the key its risk limits are held under)
+/ @return dict - Order response
+coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity]
   / Validate exchange connection
-  if[not isConnected[exchangeName];
+  if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
 
   / Input validation
@@ -194,77 +219,130 @@ placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
   if[not side in `buy`sell; '"Invalid side: must be `buy or `sell"];
   if[null pair; '"Invalid pair: pair cannot be null"];
 
-  / Defense-in-depth: Enforce rate limiting at coordinator level
-  / (Risk module already checks this, but coordinator enforces as final gate)
-  if[not ()~key `.risk.checkRateLimit;
-    rateLimitResult:.risk.checkRateLimit[exchangeName;pair];
-    if[not rateLimitResult 0;
-      '"Rate limit violation: ",string rateLimitResult 1];
+  / Pre-trade risk. validateOrder includes the rate limit, so only fall back to the
+  / bare rate-limit gate when the full pipeline is not loaded.
+  $[not ()~key `.risk.validateOrder;
+    [riskResult:.risk.validateOrder[strat;pair;exchangeName;side;quantity;price];
+     if[not riskResult 0; '"Risk check failed: ",string riskResult 1]];
+    not ()~key `.risk.checkRateLimit;
+    [rateLimitResult:.risk.checkRateLimit[exchangeName;pair];
+     if[not rateLimitResult 0; '"Rate limit violation: ",string rateLimitResult 1]];
+    ::
   ];
 
-  / Generate orderId using atomic counter
-  orderIdCounter+:1;
-  orderId:`$"ORD_",string[orderIdCounter],"_",string[exchangeName];
+  / Generate coid using atomic counter
+  coordinator.orderIdCounter+:1;
+  coid:`$"ORD_",string[coordinator.orderIdCounter],"_",string[exchangeName];
 
   / Check for duplicate order (race condition prevention)
-  if[orderId in key orderRouting;
-    '"Duplicate order detected: ",string orderId];
+  if[coid in key coordinator.orderRouting;
+    '"Duplicate order detected: ",string coid];
 
   / Record routing as pending BEFORE placement
-  orderRouting[orderId]:(exchangeName;.z.p;`pending);
+  `.exchange.coordinator.orderRouting upsert ([orderId:enlist coid] exchange:enlist exchangeName; routedAt:enlist .z.p; status:enlist `pending);
+  `.exchange.coordinator.orderOwners upsert ([orderId:enlist coid] strategy:enlist strat; pair:enlist pair; side:enlist side);
 
   / Log order placement attempt
-  .log.event[`INFO;`exchange;`placeOrder;`orderId`exchange`pair`side`price`quantity`mode!(orderId;exchangeName;pair;side;price;quantity;coordinatorMode)];
+  .log.event[`INFO;`exchange;`placeOrder;`orderId`exchange`pair`side`price`quantity`mode!(coid;exchangeName;pair;side;price;quantity;coordinator.coordinatorMode)];
 
   / Check mode - in dryrun mode, simulate order placement
-  result:$[coordinatorMode=`dryrun;
+  result:$[coordinator.coordinatorMode=`dryrun;
     [
       / Dry-run mode: simulate order placement
-      -1 "  [DRY-RUN] Simulating order placement: ",string orderId;
-      .log.event[`INFO;`exchange;`orderSimulated;`orderId`exchange`pair!(orderId;exchangeName;pair)];
-      `orderId`status`exchange`pair`side`price`quantity!(orderId;`simulated;exchangeName;pair;side;price;quantity)
+      -1 "  [DRY-RUN] Simulating order placement: ",string coid;
+      .log.event[`INFO;`exchange;`orderSimulated;`orderId`exchange`pair!(coid;exchangeName;pair)];
+      `orderId`status`exchange`pair`side`price`quantity!(coid;`simulated;exchangeName;pair;side;price;quantity)
     ];
     [
       / Live mode: delegate to exchange implementation
-      .log.event[`INFO;`exchange;`orderPlacedLive;`orderId`exchange!(orderId;exchangeName)];
-      .exchange.placeOrder[exchangeName;pair;orderType;side;price;quantity]
+      .log.event[`INFO;`exchange;`orderPlacedLive;`orderId`exchange!(coid;exchangeName)];
+      / an exchange failure counts against the exchange's health, then reaches the caller
+      .[.exchange.placeOrder;(exchangeName;pair;orderType;side;price;quantity);{[ex;err] coordinator.updateHealth[ex;0b]; 'err}[exchangeName]]
     ]
   ];
 
-  / Update routing status to open
+  / Update routing status to open, remembering the exchange's own ID for it
   if[`orderId in key result;
-    orderRouting[result`orderId;`status]:`open;
+    coordinator.exchangeOrderIds[coid]:enlist result`orderId;
+    update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
+  ];
+
+  / Book any fill the exchange has already reported (cumulative, at the limit price
+  / unless the exchange reports an average fill price)
+  if[(`filled in key result) and not null result`filled;
+    if[result[`filled] > 0;
+      coordinator.recordFill[coid;result`filled;$[`avgPrice in key result;result`avgPrice;result`price];result`status]];
   ];
 
   / Invalidate balance cache for this exchange after order placement
   / Delete balance cache entries for all currencies on this exchange
-  balances::delete from balances where exchange=exchangeName;
+  coordinator.balances::delete from coordinator.balances where exchange=exchangeName;
 
   / Update health (successful operation)
-  updateHealth[exchangeName;1b];
+  coordinator.updateHealth[exchangeName;1b];
 
   result
+ };
+
+/ Evaluate the drawdown monitor against the intraday P&L the risk module holds. A fill
+/ is when P&L changes, so booking one re-evaluates the halt; with no P&L recorded there
+/ is nothing to evaluate. Failures are logged and never undo the booked fill.
+coordinator.evaluateDrawdown:{[]
+  if[not all `intradayPnL`onPnLUpdate in key `.risk; :(::)];
+  if[1<>count .risk.intradayPnL; :(::)];
+  @[{.risk.onPnLUpdate first .risk.intradayPnL`totalPnL;::};::;
+    {[err] .risk.logRiskEvent[.z.p;`pnlEvaluationFailed;`;`;`;(enlist `error)!enlist `$err;`halt;`critical]}]
+ };
+
+/ Book a fill into risk state (positions, exposure, daily volume, concentration).
+/ Idempotent: pass the CUMULATIVE filled quantity; only the part not yet booked is applied.
+/ The exchange connector should call this for every fill or order update it receives.
+/ @param oid symbol - Coordinator order ID
+/ @param cumFilled long - Cumulative filled quantity for the order
+/ @param fillPrice long - Fill price
+/ @param st symbol - Order status the exchange reports (`filled, `partially_filled, ...)
+/ @return boolean - 1b if new quantity was booked
+coordinator.recordFill:{[oid;cumFilled;fillPrice;st]
+  if[not oid in key coordinator.orderOwners; '"Unknown order: ",string oid];
+  booked:$[oid in key coordinator.bookedFills;coordinator.bookedFills oid;0j];
+  delta:cumFilled - booked;
+  if[delta <= 0; :0b];
+
+  owner:coordinator.orderOwners oid;
+  ex:first exec exchange from coordinator.orderRouting where orderId=oid;
+
+  / Risk bookkeeping must not undo an exchange action that already happened: log loudly instead
+  ok:$[not ()~key `.risk.onFill;
+    .[{[o;e;d;p] .risk.onFill[o`strategy;o`pair;e;o`side;d;p]; 1b};(owner;ex;delta;fillPrice);{[err] .risk.logRiskEvent[.z.p;`fillBookingFailed;`;`;`;(enlist `error)!enlist `$err;`halt;`critical]; 0b}];
+    0b];
+  if[ok;
+    coordinator.evaluateDrawdown[];
+    coordinator.bookedFills[oid]:cumFilled;
+    / keep the routing status honest so the kill switch only cancels orders still working
+    newSt:$[st in `filled`partially_filled`cancelled`rejected`expired;st;`partially_filled];
+    update status:newSt from `.exchange.coordinator.orderRouting where orderId=oid];
+  ok
  };
 
 / Cancel order
 / @param exchangeName symbol - Exchange name
 / @param orderId long - Order ID
 / @return dict - Cancellation response
-cancelOrder:{[exchangeName;orderId]
+coordinator.cancelOrder:{[exchangeName;coid]
   / Validate exchange connection
-  if[not isConnected[exchangeName];
+  if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
 
-  / Delegate to exchange implementation
-  result:.exchange.cancelOrder[exchangeName;orderId];
+  / Delegate to exchange implementation, using the exchange's own ID when the order was
+  / routed by this coordinator (coid is the coordinator's ID in that case)
+  exId:$[coid in key coordinator.exchangeOrderIds;first coordinator.exchangeOrderIds coid;coid];
+  result:.exchange.cancelOrder[exchangeName;exId];
 
   / Update routing status
-  if[orderId in key orderRouting;
-    orderRouting[orderId;`status]:`cancelled;
-  ];
+  update status:`cancelled from `.exchange.coordinator.orderRouting where orderId=coid;
 
   / Update health
-  updateHealth[exchangeName;1b];
+  coordinator.updateHealth[exchangeName;1b];
 
   result
  };
@@ -277,60 +355,91 @@ cancelOrder:{[exchangeName;orderId]
 / @param exchangeName symbol - Exchange name
 / @param currency symbol - Currency code
 / @return dict - Balance dict with amount, available, reserved
-getBalance:{[exchangeName;currency]
+coordinator.getBalance:{[exchangeName;currency]
   / Check cache first
   cacheKey:(exchangeName;currency);
 
-  if[cacheKey in key balances;
-    cached:balances[cacheKey];
+  if[cacheKey in key coordinator.balances;
+    cached:coordinator.balances[cacheKey];
     / Check if cache is fresh
     age:.z.p - cached`lastUpdate;
-    if[age < balanceCacheTTL;
+    if[age < coordinator.balanceCacheTTL;
       :cached;
     ];
   ];
 
   / Cache miss or stale - query exchange
-  balance:@[.exchange.getBalance;(exchangeName;currency);{
+  balance:.[.exchange.getBalance;(exchangeName;currency);{
     -1 "  Error getting balance: ",x;
-    updateHealth[exchangeName;0b];
+    coordinator.updateHealth[exchangeName;0b];
     `amount`available`reserved`error!(0.0;0.0;0.0;x)
   }];
 
   / Update health if successful
   if[not `error in key balance;
-    updateHealth[exchangeName;1b];
+    coordinator.updateHealth[exchangeName;1b];
 
     / Update cache using proper keyed table upsert
-    balance[`lastUpdate]:.z.p;
-    balances[cacheKey]:(balance`amount;balance`available;balance`reserved;balance`lastUpdate);
+    / (an exchange may report the total as `total rather than `amount)
+    balance:balance,(enlist `lastUpdate)!enlist .z.p;
+    amt:`float$$[`amount in key balance;balance`amount;balance`total];
+    `.exchange.coordinator.balances upsert ([exchange:enlist exchangeName; currency:enlist currency] amount:enlist amt; available:enlist `float$balance`available; reserved:enlist `float$balance`reserved; lastUpdate:enlist balance`lastUpdate);
+    coordinator.publishPortfolioValue[exchangeName;currency;amt];
   ];
 
   balance
  };
 
+/ USD value of every balance last fetched, kept apart from the balance cache because an
+/ order placement clears that cache. null usd = held but not valued.
+coordinator.holdings:([exchange:`symbol$(); currency:`symbol$()] usd:`float$());
+
+/ Record the USD value of a freshly fetched balance and publish the portfolio value to
+/ the risk module. Dollar balances count at par, other currencies at the reference price
+/ of <currency>USD on that exchange. The value is published only when every connected
+/ exchange has reported and every holding is valued; otherwise the last published value
+/ stands (unset = unknown, so the concentration checks keep refusing orders).
+/ Counts only the currencies the coordinator has fetched; the balance poller must fetch
+/ each currency that is held.
+/// ponytail: no re-valuation between fetches; a price move shows at the next fetch.
+coordinator.publishPortfolioValue:{[exchangeName;currency;amt]
+  if[()~key `.risk.updatePortfolioValue; :(::)];
+  px:$[currency in `USD`USDT;1.0;0f=amt;0.0;.risk.referencePrice[exchangeName;`$string[currency],"USD"]%.risk.priceScale];
+  usd:$[null px;0n;amt*px];
+  `.exchange.coordinator.holdings upsert ([exchange:enlist exchangeName; currency:enlist currency] usd:enlist usd);
+  conn:exec exchange from coordinator.connections where connected;
+  h:select from coordinator.holdings where exchange in conn;
+  if[(count conn)>count distinct exec exchange from h; :(::)];
+  if[any null exec usd from h;
+    .risk.logRiskEvent[.z.p;`portfolioValueUnpriced;`;`;exchangeName;(enlist `currency)!enlist currency;`warn;`warning];
+    :(::)];
+  .risk.updatePortfolioValue[.risk.notionalScale*sum exec usd from h]
+ };
+
 / Get all balances for exchange
 / @param exchangeName symbol - Exchange name
 / @return table - Balances for all currencies
-getAllBalances:{[exchangeName]
+coordinator.getAllBalances:{[exchangeName]
   / Validate connection
-  if[not isConnected[exchangeName];
+  if[not coordinator.isConnected[exchangeName];
     '"Exchange not connected: ",string exchangeName];
 
   / Get all balances from cache for this exchange
-  select from balances where exchange=exchangeName
+  select from coordinator.balances where exchange=exchangeName
  };
 
 / Refresh balance cache for exchange
 / @param exchangeName symbol - Exchange name
 / @param currency symbol - Currency code
 / @return dict - Updated balance
-refreshBalance:{[exchangeName;currency]
-  / Force cache refresh by deleting entry
-  balances::delete from balances where exchange=exchangeName, currency=currency;
+coordinator.refreshBalance:{[exchangeName;currency]
+  / Force cache refresh by deleting this entry only (the parameter must not be named
+  / like the column: a where-clause on currency=currency matches every row)
+  cur:currency;
+  coordinator.balances::delete from coordinator.balances where exchange=exchangeName, currency=cur;
 
   / Fetch fresh balance
-  getBalance[exchangeName;currency]
+  coordinator.getBalance[exchangeName;currency]
  };
 
 // ============================================================================
@@ -341,33 +450,33 @@ refreshBalance:{[exchangeName;currency]
 / @param exchangeName symbol - Exchange name
 / @param pair symbol - Trading pair
 / @return dict - Position dict
-getPosition:{[exchangeName;pair]
+coordinator.getPosition:{[exchangeName;pair]
   / Check cache first
   cacheKey:(exchangeName;pair);
 
-  if[cacheKey in key positions;
-    cached:positions[cacheKey];
+  if[cacheKey in key coordinator.positions;
+    cached:coordinator.positions[cacheKey];
     / Check if cache is fresh
     age:.z.p - cached`lastUpdate;
-    if[age < positionCacheTTL;
+    if[age < coordinator.positionCacheTTL;
       :cached;
     ];
   ];
 
   / Cache miss or stale - query exchange
-  position:@[.exchange.getPosition;(exchangeName;pair);{
+  position:.[.exchange.getPosition;(exchangeName;pair);{
     -1 "  Error getting position: ",x;
-    updateHealth[exchangeName;0b];
+    coordinator.updateHealth[exchangeName;0b];
     `quantity`avgPrice`unrealizedPnL`error!(0.0;0.0;0.0;x)
   }];
 
   / Update health if successful
   if[not `error in key position;
-    updateHealth[exchangeName;1b];
+    coordinator.updateHealth[exchangeName;1b];
 
     / Update cache using proper keyed table upsert
-    position[`lastUpdate]:.z.p;
-    positions[cacheKey]:(position`quantity;position`avgPrice;position`unrealizedPnL;position`lastUpdate);
+    position:position,(enlist `lastUpdate)!enlist .z.p;
+    `.exchange.coordinator.positions upsert ([exchange:enlist exchangeName; pair:enlist pair] quantity:enlist `float$position`quantity; avgPrice:enlist `float$position`avgPrice; unrealizedPnL:enlist `float$position`unrealizedPnL; lastUpdate:enlist position`lastUpdate);
   ];
 
   position
@@ -376,13 +485,13 @@ getPosition:{[exchangeName;pair]
 / Get all positions across exchanges for a pair
 / @param pair symbol - Trading pair
 / @return table - Positions across all connected exchanges
-getAllPositions:{[pair]
+coordinator.getAllPositions:{[pair]
   / Get positions from all connected exchanges
-  connectedExchanges:exec exchange from connections where connected;
+  connectedExchanges:exec exchange from coordinator.connections where connected;
 
   / Query each exchange
   positions:raze {[pair;ex]
-    pos:getPosition[ex;pair];
+    pos:coordinator.getPosition[ex;pair];
     if[not `error in key pos;
       enlist `exchange`pair`quantity`avgPrice`unrealizedPnL!(ex;pair;pos`quantity;pos`avgPrice;pos`unrealizedPnL)
     ]
@@ -395,9 +504,9 @@ getAllPositions:{[pair]
 / Calculate aggregate position across all exchanges
 / @param pair symbol - Trading pair
 / @return dict - Aggregated position
-getAggregatePosition:{[pair]
+coordinator.getAggregatePosition:{[pair]
   / Get all positions
-  allPositions:getAllPositions[pair];
+  allPositions:coordinator.getAllPositions[pair];
 
   / Calculate aggregate
   if[0=count allPositions;
@@ -440,26 +549,27 @@ getAggregatePosition:{[pair]
 / Update exchange health status
 / @param exchangeName symbol - Exchange name
 / @param success boolean - Whether operation succeeded
-updateHealth:{[exchangeName;success]
+coordinator.updateHealth:{[exchangeName;success]
   / Update last heartbeat
-  connections[exchangeName;`lastHeartbeat]:.z.p;
+  coordinator.connections[exchangeName;`lastHeartbeat]:.z.p;
 
   / Update error count
   if[success;
     / Reset error count on success
-    connections[exchangeName;`errorCount]:0j;
-    connections[exchangeName;`lastError]:();
+    coordinator.connections[exchangeName;`errorCount]:0j;
+    coordinator.connections[exchangeName;`lastError]:();
   ];
 
   if[not success;
     / Increment error count
-    currentErrors:connections[exchangeName;`errorCount];
-    connections[exchangeName;`errorCount]:currentErrors+1;
-    connections[exchangeName;`lastError]:.z.p;
+    currentErrors:coordinator.connections[exchangeName;`errorCount];
+    coordinator.connections[exchangeName;`errorCount]:currentErrors+1;
+    / enlist keeps the column a general list; a bare timestamp would turn it into a timestamp column that later connects cannot insert into
+    coordinator.connections[exchangeName;`lastError]:enlist .z.p;
 
     / Mark as disconnected if error threshold exceeded
-    if[currentErrors >= maxErrorCount;
-      connections[exchangeName;`connected]:0b;
+    if[currentErrors >= coordinator.maxErrorCount;
+      coordinator.connections[exchangeName;`connected]:0b;
       -1 "  Exchange marked unhealthy due to errors: ",string exchangeName;
     ];
   ];
@@ -468,12 +578,12 @@ updateHealth:{[exchangeName;success]
 / Get health status for exchange
 / @param exchangeName symbol - Exchange name
 / @return dict - Health status
-getHealthStatus:{[exchangeName]
-  if[not exchangeName in key connections;
+coordinator.getHealthStatus:{[exchangeName]
+  if[not exchangeName in key coordinator.connections;
     :`status`error!(`unknown;"Exchange not in connections table")
   ];
 
-  conn:connections[exchangeName];
+  conn:coordinator.connections[exchangeName];
 
   / Check connection status
   if[not conn`connected;
@@ -482,7 +592,7 @@ getHealthStatus:{[exchangeName]
 
   / Check heartbeat age
   age:.z.p - conn`lastHeartbeat;
-  isStale:age > healthCheckInterval;
+  isStale:age > coordinator.healthCheckInterval;
 
   `status`errorCount`lastHeartbeat`age`stale!(
     $[isStale;`stale;`healthy];
@@ -495,12 +605,12 @@ getHealthStatus:{[exchangeName]
 
 / Get health status for all exchanges
 / @return table - Health status for all connected exchanges
-getAllHealthStatus:{[]
+coordinator.getAllHealthStatus:{[]
   {[ex]
-    status:getHealthStatus[ex];
+    status:coordinator.getHealthStatus[ex];
     status[`exchange]:ex;
     status
-  } each exec exchange from connections
+  } each exec exchange from coordinator.connections
  };
 
 \d .

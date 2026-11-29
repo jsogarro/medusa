@@ -22,33 +22,33 @@
 /   - registerAlpaca: Register Alpaca with exchange registry
 / ============================================================================
 
-\d .exchange.alpaca
+\d .exchange
 
 // ============================================================================
 // CONFIGURATION
 // ============================================================================
 
 / Asset class for this exchange
-ASSET_CLASS:`equity;
+alpaca.ASSET_CLASS:`equity;
 
 / Exchange name
-EXCHANGE_NAME:`alpaca;
+alpaca.EXCHANGE_NAME:`alpaca;
 
 / Commission (Alpaca is commission-free for stocks)
-COMMISSION:0.0;
+alpaca.COMMISSION:0.0;
 
 / Supported order types for equities
-SUPPORTED_ORDER_TYPES:`market`limit`stop_loss`take_profit;
+alpaca.SUPPORTED_ORDER_TYPES:`market`limit`stop_loss`take_profit;
 
 / Slippage model parameters (basis points)
-SLIPPAGE_BP:2.0;  / 2 basis points average slippage
+alpaca.SLIPPAGE_BP:2.0;  / 2 basis points average slippage
 
 // ============================================================================
 // STUB STATE TABLES (in-memory simulation)
 // ============================================================================
 
 / Orders table (stub - simulated orders)
-orders:([]
+alpaca.orders:([]
   orderId:`symbol$();
   pair:`symbol$();
   orderType:`symbol$();
@@ -61,7 +61,7 @@ orders:([]
  );
 
 / Positions table (stub - simulated positions)
-positions:([pair:`symbol$()]
+alpaca.positions:([pair:`symbol$()]
   quantity:`long$();
   avgEntryPrice:`long$();
   marketValue:`long$();
@@ -71,24 +71,24 @@ positions:([pair:`symbol$()]
  );
 
 / Cash balance (stub)
-cashBalance:100000.0;  / $100k default paper trading balance
+alpaca.cashBalance:100000.0;  / $100k default paper trading balance
 
 / Next order ID counter
-nextOrderId:1j;
+alpaca.nextOrderId:1j;
 
 // ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================
 
 / Generate order ID
-genOrderId:{[]
-  oid:`$"ALP_",string[nextOrderId];
-  nextOrderId+::1;
+alpaca.genOrderId:{[]
+  oid:`$"ALP_",string[alpaca.nextOrderId];
+  alpaca.nextOrderId+::1;
   oid
  };
 
 / Log stub operation
-logStub:{[operation;params]
+alpaca.logStub:{[operation;params]
   -1 "  [ALPACA STUB] ",operation," - ",(-3!params);
  };
 
@@ -103,7 +103,7 @@ logStub:{[operation;params]
 / @param price long - Order price (null for market)
 / @param quantity long - Order quantity
 / @return dict - Order response
-placeOrder:{[pair;orderType;side;price;quantity]
+alpaca.placeOrder:{[pair;orderType;side;price;quantity]
   / Validate order parameters
   .exchange.validateOrderParams[orderType;side;price;quantity];
 
@@ -117,75 +117,75 @@ placeOrder:{[pair;orderType;side;price;quantity]
   ];
 
   / Generate order ID
-  oid:genOrderId[];
+  oid:alpaca.genOrderId[];
 
   / Create order record
-  `orders insert (oid;pair;orderType;side;price;quantity;0j;`pending;.z.p);
+  `.exchange.alpaca.orders insert (oid;pair;orderType;side;price;quantity;0j;`pending;.z.p);
 
   / Update status to open (simulate immediate acceptance)
-  update status:`open from `orders where orderId=oid;
+  update status:`open from `.exchange.alpaca.orders where orderId=oid;
 
   / Log operation
-  logStub["placeOrder";`pair`orderType`side`price`quantity!(pair;orderType;side;price;quantity)];
+  alpaca.logStub["placeOrder";`pair`orderType`side`price`quantity!(pair;orderType;side;price;quantity)];
 
   / Return order response
   `orderId`pair`orderType`side`price`quantity`filled`status`timestamp`exchange!(
-    oid;pair;orderType;side;price;quantity;0j;`open;.z.p;EXCHANGE_NAME
+    oid;pair;orderType;side;price;quantity;0j;`open;.z.p;alpaca.EXCHANGE_NAME
   )
  };
 
 / Cancel order (stub implementation)
 / @param orderId long - Order ID
 / @return dict - Cancellation response
-cancelOrder:{[orderId]
+alpaca.cancelOrder:{[oid]
   / Check order exists
-  ord:first select from orders where orderId=orderId;
+  ord:first select from alpaca.orders where orderId=oid;
   if[0 = count ord;
-    '"Order not found: ",string orderId];
+    '"Order not found: ",string oid];
 
   / Check order is cancellable
   if[not ord[`status] in `open`partially_filled;
     '"Cannot cancel order in status: ",string ord`status];
 
   / Update status
-  update status:`cancelled from `orders where orderId=orderId;
+  update status:`cancelled from `.exchange.alpaca.orders where orderId=oid;
 
   / Log operation
-  logStub["cancelOrder";`orderId!orderId];
+  alpaca.logStub["cancelOrder";(enlist `orderId)!enlist oid];
 
   / Return response
-  `orderId`status!(orderId;`cancelled)
+  `orderId`status!(oid;`cancelled)
  };
 
 / Get balance (stub implementation)
 / @param currency symbol - Currency code (should be `USD for Alpaca)
 / @return dict - Balance dict with amount, available, reserved
-getBalance:{[currency]
+alpaca.getBalance:{[currency]
   / Validate currency
   if[not currency in `USD`CASH;
     '"Alpaca only supports USD cash balance"];
 
   / Calculate reserved (sum of open buy order notional)
-  reserved:exec sum quantity*price from orders where status in `open`partially_filled, side=`buy;
+  reserved:exec sum quantity*price from alpaca.orders where status in `open`partially_filled, side=`buy;
   reserved:$[null reserved;0.0;reserved];
 
   / Log operation
-  logStub["getBalance";`currency!currency];
+  alpaca.logStub["getBalance";(enlist `currency)!enlist currency];
 
   / Return balance
-  `currency`amount`available`reserved!(currency;cashBalance;cashBalance-reserved;reserved)
+  `currency`amount`available`reserved!(currency;alpaca.cashBalance;alpaca.cashBalance-reserved;reserved)
  };
 
 / Get orderbook snapshot (stub implementation)
 / @param pair symbol - Trading pair
 / @return table - Orderbook with bids and asks
-getOrderbook:{[pair]
+alpaca.getOrderbook:{[pair]
   / Validate asset class
   if[not .schema.isEquity[pair];
     '"Alpaca only supports equity symbols"];
 
   / Log operation
-  logStub["getOrderbook";`pair!pair];
+  alpaca.logStub["getOrderbook";(enlist `pair)!enlist pair];
 
   / Return stub orderbook (5 levels, mock data)
   midPrice:100.0;
@@ -202,30 +202,30 @@ getOrderbook:{[pair]
 / Get open orders (stub implementation)
 / @param pair symbol - Trading pair
 / @return table - Open orders
-getOpenOrders:{[pair]
+alpaca.getOpenOrders:{[pr]
   / Log operation
-  logStub["getOpenOrders";`pair!pair];
+  alpaca.logStub["getOpenOrders";(enlist `pair)!enlist pr];
 
   / Return open orders for pair
-  select from orders where pair=pair, status in `open`partially_filled
+  select from alpaca.orders where pair=pr, status in `open`partially_filled
  };
 
 / Get position (stub implementation)
 / @param pair symbol - Trading pair
 / @return dict - Position dict with quantity, avgEntryPrice, etc.
-getPosition:{[pair]
+alpaca.getPosition:{[pair]
   / Log operation
-  logStub["getPosition";`pair!pair];
+  alpaca.logStub["getPosition";(enlist `pair)!enlist pair];
 
   / Check if position exists
-  if[not pair in key positions;
+  if[not pair in key alpaca.positions;
     :` pair`quantity`avgEntryPrice`marketValue`unrealizedPnL`side`marginUsed!(
       pair;0j;0j;0j;0j;`;0j
     )
   ];
 
   / Return position
-  pos:positions[pair];
+  pos:alpaca.positions[pair];
   `pair`quantity`avgEntryPrice`marketValue`unrealizedPnL`side`marginUsed!(
     pair;pos`quantity;pos`avgEntryPrice;pos`marketValue;pos`unrealizedPnL;pos`side;pos`marginUsed
   )
@@ -236,19 +236,19 @@ getPosition:{[pair]
 // ============================================================================
 
 / Register Alpaca exchange implementation
-registerAlpaca:{[]
+alpaca.registerAlpaca:{[]
   / Create implementation dict
   impl:`placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition!(
-    placeOrder;
-    cancelOrder;
-    getBalance;
-    getOrderbook;
-    getOpenOrders;
-    getPosition
+    alpaca.placeOrder;
+    alpaca.cancelOrder;
+    alpaca.getBalance;
+    alpaca.getOrderbook;
+    alpaca.getOpenOrders;
+    alpaca.getPosition
   );
 
   / Register with registry
-  .exchange.registry.register[EXCHANGE_NAME;impl];
+  .exchange.registry.register[alpaca.EXCHANGE_NAME;impl];
 
   / Log registration
   -1 "  Alpaca exchange registered (asset class: equity, commission: $0)";

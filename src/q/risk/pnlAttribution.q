@@ -95,58 +95,58 @@ updateFillPnL:{[fillIndex;pnl]
  };
 
 / Update strategy-level P&L aggregation
-updateStrategyPnL:{[strategy]
+updateStrategyPnL:{[strat]
   / Aggregate all fills for this strategy
   agg:select totalPnL:sum realizedPnL, tradeCount:count i, winRate:100.0*avg realizedPnL>0.0
-    from .risk.fillsAttributed where strategy=strategy;
+    from .risk.fillsAttributed where strategy=strat;
 
   / Upsert into aggregation table
-  `.risk.pnlByStrategy upsert ([] strategy:enlist strategy; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
+  `.risk.pnlByStrategy upsert ([] strategy:enlist strat; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
  };
 
 / Update exchange-level P&L aggregation
-updateExchangePnL:{[exchange]
+updateExchangePnL:{[ex]
   / Aggregate all fills for this exchange
   agg:select totalPnL:sum realizedPnL, tradeCount:count i, winRate:100.0*avg realizedPnL>0.0
-    from .risk.fillsAttributed where exchange=exchange;
+    from .risk.fillsAttributed where exchange=ex;
 
   / Upsert into aggregation table
-  `.risk.pnlByExchange upsert ([] exchange:enlist exchange; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
+  `.risk.pnlByExchange upsert ([] exchange:enlist ex; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
  };
 
 / Update signal type P&L aggregation
-updateSignalTypePnL:{[signalType]
+updateSignalTypePnL:{[sigType]
   / Aggregate all fills for this signal type
   agg:select totalPnL:sum realizedPnL, tradeCount:count i, winRate:100.0*avg realizedPnL>0.0
-    from .risk.fillsAttributed where signalType=signalType;
+    from .risk.fillsAttributed where signalType=sigType;
 
   / Upsert into aggregation table
-  `.risk.pnlBySignalType upsert ([] signalType:enlist signalType; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
+  `.risk.pnlBySignalType upsert ([] signalType:enlist sigType; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
  };
 
 / Update session-level P&L aggregation
-updateSessionPnL:{[session]
+updateSessionPnL:{[sess]
   / Aggregate all fills for this session
   agg:select totalPnL:sum realizedPnL, tradeCount:count i, winRate:100.0*avg realizedPnL>0.0
-    from .risk.fillsAttributed where session=session;
+    from .risk.fillsAttributed where session=sess;
 
   / Upsert into aggregation table
-  `.risk.pnlBySession upsert ([] session:enlist session; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
+  `.risk.pnlBySession upsert ([] session:enlist sess; totalPnL:enlist first agg`totalPnL; tradeCount:enlist first agg`tradeCount; winRate:enlist first agg`winRate; lastUpdate:enlist .z.p);
  };
 
 / Update OLAP cube (multi-dimensional aggregation)
-updatePnLCube:{[strategy;exchange;signalType;session]
+updatePnLCube:{[strat;ex;sigType;sess]
   / Aggregate fills across all 4 dimensions
   agg:select totalPnL:sum realizedPnL, tradeCount:count i, winRate:100.0*avg realizedPnL>0.0, avgPnL:avg realizedPnL
     from .risk.fillsAttributed
-    where strategy=strategy, exchange=exchange, signalType=signalType, session=session;
+    where strategy=strat, exchange=ex, signalType=sigType, session=sess;
 
   / Upsert into cube
   `.risk.pnlCube upsert ([]
-    strategy:enlist strategy;
-    exchange:enlist exchange;
-    signalType:enlist signalType;
-    session:enlist session;
+    strategy:enlist strat;
+    exchange:enlist ex;
+    signalType:enlist sigType;
+    session:enlist sess;
     totalPnL:enlist first agg`totalPnL;
     tradeCount:enlist first agg`tradeCount;
     winRate:enlist first agg`winRate;

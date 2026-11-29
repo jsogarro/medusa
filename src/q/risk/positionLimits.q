@@ -4,14 +4,14 @@
 \d .risk
 
 / Set position limits for a strategy/symbol
-setPositionLimit:{[strategy;sym;maxLong;maxShort]
-  $[(strategy;sym) in key .risk.positionLimits;
+setPositionLimit:{[strat;sy;maxLong;maxShort]
+  $[(strat;sy) in key .risk.positionLimits;
     / Key exists — update limits, preserve currentPosition
-    update maxLongQty:maxLong,maxShortQty:maxShort from `.risk.positionLimits where strategy=strategy,sym=sym;
+    update maxLongQty:maxLong,maxShortQty:maxShort from `.risk.positionLimits where strategy=strat,sym=sy;
     / New entry — insert with zero position
-    `.risk.positionLimits upsert ([] strategy:enlist strategy; sym:enlist sym; maxLongQty:enlist maxLong; maxShortQty:enlist maxShort; currentPosition:enlist 0j)
+    `.risk.positionLimits upsert ([] strategy:enlist strat; sym:enlist sy; maxLongQty:enlist maxLong; maxShortQty:enlist maxShort; currentPosition:enlist 0j)
   ];
-  -1 "Position limit set: ",string[strategy]," ",string[sym]," [",string[maxLong],"/",string[maxShort],"]";
+  -1 "Position limit set: ",string[strat]," ",string[sy]," [",string[maxLong],"/",string[maxShort],"]";
  };
 
 / Set global position limits for a symbol
@@ -23,26 +23,26 @@ setGlobalPositionLimit:{[sym;maxLong;maxShort]
 / Update current position (called on fill)
 / qty is signed: positive for buy, negative for sell
 / CRITICAL: This function now REQUIRES limits to be pre-configured via setPositionLimit[]
-updatePosition:{[strategy;sym;qty]
+updatePosition:{[strat;sy;qty]
   / SAFETY CHECK: Ensure strategy/sym entry exists (fail-safe)
-  if[not (strategy;sym) in key .risk.positionLimits;
+  if[not (strat;sy) in key .risk.positionLimits;
     / CRITICAL: Log error and reject fill (limits must be set before trading)
-    .risk.logRiskEvent[.z.p;`unconfiguredStrategyPosition;strategy;sym;`;`qty!qty;`reject;`critical];
-    -1 "CRITICAL: Attempted to update position for unconfigured strategy/sym: ",string[strategy]," ",string[sym];
+    .risk.logRiskEvent[.z.p;`unconfiguredStrategyPosition;strat;sy;`;(enlist `qty)!enlist qty;`reject;`critical];
+    -1 "CRITICAL: Attempted to update position for unconfigured strategy/sym: ",string[strat]," ",string[sy];
     :(::)
   ];
   / Update strategy-level position (atomic)
-  update currentPosition:currentPosition+qty from `.risk.positionLimits where strategy=strategy,sym=sym;
+  update currentPosition:currentPosition+qty from `.risk.positionLimits where strategy=strat,sym=sy;
 
   / SAFETY CHECK: Ensure global entry exists (fail-safe)
-  if[not sym in key .risk.globalPositionLimits;
+  if[not sy in key .risk.globalPositionLimits;
     / CRITICAL: Log error and reject fill
-    .risk.logRiskEvent[.z.p;`unconfiguredGlobalPosition;strategy;sym;`;`qty!qty;`reject;`critical];
-    -1 "CRITICAL: Attempted to update global position for unconfigured sym: ",string[sym];
+    .risk.logRiskEvent[.z.p;`unconfiguredGlobalPosition;strat;sy;`;(enlist `qty)!enlist qty;`reject;`critical];
+    -1 "CRITICAL: Attempted to update global position for unconfigured sym: ",string[sy];
     :(::)
   ];
   / Update global position (atomic)
-  update currentPosition:currentPosition+qty from `.risk.globalPositionLimits where sym=sym;
+  update currentPosition:currentPosition+qty from `.risk.globalPositionLimits where sym=sy;
  };
 
 / Check position limit (pre-trade)
@@ -87,22 +87,22 @@ checkPositionLimit:{[strategy;sym;side;qty]
  };
 
 / Adjust position limits (operational function — can be called while trading)
-adjustPositionLimit:{[strategy;sym;newMaxLong;newMaxShort;user]
+adjustPositionLimit:{[strat;sy;newMaxLong;newMaxShort;user]
   / Validation: new limits must be >= current position
-  if[not (strategy;sym) in key .risk.positionLimits;
-    -1 "ERROR: Cannot adjust limit for unconfigured strategy/sym: ",string[strategy]," ",string[sym];
+  if[not (strat;sy) in key .risk.positionLimits;
+    -1 "ERROR: Cannot adjust limit for unconfigured strategy/sym: ",string[strat]," ",string[sy];
     :0b
   ];
-  currentPos:first exec currentPosition from .risk.positionLimits where strategy=strategy,sym=sym;
+  currentPos:first exec currentPosition from .risk.positionLimits where strategy=strat,sym=sy;
   if[(currentPos>newMaxLong) or (currentPos<neg newMaxShort);
     -1 "ERROR: Cannot set limit below current position. Position: ",string[currentPos]," NewLimits: ",string[newMaxLong],"/",string[newMaxShort];
     :0b
   ];
   / Update limits
-  update maxLongQty:newMaxLong,maxShortQty:newMaxShort from `.risk.positionLimits where strategy=strategy,sym=sym;
+  update maxLongQty:newMaxLong,maxShortQty:newMaxShort from `.risk.positionLimits where strategy=strat,sym=sy;
   / Log event
-  .risk.logRiskEvent[.z.p;`positionLimitAdjusted;strategy;sym;`;`user`newLong`newShort!(user;newMaxLong;newMaxShort);`update;`info];
-  -1 "Position limit adjusted by ",string[user],": ",string[strategy]," ",string[sym]," [",string[newMaxLong],"/",string[newMaxShort],"]";
+  .risk.logRiskEvent[.z.p;`positionLimitAdjusted;strat;sy;`;`user`newLong`newShort!(user;newMaxLong;newMaxShort);`update;`info];
+  -1 "Position limit adjusted by ",string[user],": ",string[strat]," ",string[sy]," [",string[newMaxLong],"/",string[newMaxShort],"]";
   1b
  };
 

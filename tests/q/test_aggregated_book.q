@@ -155,7 +155,7 @@ test_smart_routing_best_exchange:{[]
  };
 
 / Test 4: Smart routing - split across exchanges
-test_split_routing:{[]
+test_split_routing_aggregated:{[]
   setupThreeExchangeBook[];
   .book.aggregate[`BTCUSD];
 
@@ -431,7 +431,7 @@ runAllTests:{[]
   test_aggregation_three_exchanges[];
   test_gbbo_calculation[];
   test_smart_routing_best_exchange[];
-  test_split_routing[];
+  test_split_routing_aggregated[];
   test_single_exchange[];
   test_empty_orderbook[];
   test_gbbo_helpers[];

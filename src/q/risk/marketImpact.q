@@ -19,7 +19,7 @@ initMarketImpact:{[]
     `BTCUSD`ETHUSD`BTCUSD`ETHUSD;
     5 5 5 5f;
     10 10 10 10f;
-    .z.p .z.p .z.p .z.p
+    4#.z.p
   );
 
   / Initialize orderbook snapshot table (populated from TP updates)
@@ -39,26 +39,19 @@ initMarketImpact:{[]
 
 / Calculate available book depth for a given size
 / Helper function (not part of hot path)
-calcBookDepth:{[exchange;sym;side;targetSize]
+calcBookDepth:{[ex;sy;side;targetSize]
   / Get orderbook snapshot for this exchange/sym
   / side: `buy means we're buying (lift asks), `sell means we're selling (hit bids)
   bookSide:$[side=`buy;`ask;`bid];
 
   / Get sorted book levels
-  book:select from .risk.orderbook where exchange=exchange, sym=sym, side=bookSide;
+  book:select from .risk.orderbook where exchange=ex, sym=sy, side=bookSide;
 
   / If no book data, return null
   if[0 = count book; :0n];
 
-  / Sort by price (bids descending, asks ascending)
-  book:$[bookSide=`bid;
-    `price xdesc book;
-    `price xasc book
-  ];
-
-  / Accumulate size until we reach targetSize
-  cumSize:sums exec size from book;
-  availableDepth:sum exec size from book where cumSize <= targetSize;
+  / The part of the order the book can fill (a level larger than the order fills it all)
+  availableDepth:targetSize & sum exec size from book;
 
   / Guard against division by zero
   if[targetSize = 0; :0n];
@@ -71,7 +64,7 @@ calcBookDepth:{[exchange;sym;side;targetSize]
 / Returns: (pass:boolean; reason:symbol; detail:dictionary)
 / HOT PATH: <50μs per check
 checkMarketImpact:{[exchange;sym;side;qty;price]
-  / FAIL-SAFE: if no limits configured, default to warning at 5%, reject at 10%
+  / If no limits configured, default to warning at 5%, reject at 10%
   limits:$[
     (exchange;sym) in key .risk.impactLimits;
     .risk.impactLimits[(exchange;sym)];
@@ -81,10 +74,10 @@ checkMarketImpact:{[exchange;sym;side;qty;price]
   / Calculate available book depth
   depthPct:calcBookDepth[exchange;sym;side;qty];
 
-  / If no orderbook data available, log warning but allow order
+  / No orderbook data: the impact cannot be estimated, so the order is refused
   if[null depthPct;
-    .risk.logRiskEvent[.z.p;`marketImpactNoData;`;sym;exchange;`qty`price!(qty;price);`warn;`warning];
-    :(1b;`;()!())
+    .risk.logRiskEvent[.z.p;`marketImpactNoData;`;sym;exchange;`qty`price!(qty;price);`reject;`warning];
+    :(0b;`noBookData;`exchange`sym!(exchange;sym))
   ];
 
   / Calculate impact percentage (inverse of depth)
@@ -124,9 +117,9 @@ setMarketImpactLimit:{[exchange;sym;warnPct;rejectPct]
  };
 
 / Get book liquidity for a symbol (monitoring/debugging)
-getBookLiquidity:{[exchange;sym]
-  bidBook:select from .risk.orderbook where exchange=exchange, sym=sym, side=`bid;
-  askBook:select from .risk.orderbook where exchange=exchange, sym=sym, side=`ask;
+getBookLiquidity:{[ex;sy]
+  bidBook:select from .risk.orderbook where exchange=ex, sym=sy, side=`bid;
+  askBook:select from .risk.orderbook where exchange=ex, sym=sy, side=`ask;
 
   `bid`ask`bidDepth`askDepth`bidLevels`askLevels!(
     bidBook;
