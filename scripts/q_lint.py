@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import re
+import sys
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-import re
-import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TARGET = Path("src/q")
@@ -25,7 +25,7 @@ FUNC_DEF_RE = re.compile(r"(?<![A-Za-z0-9_.`])(\.?[A-Za-z_][A-Za-z0-9_.]*)\s*::?
 
 OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 CLOSERS = frozenset(")]}")
-EQ_PREV_DISALLOWED = frozenset("<>~!:")
+EQ_PREV_DISALLOWED = frozenset("<>~!:=")
 EQ_NEXT_DISALLOWED = frozenset("=:")
 
 UNARY_BUILTINS = frozenset(
@@ -190,7 +190,10 @@ def _where_clause_end(text: str, start: int) -> int:
             if depth == 0:
                 return pos
             depth -= 1
-        elif ch == ";" and depth == 0:
+        elif depth == 0 and (
+            ch == ";"
+            or (ch == "\n" and pos + 1 < len(text) and text[pos + 1] not in " \t\n")
+        ):
             return pos
     return len(text)
 
@@ -343,7 +346,11 @@ def _check_where_expr(expr: str, offset: int, masked: str, hit_lines: set[int]) 
         )
     eq_idx = _find_top_level_eq(text)
     if eq_idx is not None:
-        lhs = _strip_outer_parens(_peel_boolean_lhs_prefix(text[:eq_idx]))
+        lhs_raw = _peel_boolean_lhs_prefix(text[:eq_idx]).lstrip()
+        lhs_not = NOT_PREFIX_RE.match(lhs_raw)
+        if lhs_not:
+            lhs_raw = lhs_raw[lhs_not.end() :]
+        lhs = _strip_outer_parens(lhs_raw)
         rhs = _strip_outer_parens(text[eq_idx + 1 :])
         if IDENT_RE.fullmatch(lhs) and IDENT_RE.fullmatch(rhs) and lhs == rhs:
             hit_lines.add(_line_number(masked, base + eq_idx))

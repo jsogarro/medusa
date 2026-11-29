@@ -4,9 +4,9 @@
 
 ## Verification
 
-- `make test-q-docker` result: N passed / 0 failed
-- `python3 scripts/q_lint.py`: pass
-- Rust / Python / Electron CI checks: pass
+- [ ] `make test-q-docker` result: <!-- passed / failed -->
+- [ ] `python3 scripts/q_lint.py`: <!-- result -->
+- [ ] Rust / Python / Electron CI checks: <!-- result -->
 
 ## Notes
 

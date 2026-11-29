@@ -66,12 +66,14 @@ test-q:
 			$(MAKE) test-q-docker; \
 		fi; \
 	else \
-		echo "  (no q tests yet — skipping)"; \
+		echo "✗ Missing q test runner: tests/q/run_all_tests.q" >&2; \
+		exit 1; \
 	fi
 	@echo "✓ q tests complete"
 
 test-q-docker:
 	@echo "Running q tests in Docker..."
+	@test -f tests/q/run_all_tests.q || (echo "✗ Missing q test runner: tests/q/run_all_tests.q" >&2; exit 1)
 	@test -f "$(KDB_QHOME)/kc-linux.lic" || (echo "Missing Linux q license: $(KDB_QHOME)/kc-linux.lic"; exit 1)
 	@docker run --rm --platform linux/amd64 \
 		-v "$(KDB_QHOME)":/opt/kdb:ro \

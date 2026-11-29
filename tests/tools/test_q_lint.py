@@ -69,35 +69,33 @@ def test_where_operands_paired_fixture() -> None:
     proc = _run_linter(rel)
     assert proc.returncode == 1
     assert proc.stdout.strip().splitlines() == [
-        f"{rel}:8:where-self-compare",
         f"{rel}:9:where-self-compare",
         f"{rel}:10:where-self-compare",
         f"{rel}:11:where-self-compare",
         f"{rel}:12:where-self-compare",
         f"{rel}:13:where-self-compare",
+        f"{rel}:14:where-self-compare",
+        f"{rel}:15:where-self-compare",
     ]
 
 
 def test_multiline_patterns_detected(tmp_path: Path) -> None:
     sample = tmp_path / "multiline.q"
     sample.write_text(
-        "\n".join(
-            [
-                "f:{[currency;a;b]",
-                "  r:select from t",
-                "    where status=`open,",
-                "          currency=currency;",
-                "  m:max[",
-                "    a;",
-                "    b",
-                "  ];",
-                "  @[{[x;y]",
-                "    x + y",
-                "  }; (a; b); {0}];",
-                " };",
-            ]
-        )
-        + "\n",
+        "f:{[currency;a;b]\n"
+        "  r:select from t\n"
+        "    where status=`open,\n"
+        "          currency=currency;\n"
+        "  m:max[\n"
+        "    a;\n"
+        "    b\n"
+        "  ];\n"
+        "  @[{[x;y]\n"
+        "    x + y\n"
+        "  }; (a; b); {0}];\n"
+        " };\n"
+        "topLevel:select from t where pair=pair\n"
+        "nextStmt:1\n",
         encoding="utf-8",
     )
     proc = _run_linter(str(sample))
@@ -106,6 +104,7 @@ def test_multiline_patterns_detected(tmp_path: Path) -> None:
         f"{sample.as_posix()}:4:where-self-compare",
         f"{sample.as_posix()}:5:two-arg-minmax",
         f"{sample.as_posix()}:9:unary-protected-apply",
+        f"{sample.as_posix()}:13:where-self-compare",
     ]
 
 
