@@ -26,6 +26,7 @@ ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_.`])(\.?[A-Za-z_][A-Za-z0-9_.]*)\s*(::?)
 QSQL_SELECT_RE = re.compile(r"\b(?:select|exec|update)\b")
 QSQL_FROM_RE = re.compile(r"\bfrom\b")
 TABLE_LITERAL_RE = re.compile(r"^\(\s*\[")
+IF_BLOCK_RE = re.compile(r"(?<![A-Za-z0-9_.`])if\s*$")
 
 OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 CLOSERS = frozenset(")]}")
@@ -448,6 +449,64 @@ def _build_file_scope_index(orig_lines: list[str], masked: str) -> _FileScopeInd
     )
 
 
+def _sequential_container(
+    masked: str,
+    first_pos: int,
+    second_pos: int,
+    scope: tuple[int, int] | None,
+    group_spans: list[tuple[int, int]],
+) -> tuple[int, int]:
+    """Return (start, end) of innermost sequential block enclosing both positions."""
+    best = scope if scope is not None else (-1, len(masked))
+    for g_start, g_end in group_spans:
+        if (
+            masked[g_start] == "["
+            and g_start < first_pos
+            and second_pos < g_end
+            and (scope is None or (g_start > scope[0] and g_end < scope[1]))
+            and IF_BLOCK_RE.search(masked[max(0, g_start - 8) : g_start])
+            and (g_end - g_start) < (best[1] - best[0])
+        ):
+            best = (g_start, g_end)
+    return best
+
+
+def _has_statement_boundary_between(
+    masked: str,
+    start_pos: int,
+    end_pos: int,
+    container: tuple[int, int],
+    *,
+    allow_newline_boundary: bool,
+) -> bool:
+    """Return True if a depth-0 statement separator occurs in container between positions."""
+    c_start, c_end = container
+    if not (c_start < start_pos < end_pos < c_end):
+        return True
+    depth = 0
+    for pos in range(c_start + 1, end_pos):
+        ch = masked[pos]
+        if ch in OPEN_TO_CLOSE:
+            depth += 1
+        elif ch in CLOSERS and depth > 0:
+            depth -= 1
+        elif (
+            pos > start_pos
+            and depth == 0
+            and (
+                ch == ";"
+                or (
+                    allow_newline_boundary
+                    and ch == "\n"
+                    and pos + 1 < len(masked)
+                    and masked[pos + 1] not in " \t\n"
+                )
+            )
+        ):
+            return True
+    return False
+
+
 def _resolve_global_at_top_level(
     key: str,
     call_pos: int,
@@ -461,8 +520,6 @@ def _resolve_global_at_top_level(
     for assignment in scope_index.global_assignments:
         if assignment.global_key != key or assignment.scope is not None:
             continue
-        if assignment.pos >= call_pos:
-            continue
         resolved, arity, alias = _static_rhs_arity(assignment.rhs)
         if not resolved and alias is not None:
             ns = scope_index.ns_by_line[_line_number(masked, assignment.pos) - 1]
@@ -470,11 +527,26 @@ def _resolve_global_at_top_level(
                 alias if alias.startswith(".") else (f"{ns}.{alias}" if ns != "." else alias)
             )
             arity = scope_index.globals_all.get(alias_key)
-        if assignment.enclosing_groups <= call_groups:
-            seen = True
-            value = arity
-        elif not seen or value != arity:
-            seen = True
+        if assignment.pos < call_pos:
+            if assignment.enclosing_groups <= call_groups:
+                seen = True
+                value = arity
+            elif not seen or value != arity:
+                seen = True
+                value = None
+        elif (
+            seen
+            and value != arity
+            and not _has_statement_boundary_between(
+                masked,
+                call_pos,
+                assignment.pos,
+                _sequential_container(
+                    masked, call_pos, assignment.pos, None, scope_index.group_spans
+                ),
+                allow_newline_boundary=True,
+            )
+        ):
             value = None
     if seen:
         return value
@@ -546,7 +618,18 @@ def _resolve_callable_arity(
                     local_env[assignment.name] = arity
                 elif assignment.name not in local_env or local_env[assignment.name] != arity:
                     local_env[assignment.name] = None
-            elif assignment.name not in local_env:
+            elif assignment.name not in local_env or (
+                local_env[assignment.name] != arity
+                and not _has_statement_boundary_between(
+                    masked,
+                    call_pos,
+                    assignment.pos,
+                    _sequential_container(
+                        masked, call_pos, assignment.pos, scope, scope_index.group_spans
+                    ),
+                    allow_newline_boundary=False,
+                )
+            ):
                 local_env[assignment.name] = None
         if expr in local_env:
             return local_env[expr]

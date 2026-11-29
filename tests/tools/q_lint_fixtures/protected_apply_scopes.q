@@ -111,3 +111,13 @@ rebindUnaryThenBin:{[cb]
   r2:@[cb; (1; 2); {0}];
   (r1; r2)
  };
+
+/ 7. Same-expression RHS rebinding (q right-to-left evaluation) does not false-positive.
+sameExprRhsRebind:{[cb]
+  cb:{[a;b] a + b};
+  @[cb; (1; 2); {0}] + count enlist (cb:sum)
+ };
+sameExprListRebind:{[cb]
+  cb:{[a;b] a + b};
+  (@[cb; (1; 2); {0}]; cb:sum)
+ };
