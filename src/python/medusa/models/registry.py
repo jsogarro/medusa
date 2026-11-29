@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, quote, unquote, urlparse, urlsplit, urlunsplit
@@ -46,12 +47,42 @@ def _has_existing_file_store(local_dir: Path) -> bool:
     return False
 
 
+def _build_migration_command(source_dir: Path, db_path: Path) -> str:
+    return shlex.join(
+        [
+            "mlflow",
+            "migrate-filestore",
+            "--source",
+            str(source_dir),
+            "--target",
+            f"sqlite:///{db_path.as_posix()}",
+        ]
+    )
+
+
+def _handle_existing_file_store(source_dir: Path, db_path: Path) -> tuple[str, str | None]:
+    if os.environ.get("MLFLOW_ALLOW_FILE_STORE", "").lower() in {"true", "1"}:
+        return source_dir.as_uri(), None
+    cmd = _build_migration_command(source_dir, db_path)
+    raise ValueError(
+        f"Existing MLflow file store detected at '{source_dir}'. "
+        f"Migrate it with: {cmd} "
+        "or set MLFLOW_ALLOW_FILE_STORE=true to keep using the file store."
+    )
+
+
 def _resolve_file_uri_dir(parsed: ParseResult) -> Path:
-    if parsed.netloc and parsed.netloc.lower() != "localhost":
-        raise ValueError(
-            f"Unsupported remote host '{parsed.netloc}' in file tracking URI; "
-            "use a local file:/// URI or a remote tracking server URI."
-        )
+    if parsed.netloc:
+        if "@" in parsed.netloc:
+            raise ValueError(
+                "Credentials are not supported in file tracking URIs; "
+                "use a local file:/// URI or a remote tracking server URI."
+            )
+        if parsed.netloc.lower() != "localhost":
+            raise ValueError(
+                f"Unsupported remote host '{parsed.netloc}' in file tracking URI; "
+                "use a local file:/// URI or a remote tracking server URI."
+            )
     return Path(url2pathname(parsed.path)).expanduser().resolve()
 
 
@@ -65,8 +96,21 @@ def _normalize_sqlite_uri(tracking_uri: str) -> tuple[str, str | None]:
     return tracking_uri, None
 
 
-def _normalize_tracking_uri(tracking_uri: str) -> tuple[str, str | None]:
+def _normalize_default_tracking_uri() -> tuple[str, str | None]:
+    default_db = Path("mlflow.db").resolve()
+    legacy_dir = Path("mlruns").resolve()
+    if not default_db.exists() and _has_existing_file_store(legacy_dir):
+        return _handle_existing_file_store(legacy_dir, default_db)
+    return (
+        f"sqlite:///{quote(default_db.as_posix(), safe='/:')}",
+        (default_db.parent / "artifacts").as_uri(),
+    )
+
+
+def _normalize_tracking_uri(tracking_uri: str | None) -> tuple[str, str | None]:
     """Normalize local tracking paths to SQLite URIs compatible with MLflow 2.x and 3.x."""
+    if tracking_uri is None:
+        return _normalize_default_tracking_uri()
     if tracking_uri == "databricks":
         return tracking_uri, None
 
@@ -83,18 +127,11 @@ def _normalize_tracking_uri(tracking_uri: str) -> tuple[str, str | None]:
         return tracking_uri, None
 
     db_path = local_dir / "mlflow.db"
-    sqlite_uri = f"sqlite:///{quote(db_path.as_posix(), safe='/:')}"
     if not db_path.exists() and _has_existing_file_store(local_dir):
-        if os.environ.get("MLFLOW_ALLOW_FILE_STORE", "").lower() in {"true", "1"}:
-            return local_dir.as_uri(), None
-        raise ValueError(
-            f"Existing MLflow file store detected at '{local_dir}'. "
-            f"Migrate it with: mlflow migrate-filestore --source {local_dir} "
-            f"--target {sqlite_uri} "
-            "or set MLFLOW_ALLOW_FILE_STORE=true to keep using the file store."
-        )
+        return _handle_existing_file_store(local_dir, db_path)
 
     local_dir.mkdir(parents=True, exist_ok=True)
+    sqlite_uri = f"sqlite:///{quote(db_path.as_posix(), safe='/:')}"
     return sqlite_uri, (local_dir / "artifacts").as_uri()
 
 
@@ -111,13 +148,14 @@ class ModelRegistry:
     def __init__(
         self,
         experiment_name: str = "medusa",
-        tracking_uri: str = "sqlite:///mlflow.db",
+        tracking_uri: str | None = None,
     ) -> None:
         """Initialize MLflow registry.
 
         Args:
             experiment_name: Name of the MLflow experiment.
-            tracking_uri: MLflow tracking URI or local directory path.
+            tracking_uri: MLflow tracking URI or local directory path. Defaults to
+                'sqlite:///mlflow.db' unless an unmigrated './mlruns' file store exists.
 
         Raises:
             ImportError: If mlflow is not installed.

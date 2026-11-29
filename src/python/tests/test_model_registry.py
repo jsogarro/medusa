@@ -443,6 +443,136 @@ class TestModelRegistry:
                 tracking_uri="file://remote-host/share/mlruns",
             )
 
+    @pytest.mark.parametrize(
+        "uri_with_creds",
+        [
+            "file://alice:s3cr3t_pw@remote-host/share/mlruns",
+            "file://alice:s3cr3t_pw@localhost/tmp/mlruns",
+            "file://alice@remote-host/share/mlruns",
+        ],
+    )
+    def test_file_uri_with_credentials_rejected_without_leaking_secrets(
+        self,
+        uri_with_creds: str,
+    ) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            ModelRegistry(
+                experiment_name="test_cred_file_uri",
+                tracking_uri=uri_with_creds,
+            )
+
+        message = str(exc_info.value)
+        assert "alice" not in message
+        assert "s3cr3t_pw" not in message
+
+    def test_default_init_stops_on_legacy_cwd_mlruns_and_migrates_cleanly(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import os
+        import shlex
+        import subprocess
+        import sys
+
+        monkeypatch.chdir(tmp_path)
+        legacy_dir = tmp_path / "mlruns"
+        legacy_dir.mkdir()
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("default_legacy_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_param(run.info.run_id, "beta", "0.25")
+        legacy_client.log_metric(run.info.run_id, "sharpe", 1.9)
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
+            ModelRegistry(experiment_name="default_legacy_exp")
+
+        assert not (tmp_path / "mlflow.db").exists()
+
+        cmd_str = str(exc_info.value).split("Migrate it with: ", 1)[1].split(" or set ", 1)[0]
+        argv = shlex.split(cmd_str)
+        argv[0] = str(Path(sys.executable).with_name("mlflow"))
+        env = {k: v for k, v in os.environ.items() if k != "MLFLOW_ALLOW_FILE_STORE"}
+        result = subprocess.run(argv, capture_output=True, text=True, env=env, check=False)
+        assert result.returncode == 0, result.stderr
+
+        migrated = ModelRegistry(experiment_name="default_legacy_exp")
+        runs = migrated.compare_runs(metric="sharpe")
+        assert len(runs) == 1
+        assert runs.iloc[0]["params.beta"] == "0.25"
+        assert runs.iloc[0]["metrics.sharpe"] == 1.9
+
+    def test_default_init_preserves_legacy_cwd_mlruns_when_opt_in_enabled(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        legacy_dir = tmp_path / "mlruns"
+        legacy_dir.mkdir()
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("default_opt_in_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_param(run.info.run_id, "gamma", "0.75")
+        legacy_client.log_metric(run.info.run_id, "sharpe", 2.1)
+
+        registry = ModelRegistry(experiment_name="default_opt_in_exp")
+
+        assert not (tmp_path / "mlflow.db").exists()
+        runs = registry.compare_runs(metric="sharpe")
+        assert len(runs) == 1
+        assert runs.iloc[0]["params.gamma"] == "0.75"
+        assert runs.iloc[0]["metrics.sharpe"] == 2.1
+
+    def test_migration_command_for_space_path_runs_real_mlflow_cli(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import os
+        import shlex
+        import subprocess
+        import sys
+
+        legacy_dir = tmp_path / "my legacy mlruns"
+        legacy_dir.mkdir()
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("space_legacy_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_param(run.info.run_id, "window", "20")
+        legacy_client.log_metric(run.info.run_id, "sharpe", 2.4)
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
+            ModelRegistry(experiment_name="space_legacy_exp", tracking_uri=str(legacy_dir))
+
+        assert not (legacy_dir / "mlflow.db").exists()
+
+        cmd_str = str(exc_info.value).split("Migrate it with: ", 1)[1].split(" or set ", 1)[0]
+        argv = shlex.split(cmd_str)
+        assert argv[:3] == ["mlflow", "migrate-filestore", "--source"]
+        assert argv[3] == str(legacy_dir.resolve())
+        assert argv[4] == "--target"
+        assert argv[5] == f"sqlite:///{(legacy_dir.resolve() / 'mlflow.db').as_posix()}"
+
+        argv[0] = str(Path(sys.executable).with_name("mlflow"))
+        env = {k: v for k, v in os.environ.items() if k != "MLFLOW_ALLOW_FILE_STORE"}
+        result = subprocess.run(argv, capture_output=True, text=True, env=env, check=False)
+        assert result.returncode == 0, result.stderr
+
+        migrated = ModelRegistry(experiment_name="space_legacy_exp", tracking_uri=str(legacy_dir))
+        runs = migrated.compare_runs(metric="sharpe")
+        assert len(runs) == 1
+        assert runs.iloc[0]["params.window"] == "20"
+        assert runs.iloc[0]["metrics.sharpe"] == 2.4
+
 
 def test_registry_import_error() -> None:
     """Test that ImportError is raised when MLflow not installed."""
