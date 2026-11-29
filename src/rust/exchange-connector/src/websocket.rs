@@ -4,7 +4,9 @@
 //! heartbeat/ping-pong handling, and message dispatch via channels.
 
 use crate::client::ExchangeError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep, Instant};
@@ -48,6 +50,9 @@ pub struct ReconnectConfig {
     pub multiplier: f64,
     /// Maximum number of reconnection attempts (None = infinite)
     pub max_attempts: Option<u32>,
+    /// A connection must stay up this long before backoff and the attempt
+    /// count start over; one that closes sooner counts as a failed attempt.
+    pub stable_after: Duration,
 }
 
 impl Default for ReconnectConfig {
@@ -57,6 +62,7 @@ impl Default for ReconnectConfig {
             max_delay: Duration::from_secs(60),
             multiplier: 2.0,
             max_attempts: None,
+            stable_after: Duration::from_secs(30),
         }
     }
 }
@@ -66,7 +72,11 @@ pub struct WebSocketClient {
     #[allow(dead_code)]
     config: WsConfig,
     tx: mpsc::UnboundedSender<Message>,
+    /// Subscription messages, replayed on every (re)connect.
+    subs: Subscriptions,
 }
+
+type Subscriptions = Arc<Mutex<Vec<Message>>>;
 
 impl WebSocketClient {
     /// Create a new WebSocket client and start connection
@@ -99,13 +109,61 @@ impl WebSocketClient {
     pub async fn connect(
         config: WsConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<WsMessage>), ExchangeError> {
+        let url = config.clone();
+        Ok(Self::spawn_with(config, move || {
+            let config = url.clone();
+            async move { Ok(connect(&config).await?.split()) }
+        }))
+    }
+
+    /// Start the connection task over `open`, which yields one established
+    /// connection per call (the seam the tests script).
+    fn spawn_with<C, Fut, W, R, WE, RE>(
+        config: WsConfig,
+        open: C,
+    ) -> (Self, mpsc::UnboundedReceiver<WsMessage>)
+    where
+        C: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(W, R), ExchangeError>> + Send + 'static,
+        W: Sink<Message, Error = WE> + Unpin + Send + 'static,
+        R: Stream<Item = Result<Message, RE>> + Unpin + Send + 'static,
+        WE: std::fmt::Display + Send + 'static,
+        RE: std::fmt::Display + Send + 'static,
+    {
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let subs = Subscriptions::default();
 
-        // Spawn connection task
-        tokio::spawn(connection_task(config.clone(), cmd_rx, msg_tx));
+        tokio::spawn(connection_task(
+            config.clone(),
+            cmd_rx,
+            msg_tx,
+            subs.clone(),
+            open,
+        ));
 
-        Ok((Self { config, tx: cmd_tx }, msg_rx))
+        (
+            Self {
+                config,
+                tx: cmd_tx,
+                subs,
+            },
+            msg_rx,
+        )
+    }
+
+    /// Send a subscription message. Unlike `send_text`, the message is
+    /// remembered and sent again after every reconnect, so a feed does not go
+    /// silent when the socket is re-established.
+    pub async fn subscribe_text(&self, text: &str) -> Result<(), ExchangeError> {
+        {
+            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            let msg = Message::Text(text.to_string());
+            if !subs.contains(&msg) {
+                subs.push(msg);
+            }
+        }
+        self.send_text(text).await
     }
 
     /// Send a text message
@@ -142,17 +200,46 @@ impl WebSocketClient {
 }
 
 /// Connection task that manages WebSocket lifecycle
-async fn connection_task(
+async fn connection_task<C, Fut, W, R, WE, RE>(
     config: WsConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<Message>,
     msg_tx: mpsc::UnboundedSender<WsMessage>,
-) {
+    subs: Subscriptions,
+    mut open: C,
+) where
+    C: FnMut() -> Fut,
+    Fut: Future<Output = Result<(W, R), ExchangeError>>,
+    W: Sink<Message, Error = WE> + Unpin,
+    R: Stream<Item = Result<Message, RE>> + Unpin,
+    WE: std::fmt::Display,
+    RE: std::fmt::Display,
+{
     let mut attempt = 0;
     let mut current_delay = config.reconnect_config.initial_delay;
 
     loop {
-        match connect_and_run(&config, &mut cmd_rx, &msg_tx).await {
-            Ok(_) => {
+        let outcome = match open().await {
+            Ok((mut write, read)) => {
+                let connected_at = Instant::now();
+                let ended = match replay_subscriptions(&mut write, &subs, &mut cmd_rx).await {
+                    Ok(false) => run_session(&config, write, read, &mut cmd_rx, &msg_tx).await,
+                    Ok(true) => Ok(()),
+                    Err(e) => Err(e),
+                };
+                // Backoff starts over only once a connection proved stable; a
+                // server that accepts and immediately closes must still burn
+                // through attempts instead of being retried at the initial delay.
+                if connected_at.elapsed() >= config.reconnect_config.stable_after {
+                    attempt = 0;
+                    current_delay = config.reconnect_config.initial_delay;
+                }
+                ended
+            }
+            Err(e) => Err(e),
+        };
+
+        match outcome {
+            Ok(()) => {
                 info!("WebSocket connection closed normally");
                 break;
             }
@@ -191,12 +278,41 @@ async fn connection_task(
     }
 }
 
-/// Connect to WebSocket and run message loop
-async fn connect_and_run(
-    config: &WsConfig,
+/// Re-send the remembered subscriptions on a fresh connection, then flush
+/// whatever was queued while disconnected (skipping copies of subscriptions
+/// that were just replayed). Returns true if a queued close was sent.
+async fn replay_subscriptions<W>(
+    write: &mut W,
+    subs: &Subscriptions,
     cmd_rx: &mut mpsc::UnboundedReceiver<Message>,
-    msg_tx: &mpsc::UnboundedSender<WsMessage>,
-) -> Result<(), ExchangeError> {
+) -> Result<bool, ExchangeError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: std::fmt::Display,
+{
+    let lost = |e: W::Error| ExchangeError::Other(format!("failed to replay: {e}"));
+    let replayed = subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for msg in &replayed {
+        write.send(msg.clone()).await.map_err(lost)?;
+    }
+    while let Ok(msg) = cmd_rx.try_recv() {
+        if replayed.contains(&msg) {
+            continue;
+        }
+        let closing = matches!(msg, Message::Close(_));
+        write.send(msg).await.map_err(lost)?;
+        if closing {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open the connection (TLS only).
+async fn connect(config: &WsConfig) -> Result<WsStream, ExchangeError> {
     debug!("Connecting to WebSocket: {}", config.url);
 
     // Validate URL is wss:// (TLS required)
@@ -211,61 +327,81 @@ async fn connect_and_run(
         .map_err(|e| ExchangeError::Other(format!("WebSocket connection failed: {}", e)))?;
 
     info!("WebSocket connected");
+    Ok(ws_stream)
+}
 
-    let (mut write, mut read) = ws_stream.split();
+/// Run one established session.
+///
+/// Returns `Ok` only when the session was ended on purpose (the caller asked
+/// to close, or dropped its handles). Every other end - server close, stream
+/// end, I/O error, missed pongs - is an `Err` so the caller reconnects.
+async fn run_session<W, R, E>(
+    config: &WsConfig,
+    mut write: W,
+    mut read: R,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Message>,
+    msg_tx: &mpsc::UnboundedSender<WsMessage>,
+) -> Result<(), ExchangeError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: std::fmt::Display,
+    R: Stream<Item = Result<Message, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let lost = |why: String| {
+        Err(ExchangeError::Other(format!(
+            "WebSocket connection lost: {why}"
+        )))
+    };
 
     // Heartbeat interval
     let mut heartbeat = interval(config.heartbeat_interval);
-    let mut last_pong = Instant::now();
+    // Any inbound frame proves the peer is alive, not only pongs.
+    let mut last_seen = Instant::now();
 
     loop {
         tokio::select! {
             // Incoming message from server
             msg = read.next() => {
+                if matches!(msg, Some(Ok(_))) {
+                    last_seen = Instant::now();
+                }
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         trace!("Received text: {}", text);
                         if msg_tx.send(WsMessage::Text(text)).is_err() {
                             warn!("Message receiver dropped, closing connection");
-                            break;
+                            return Ok(());
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
                         trace!("Received binary: {} bytes", data.len());
                         if msg_tx.send(WsMessage::Binary(data)).is_err() {
                             warn!("Message receiver dropped, closing connection");
-                            break;
+                            return Ok(());
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
                         trace!("Received ping");
                         if msg_tx.send(WsMessage::Ping(data.clone())).is_err() {
                             warn!("Message receiver dropped, closing connection");
-                            break;
+                            return Ok(());
                         }
                         // Respond with pong
                         if let Err(e) = write.send(Message::Pong(data)).await {
-                            error!("Failed to send pong: {}", e);
-                            break;
+                            return lost(format!("failed to send pong: {e}"));
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {
                         trace!("Received pong");
-                        last_pong = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) => {
                         info!("Server closed connection");
                         let _ = msg_tx.send(WsMessage::Close);
-                        break;
+                        return lost("server closed the connection".into());
                     }
-                    Some(Err(e)) => {
-                        error!("WebSocket error: {}", e);
-                        break;
-                    }
-                    None => {
-                        warn!("WebSocket stream ended");
-                        break;
-                    }
+                    Some(Err(e)) => return lost(e.to_string()),
+                    None => return lost("stream ended".into()),
                     _ => {}
                 }
             }
@@ -275,14 +411,17 @@ async fn connect_and_run(
                 match cmd {
                     Some(msg) => {
                         trace!("Sending message: {:?}", msg);
+                        let closing = matches!(msg, Message::Close(_));
                         if let Err(e) = write.send(msg).await {
-                            error!("Failed to send message: {}", e);
-                            break;
+                            return lost(format!("failed to send message: {e}"));
+                        }
+                        if closing {
+                            return Ok(());
                         }
                     }
                     None => {
                         info!("Command channel closed");
-                        break;
+                        return Ok(());
                     }
                 }
             }
@@ -291,22 +430,17 @@ async fn connect_and_run(
             _ = heartbeat.tick() => {
                 trace!("Sending heartbeat ping");
                 if let Err(e) = write.send(Message::Ping(vec![])).await {
-                    error!("Failed to send heartbeat: {}", e);
-                    break;
+                    return lost(format!("failed to send heartbeat: {e}"));
                 }
 
-                // Check if we've received a pong recently
-                let elapsed = last_pong.elapsed();
+                // Check if we've heard from the peer recently
+                let elapsed = last_seen.elapsed();
                 if elapsed > config.heartbeat_interval * 3 {
-                    warn!("No pong received for {:?}, connection may be dead", elapsed);
-                    break;
+                    return lost(format!("nothing received for {elapsed:?}"));
                 }
             }
         }
     }
-
-    info!("WebSocket connection closed");
-    Ok(())
 }
 
 #[cfg(test)]
@@ -345,6 +479,7 @@ mod tests {
             max_delay: Duration::from_secs(30),
             multiplier: 1.5,
             max_attempts: Some(5),
+            stable_after: Duration::from_secs(30),
         };
         assert_eq!(config.initial_delay, Duration::from_millis(500));
         assert_eq!(config.max_attempts, Some(5));
@@ -357,6 +492,7 @@ mod tests {
             max_delay: Duration::from_secs(60),
             multiplier: 0.0,
             max_attempts: None,
+            stable_after: Duration::from_secs(30),
         };
         // Should not panic, multiplier can be any value
         assert_eq!(config.multiplier, 0.0);
@@ -389,17 +525,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_ws_config_invalid_url() {
-        // Non-wss:// URL should fail in connect_and_run
+        // Non-wss:// URL should fail in connect
         let config = WsConfig {
             url: "ws://example.com".to_string(), // Not wss://
             heartbeat_interval: Duration::from_secs(30),
             reconnect_config: ReconnectConfig::default(),
         };
 
-        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
-        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-
-        let result = connect_and_run(&config, &mut cmd_rx, &msg_tx).await;
+        let result = connect(&config).await;
         assert!(result.is_err(), "Should reject non-wss:// URLs");
         if let Err(ExchangeError::Other(msg)) = result {
             assert!(msg.contains("wss://") || msg.contains("TLS"));
@@ -414,10 +547,7 @@ mod tests {
             reconnect_config: ReconnectConfig::default(),
         };
 
-        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
-        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-
-        let result = connect_and_run(&config, &mut cmd_rx, &msg_tx).await;
+        let result = connect(&config).await;
         assert!(result.is_err(), "Should reject empty URL");
     }
 
@@ -439,6 +569,7 @@ mod tests {
             max_delay: Duration::from_secs(5), // Less than initial
             multiplier: 2.0,
             max_attempts: None,
+            stable_after: Duration::from_secs(30),
         };
         // Should not panic, clamping will handle it
         assert!(config.max_delay < config.initial_delay);
@@ -456,6 +587,7 @@ mod tests {
                 max_delay: Duration::from_secs(1),
                 multiplier: 1.0,
                 max_attempts: Some(0), // Don't retry
+                stable_after: Duration::from_secs(30),
             },
         };
 
@@ -463,5 +595,284 @@ mod tests {
         let result = WebSocketClient::connect(config).await;
         // Will fail to connect, but should not panic
         assert!(result.is_ok() || result.is_err());
+    }
+
+    type Frames = Vec<Result<Message, std::io::Error>>;
+
+    fn cfg(heartbeat: Duration) -> WsConfig {
+        WsConfig {
+            url: "wss://example.com".to_string(),
+            heartbeat_interval: heartbeat,
+            reconnect_config: ReconnectConfig::default(),
+        }
+    }
+
+    /// Run a session over `frames` followed by silence-or-end.
+    async fn session(
+        frames: Frames,
+        end_with_silence: bool,
+        heartbeat: Duration,
+        cmds: Vec<Message>,
+    ) -> (Result<(), ExchangeError>, Vec<WsMessage>) {
+        let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        for c in cmds {
+            cmd_tx.send(c).unwrap();
+        }
+        let write = futures_util::sink::drain::<Message>();
+        let iter = futures_util::stream::iter(frames);
+        let result = if end_with_silence {
+            let read = iter.chain(futures_util::stream::pending());
+            run_session(&cfg(heartbeat), write, read, &mut cmd_rx, &msg_tx).await
+        } else {
+            run_session(&cfg(heartbeat), write, iter, &mut cmd_rx, &msg_tx).await
+        };
+        drop(msg_tx);
+        let mut seen = vec![];
+        while let Some(m) = msg_rx.recv().await {
+            seen.push(m);
+        }
+        drop(cmd_tx);
+        (result, seen)
+    }
+
+    #[tokio::test]
+    async fn session_stream_end_is_an_error_so_the_caller_reconnects() {
+        let frames = vec![Ok(Message::Text("hi".into()))];
+        let (r, seen) = session(frames, false, Duration::from_secs(30), vec![]).await;
+        assert!(r.is_err());
+        assert!(matches!(seen.as_slice(), [WsMessage::Text(t)] if t == "hi"));
+    }
+
+    #[tokio::test]
+    async fn session_server_close_is_an_error_and_is_forwarded() {
+        let frames = vec![Ok(Message::Close(None))];
+        let (r, seen) = session(frames, true, Duration::from_secs(30), vec![]).await;
+        assert!(r.is_err());
+        assert!(matches!(seen.as_slice(), [WsMessage::Close]));
+    }
+
+    #[tokio::test]
+    async fn session_read_error_is_an_error() {
+        let frames = vec![Err(std::io::Error::other("boom"))];
+        let (r, _) = session(frames, true, Duration::from_secs(30), vec![]).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_goes_stale_without_pongs_and_errors() {
+        // No traffic at all: only the heartbeat timer can notice.
+        let (r, _) = session(vec![], true, Duration::from_millis(10), vec![]).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn any_inbound_frame_counts_as_liveness() {
+        // The venue streams data but never answers pings: the session must
+        // survive well past three heartbeats and only end when the stream does.
+        let heartbeat = Duration::from_millis(30);
+        let chatter = futures_util::stream::unfold(0u32, |n| async move {
+            if n == 30 {
+                return None;
+            }
+            sleep(Duration::from_millis(10)).await;
+            Some((Ok::<_, std::io::Error>(Message::Text("tick".into())), n + 1))
+        });
+        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let r = run_session(
+            &cfg(heartbeat),
+            futures_util::sink::drain::<Message>(),
+            Box::pin(chatter),
+            &mut cmd_rx,
+            &msg_tx,
+        )
+        .await;
+        let why = r.unwrap_err().to_string();
+        assert!(why.contains("stream ended"), "torn down early: {why}");
+    }
+
+    #[tokio::test]
+    async fn session_client_close_is_a_clean_end() {
+        let (r, _) = session(
+            vec![],
+            true,
+            Duration::from_secs(30),
+            vec![Message::Close(None)],
+        )
+        .await;
+        assert!(r.is_ok());
+    }
+
+    #[tokio::test]
+    async fn session_receiver_dropped_is_a_clean_end() {
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        drop(msg_rx);
+        let read =
+            futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Message::Text("x".into()))]);
+        let r = run_session(
+            &cfg(Duration::from_secs(30)),
+            futures_util::sink::drain::<Message>(),
+            read,
+            &mut cmd_rx,
+            &msg_tx,
+        )
+        .await;
+        assert!(r.is_ok());
+    }
+
+    // ------------------------------------------------------------------
+    // Scripted connections: the connector hands out one fake session per call.
+    // ------------------------------------------------------------------
+
+    /// Sink that records every message written to it.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<Message>>>);
+
+    impl Recorder {
+        fn texts(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl Sink<Message> for Recorder {
+        type Error = std::convert::Infallible;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, m: Message) -> Result<(), Self::Error> {
+            self.0.lock().unwrap().push(m);
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    type FakeRead = std::pin::Pin<Box<dyn Stream<Item = Result<Message, std::io::Error>> + Send>>;
+
+    fn fast_config() -> WsConfig {
+        WsConfig {
+            url: "wss://example.com".into(),
+            heartbeat_interval: Duration::from_secs(3600),
+            reconnect_config: ReconnectConfig {
+                initial_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+                multiplier: 1.0,
+                max_attempts: None,
+                stable_after: Duration::from_secs(3600),
+            },
+        }
+    }
+
+    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if ok() {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn subscriptions_are_replayed_on_every_reconnect() {
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let first = Recorder::default();
+        let second = Recorder::default();
+        let mut sessions: Vec<(Recorder, FakeRead)> = vec![
+            (
+                first.clone(),
+                Box::pin(futures_util::stream::once(async move {
+                    let _ = drop_rx.await;
+                    Err(std::io::Error::other("dropped"))
+                })),
+            ),
+            (second.clone(), Box::pin(futures_util::stream::pending())),
+        ];
+        sessions.reverse();
+        let sessions = Arc::new(Mutex::new(sessions));
+        let (client, _rx) = WebSocketClient::spawn_with(fast_config(), move || {
+            let next = sessions.lock().unwrap().pop();
+            async move { next.ok_or_else(|| ExchangeError::Other("no more sessions".into())) }
+        });
+
+        client.subscribe_text("sub-a").await.unwrap();
+        client.subscribe_text("sub-b").await.unwrap();
+        eventually("first session subscriptions", || first.texts().len() == 2).await;
+        drop_tx.send(()).unwrap();
+        eventually("second session subscriptions", || second.texts().len() == 2).await;
+
+        assert_eq!(first.texts(), ["sub-a", "sub-b"]);
+        assert_eq!(second.texts(), ["sub-a", "sub-b"]);
+    }
+
+    /// Connector that counts calls and hands out sessions made by `make`.
+    fn counting_open(
+        calls: Arc<std::sync::atomic::AtomicU32>,
+        make: fn() -> FakeRead,
+    ) -> impl FnMut() -> std::future::Ready<Result<(Recorder, FakeRead), ExchangeError>> + Send + 'static
+    {
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok((Recorder::default(), make())))
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_and_close_loop_exhausts_max_attempts() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut config = fast_config();
+        config.reconnect_config.max_attempts = Some(3);
+        config.reconnect_config.stable_after = Duration::from_secs(3600);
+        let (_client, _rx) = WebSocketClient::spawn_with(
+            config,
+            counting_open(calls.clone(), || Box::pin(futures_util::stream::empty())),
+        );
+        // Initial connect plus three retries, then the task gives up.
+        eventually("retries to run out", || calls.load(Ordering::SeqCst) >= 4).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "kept reconnecting forever");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_stays_up_resets_the_attempt_count() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut config = fast_config();
+        config.reconnect_config.max_attempts = Some(1);
+        config.reconnect_config.stable_after = Duration::from_millis(5);
+        let (_client, _rx) = WebSocketClient::spawn_with(
+            config,
+            counting_open(calls.clone(), || {
+                Box::pin(futures_util::stream::once(async {
+                    sleep(Duration::from_millis(30)).await;
+                    Err(std::io::Error::other("closed"))
+                }))
+            }),
+        );
+        eventually("several reconnects", || calls.load(Ordering::SeqCst) >= 4).await;
     }
 }
