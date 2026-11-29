@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
+import sqlite3
 from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, quote, unquote, urlparse, urlsplit, urlunsplit
@@ -47,17 +49,65 @@ def _has_existing_file_store(local_dir: Path) -> bool:
     return False
 
 
+def _count_legacy_entities(source_dir: Path) -> tuple[int, int]:
+    experiments = 0
+    runs = 0
+    for child in source_dir.iterdir():
+        if not child.is_dir() or child.name in {".trash", "models", "artifacts"}:
+            continue
+        if not (child / "meta.yaml").is_file():
+            continue
+        if child.name != "0":
+            experiments += 1
+        runs += sum(
+            1
+            for sub in child.iterdir()
+            if sub.is_dir()
+            and sub.name not in {"tags", "datasets", "traces", "models"}
+            and (sub / "meta.yaml").is_file()
+        )
+    return experiments, runs
+
+
+def _sqlite_missing_legacy_data(source_dir: Path, db_path: Path) -> bool:
+    legacy_exps, legacy_runs = _count_legacy_entities(source_dir)
+    try:
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            db_runs = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            db_exps = conn.execute(
+                "SELECT COUNT(*) FROM experiments WHERE experiment_id != 0"
+            ).fetchone()[0]
+    except sqlite3.Error:
+        return True
+    return (legacy_runs > 0 and db_runs < legacy_runs) or (
+        legacy_exps > 0 and db_exps < legacy_exps
+    )
+
+
+def _needs_file_store_migration(source_dir: Path, db_path: Path) -> bool:
+    if not _has_existing_file_store(source_dir):
+        return False
+    staging_db = db_path.with_name(f"{db_path.name}.migrating")
+    if not db_path.is_file() or staging_db.exists():
+        return True
+    return _sqlite_missing_legacy_data(source_dir, db_path)
+
+
 def _build_migration_command(source_dir: Path, db_path: Path) -> str:
-    return shlex.join(
+    staging_db = db_path.with_name(f"{db_path.name}.migrating")
+    clean_cmd = shlex.join(["rm", "-f", str(staging_db)])
+    migrate_cmd = shlex.join(
         [
             "mlflow",
             "migrate-filestore",
             "--source",
             str(source_dir),
             "--target",
-            f"sqlite:///{db_path.as_posix()}",
+            f"sqlite:///{staging_db.as_posix()}",
         ]
     )
+    promote_cmd = shlex.join(["mv", "-f", str(staging_db), str(db_path)])
+    return f"{clean_cmd} && {migrate_cmd} && {promote_cmd}"
 
 
 def _handle_existing_file_store(source_dir: Path, db_path: Path) -> tuple[str, str | None]:
@@ -99,7 +149,7 @@ def _normalize_sqlite_uri(tracking_uri: str) -> tuple[str, str | None]:
 def _normalize_default_tracking_uri() -> tuple[str, str | None]:
     default_db = Path("mlflow.db").resolve()
     legacy_dir = Path("mlruns").resolve()
-    if not default_db.exists() and _has_existing_file_store(legacy_dir):
+    if _needs_file_store_migration(legacy_dir, default_db):
         return _handle_existing_file_store(legacy_dir, default_db)
     return (
         f"sqlite:///{quote(default_db.as_posix(), safe='/:')}",
@@ -127,7 +177,7 @@ def _normalize_tracking_uri(tracking_uri: str | None) -> tuple[str, str | None]:
         return tracking_uri, None
 
     db_path = local_dir / "mlflow.db"
-    if not db_path.exists() and _has_existing_file_store(local_dir):
+    if _needs_file_store_migration(local_dir, db_path):
         return _handle_existing_file_store(local_dir, db_path)
 
     local_dir.mkdir(parents=True, exist_ok=True)
