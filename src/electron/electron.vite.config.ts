@@ -15,7 +15,7 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()],
     build: {
       rollupOptions: {
-        input: resolve(__dirname, 'main/preload.ts')
+        input: { index: resolve(__dirname, 'main/preload.ts') }
       }
     }
   },
