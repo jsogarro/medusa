@@ -466,24 +466,19 @@ class TestModelRegistry:
         assert "s3cr3t_pw" not in message
 
     @staticmethod
-    def _extract_migration_command(exc_message: str) -> str:
-        return exc_message.split("Migrate it with: ", 1)[1].split(" or set ", 1)[0]
+    def _migrate_filestore_manually(source_dir: Path, db_path: Path) -> None:
+        from urllib.parse import quote
+
+        from mlflow.store.fs2db import migrate
+
+        target_uri = f"sqlite:///{quote(db_path.resolve().as_posix(), safe='/:')}"
+        migrate(source_dir, target_uri, progress=False)
 
     @staticmethod
-    def _run_shell_migration(cmd_str: str) -> object:
-        import os
-        import subprocess
-        import sys
-
-        env = {k: v for k, v in os.environ.items() if k != "MLFLOW_ALLOW_FILE_STORE"}
-        env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
-        return subprocess.run(
-            ["/bin/sh", "-c", cmd_str],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
+    def _assert_no_unsafe_shell_migration_command(message: str) -> None:
+        assert "rm -f" not in message
+        assert "mv -f" not in message
+        assert "&&" not in message
 
     def test_default_init_stops_on_legacy_cwd_mlruns_and_migrates_cleanly(
         self,
@@ -505,11 +500,10 @@ class TestModelRegistry:
         with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
             ModelRegistry(experiment_name="default_legacy_exp")
 
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
         assert not (tmp_path / "mlflow.db").exists()
 
-        cmd_str = self._extract_migration_command(str(exc_info.value))
-        result = self._run_shell_migration(cmd_str)
-        assert result.returncode == 0, result.stderr
+        self._migrate_filestore_manually(legacy_dir, tmp_path / "mlflow.db")
 
         migrated = ModelRegistry(experiment_name="default_legacy_exp")
         runs = migrated.compare_runs(metric="sharpe")
@@ -541,7 +535,7 @@ class TestModelRegistry:
         assert runs.iloc[0]["params.gamma"] == "0.75"
         assert runs.iloc[0]["metrics.sharpe"] == 2.1
 
-    def test_migration_command_for_space_path_runs_real_mlflow_cli(
+    def test_explicit_space_path_fails_closed_and_opens_after_manual_migration(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -560,16 +554,11 @@ class TestModelRegistry:
         with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
             ModelRegistry(experiment_name="space_legacy_exp", tracking_uri=str(legacy_dir))
 
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
         assert not (legacy_dir / "mlflow.db").exists()
 
-        cmd_str = self._extract_migration_command(str(exc_info.value))
-        assert "mlflow.db.migrating" in cmd_str
-        assert "&& mv " in cmd_str
-
-        result = self._run_shell_migration(cmd_str)
-        assert result.returncode == 0, result.stderr
+        self._migrate_filestore_manually(legacy_dir, legacy_dir / "mlflow.db")
         assert (legacy_dir / "mlflow.db").exists()
-        assert not (legacy_dir / "mlflow.db.migrating").exists()
 
         migrated = ModelRegistry(experiment_name="space_legacy_exp", tracking_uri=str(legacy_dir))
         runs = migrated.compare_runs(metric="sharpe")
@@ -578,7 +567,7 @@ class TestModelRegistry:
         assert runs.iloc[0]["metrics.sharpe"] == 2.4
 
     @pytest.mark.parametrize("use_default", [True, False])
-    def test_failed_staged_migration_preserves_fail_closed_guard(
+    def test_corrupt_legacy_run_fails_closed_until_fixed_and_migrated(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -603,6 +592,8 @@ class TestModelRegistry:
         run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(run.info.run_id, "sharpe", 1.5)
 
+        self._migrate_filestore_manually(legacy_dir, final_db)
+
         bad_run = legacy_dir / exp_id / "corrupt_run"
         bad_run.mkdir()
         (bad_run / "meta.yaml").write_text(":::[broken yaml", encoding="utf-8")
@@ -610,18 +601,9 @@ class TestModelRegistry:
         monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
         with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
             ModelRegistry(experiment_name="broken_migration_exp", tracking_uri=tracking_uri)
-
-        cmd_str = self._extract_migration_command(str(exc_info.value))
-        failed = self._run_shell_migration(cmd_str)
-        assert failed.returncode != 0
-        assert not final_db.exists()
-
-        with pytest.raises(ValueError, match="mlflow migrate-filestore"):
-            ModelRegistry(experiment_name="broken_migration_exp", tracking_uri=tracking_uri)
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
 
         shutil.rmtree(bad_run)
-        retried = self._run_shell_migration(cmd_str)
-        assert retried.returncode == 0, retried.stderr
 
         migrated = ModelRegistry(experiment_name="broken_migration_exp", tracking_uri=tracking_uri)
         runs = migrated.compare_runs(metric="sharpe")
@@ -662,8 +644,9 @@ class TestModelRegistry:
         assert final_db.exists()
 
         monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
-        with pytest.raises(ValueError, match="mlflow migrate-filestore"):
+        with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
             ModelRegistry(experiment_name="schema_only_exp", tracking_uri=tracking_uri)
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
         registry = ModelRegistry(experiment_name="schema_only_exp", tracking_uri=tracking_uri)
@@ -671,6 +654,413 @@ class TestModelRegistry:
         assert len(runs) == 1
         assert runs.iloc[0]["params.alpha"] == "0.5"
         assert runs.iloc[0]["metrics.sharpe"] == 1.8
+
+    @pytest.mark.parametrize("use_default", [True, False])
+    def test_stale_staging_with_sqlite_only_run_fails_closed_without_overwrite(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        use_default: bool,
+        mock_model: dict,
+    ) -> None:
+        if use_default:
+            monkeypatch.chdir(tmp_path)
+            legacy_dir = tmp_path / "mlruns"
+            final_db = tmp_path / "mlflow.db"
+            tracking_uri: str | None = None
+        else:
+            legacy_dir = tmp_path / "explicit_stale"
+            final_db = legacy_dir / "mlflow.db"
+            tracking_uri = str(legacy_dir)
+
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("stale_staging_exp")
+        legacy_run = legacy_client.create_run(exp_id)
+        legacy_client.log_metric(legacy_run.info.run_id, "sharpe", 1.2)
+
+        self._migrate_filestore_manually(legacy_dir, final_db)
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        migrated = ModelRegistry(experiment_name="stale_staging_exp", tracking_uri=tracking_uri)
+        sqlite_only_run_id = migrated.log_training_run(
+            model=mock_model,
+            params={"source": "sqlite_only"},
+            metrics={"sharpe": 2.9},
+        )
+
+        staging_db = final_db.with_name(f"{final_db.name}.migrating")
+        staging_db.write_bytes(b"stale-staging-artifact")
+
+        with pytest.raises(ValueError, match="migrating") as exc_info:
+            ModelRegistry(experiment_name="stale_staging_exp", tracking_uri=tracking_uri)
+
+        msg = str(exc_info.value)
+        self._assert_no_unsafe_shell_migration_command(msg)
+        assert "overwrite" in msg.lower()
+        assert staging_db.read_bytes() == b"stale-staging-artifact"
+
+        client = mlflow.tracking.MlflowClient(tracking_uri=migrated.tracking_uri)
+        preserved = client.get_run(sqlite_only_run_id)
+        assert preserved.data.params["source"] == "sqlite_only"
+        assert preserved.data.metrics["sharpe"] == 2.9
+        assert client.get_run(legacy_run.info.run_id).data.metrics["sharpe"] == 1.2
+
+    def test_stale_staging_without_legacy_dir_still_fails_closed(
+        self,
+        tmp_path: Path,
+        mock_model: dict,
+    ) -> None:
+        store_dir = tmp_path / "sqlite_only_store"
+        reg = ModelRegistry(experiment_name="sqlite_only_exp", tracking_uri=str(store_dir))
+        run_id = reg.log_training_run(
+            model=mock_model,
+            params={"only": "sqlite"},
+            metrics={"sharpe": 3.1},
+        )
+
+        staging_db = store_dir / "mlflow.db.migrating"
+        staging_db.write_bytes(b"leftover")
+
+        with pytest.raises(ValueError, match="migrating") as exc_info:
+            ModelRegistry(experiment_name="sqlite_only_exp", tracking_uri=str(store_dir))
+
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+        assert staging_db.read_bytes() == b"leftover"
+        client = mlflow.tracking.MlflowClient(tracking_uri=reg.tracking_uri)
+        assert client.get_run(run_id).data.metrics["sharpe"] == 3.1
+
+    @pytest.mark.parametrize("use_default", [True, False])
+    def test_substituted_run_uuid_with_equal_counts_fails_closed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        use_default: bool,
+    ) -> None:
+        import sqlite3
+
+        if use_default:
+            monkeypatch.chdir(tmp_path)
+            legacy_dir = tmp_path / "mlruns"
+            final_db = tmp_path / "mlflow.db"
+            tracking_uri: str | None = None
+        else:
+            legacy_dir = tmp_path / "equal_count_legacy"
+            final_db = legacy_dir / "mlflow.db"
+            tracking_uri = str(legacy_dir)
+
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("equal_count_exp")
+        legacy_run = legacy_client.create_run(exp_id)
+        legacy_client.log_metric(legacy_run.info.run_id, "sharpe", 1.6)
+
+        self._migrate_filestore_manually(legacy_dir, final_db)
+
+        substituted_uuid = "a" * 32
+        assert substituted_uuid != legacy_run.info.run_id
+        with sqlite3.connect(final_db) as conn:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute(
+                "UPDATE runs SET run_uuid = ? WHERE run_uuid = ?",
+                (substituted_uuid, legacy_run.info.run_id),
+            )
+            conn.execute(
+                "UPDATE metrics SET run_uuid = ? WHERE run_uuid = ?",
+                (substituted_uuid, legacy_run.info.run_id),
+            )
+            conn.execute(
+                "UPDATE latest_metrics SET run_uuid = ? WHERE run_uuid = ?",
+                (substituted_uuid, legacy_run.info.run_id),
+            )
+            conn.execute(
+                "UPDATE tags SET run_uuid = ? WHERE run_uuid = ?",
+                (substituted_uuid, legacy_run.info.run_id),
+            )
+            conn.commit()
+            assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
+            ModelRegistry(experiment_name="equal_count_exp", tracking_uri=tracking_uri)
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+
+        with sqlite3.connect(final_db) as conn:
+            db_uuids = {row[0] for row in conn.execute("SELECT run_uuid FROM runs").fetchall()}
+        assert db_uuids == {substituted_uuid}
+
+    @pytest.mark.parametrize("use_default", [True, False])
+    @pytest.mark.parametrize("with_run", [True, False])
+    def test_deleted_legacy_experiment_in_trash_fails_closed_until_migrated(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        use_default: bool,
+        with_run: bool,
+    ) -> None:
+        import sqlite3
+
+        if use_default:
+            monkeypatch.chdir(tmp_path)
+            legacy_dir = tmp_path / "mlruns"
+            final_db = tmp_path / "mlflow.db"
+            tracking_uri: str | None = None
+        else:
+            legacy_dir = tmp_path / "trash_legacy"
+            final_db = legacy_dir / "mlflow.db"
+            tracking_uri = str(legacy_dir)
+
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        active_exp_id = legacy_client.create_experiment("active_exp")
+        active_run = legacy_client.create_run(active_exp_id)
+        legacy_client.log_metric(active_run.info.run_id, "sharpe", 1.4)
+
+        deleted_exp_id = legacy_client.create_experiment("deleted_exp")
+        deleted_run_id: str | None = None
+        if with_run:
+            deleted_run = legacy_client.create_run(deleted_exp_id)
+            deleted_run_id = deleted_run.info.run_id
+            legacy_client.log_metric(deleted_run_id, "sharpe", 0.8)
+        legacy_client.delete_experiment(deleted_exp_id)
+
+        assert (legacy_dir / ".trash" / deleted_exp_id / "meta.yaml").is_file()
+
+        self._migrate_filestore_manually(legacy_dir, final_db)
+
+        # Remove the deleted experiment (and its run) from SQLite to simulate an incomplete DB
+        with sqlite3.connect(final_db) as conn:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            if deleted_run_id is not None:
+                conn.execute("DELETE FROM metrics WHERE run_uuid = ?", (deleted_run_id,))
+                conn.execute("DELETE FROM latest_metrics WHERE run_uuid = ?", (deleted_run_id,))
+                conn.execute("DELETE FROM tags WHERE run_uuid = ?", (deleted_run_id,))
+                conn.execute("DELETE FROM runs WHERE run_uuid = ?", (deleted_run_id,))
+            conn.execute("DELETE FROM experiments WHERE experiment_id = ?", (int(deleted_exp_id),))
+            conn.commit()
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
+            ModelRegistry(experiment_name="active_exp", tracking_uri=tracking_uri)
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+
+        # Now re-migrate cleanly into a fresh DB outside startup and verify both survive
+        final_db.unlink()
+        self._migrate_filestore_manually(legacy_dir, final_db)
+
+        migrated = ModelRegistry(experiment_name="active_exp", tracking_uri=tracking_uri)
+        runs = migrated.compare_runs(metric="sharpe")
+        assert len(runs) == 1
+        assert runs.iloc[0]["metrics.sharpe"] == 1.4
+
+        client = mlflow.tracking.MlflowClient(tracking_uri=migrated.tracking_uri)
+        deleted_exp = client.get_experiment(deleted_exp_id)
+        assert deleted_exp.lifecycle_stage == "deleted"
+        if deleted_run_id is not None:
+            assert client.get_run(deleted_run_id).data.metrics["sharpe"] == 0.8
+
+    def test_missing_legacy_registered_model_fails_closed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import sqlite3
+
+        legacy_dir = tmp_path / "models_legacy"
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("models_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_metric(run.info.run_id, "sharpe", 1.5)
+        legacy_client.create_registered_model("legacy_alpha_model")
+
+        final_db = legacy_dir / "mlflow.db"
+        self._migrate_filestore_manually(legacy_dir, final_db)
+
+        with sqlite3.connect(final_db) as conn:
+            conn.execute("DELETE FROM registered_models WHERE name = ?", ("legacy_alpha_model",))
+            conn.commit()
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="mlflow migrate-filestore"):
+            ModelRegistry(experiment_name="models_exp", tracking_uri=str(legacy_dir))
+
+    def test_concurrent_first_use_initializes_sqlite_cleanly(self, tmp_path: Path) -> None:
+        import fcntl
+        import subprocess
+        import sys
+        import time
+
+        store_dir = tmp_path / "concurrent_first_use"
+        store_dir.mkdir()
+        ready_dir = tmp_path / "ready"
+        ready_dir.mkdir()
+        go_file = tmp_path / "go"
+        lock_path = store_dir / ".mlflow.db.init.lock"
+
+        script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from medusa.models.registry import ModelRegistry\n"
+            f"Path({str(ready_dir)!r}, sys.argv[1]).write_text('ready')\n"
+            f"go = Path({str(go_file)!r})\n"
+            "while not go.exists():\n"
+            "    time.sleep(0.002)\n"
+            f"reg = ModelRegistry(experiment_name='shared_first_use', tracking_uri={str(store_dir)!r})\n"
+            "print(f'{time.monotonic():.6f} {reg.experiment_id}')\n"
+        )
+        worker_count = 3
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                procs = [
+                    subprocess.Popen(
+                        [sys.executable, "-c", script, str(idx)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    for idx in range(worker_count)
+                ]
+                deadline = time.monotonic() + 90.0
+                while len(list(ready_dir.iterdir())) < worker_count:
+                    assert time.monotonic() < deadline, "Concurrent worker setup timed out"
+                    time.sleep(0.02)
+                go_file.write_text("go")
+                time.sleep(0.25)
+                for proc in procs:
+                    assert proc.poll() is None, (
+                        "Child initialized SQLite without waiting for the cross-process init lock"
+                    )
+                released_at = time.monotonic()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+        exp_ids: list[str] = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=90)
+            assert proc.returncode == 0, f"Concurrent init failed:\n{err}"
+            finished_at_str, exp_id = out.strip().splitlines()[-1].split()
+            assert float(finished_at_str) >= released_at
+            exp_ids.append(exp_id)
+
+        assert len(set(exp_ids)) == 1
+        assert (store_dir / "mlflow.db").is_file()
+
+    def test_concurrent_startup_on_unmigrated_legacy_all_fail_closed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import concurrent.futures
+
+        legacy_dir = tmp_path / "concurrent_legacy"
+        legacy_dir.mkdir()
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        exp_id = legacy_client.create_experiment("concurrent_legacy_exp")
+        legacy_client.create_run(exp_id)
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+
+        def _attempt() -> str:
+            try:
+                ModelRegistry(experiment_name="concurrent_legacy_exp", tracking_uri=str(legacy_dir))
+            except ValueError as exc:
+                return str(exc)
+            raise AssertionError("Expected fail-closed ValueError")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            errors = [fut.result() for fut in [pool.submit(_attempt) for _ in range(4)]]
+
+        assert len(errors) == 4
+        for msg in errors:
+            assert "mlflow migrate-filestore" in msg
+            self._assert_no_unsafe_shell_migration_command(msg)
+        assert not (legacy_dir / "mlflow.db").exists()
+        assert not list(legacy_dir.glob("*.migrating*"))
+
+    def test_odd_path_with_question_mark_does_not_redirect_sqlite_uri(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_model: dict,
+    ) -> None:
+        odd_dir = tmp_path / "odd?dir"
+        odd_dir.mkdir()
+
+        # Raw local path with '?'
+        reg = ModelRegistry(experiment_name="odd_raw_exp", tracking_uri=str(odd_dir))
+        assert "%3F" in reg.tracking_uri
+        assert (odd_dir / "mlflow.db").is_file()
+        assert not (tmp_path / "odd").exists()
+        run_id = reg.log_training_run(model=mock_model, params={"k": "v"}, metrics={"sharpe": 2.2})
+        with mlflow.start_run(run_id=run_id):
+            reg.log_artifact_from_dict({"ok": True}, "odd.json")
+        assert len(reg.compare_runs(metric="sharpe")) == 1
+
+        # Percent-encoded file:// URI with '?'
+        reg_file_uri = ModelRegistry(experiment_name="odd_file_uri_exp", tracking_uri=odd_dir.as_uri())
+        assert reg_file_uri.tracking_uri == reg.tracking_uri
+        assert not (tmp_path / "odd").exists()
+
+        # Unencoded '?' in file:// URI must fail closed instead of silently truncating to 'odd'
+        with pytest.raises(ValueError, match="Query"):
+            ModelRegistry(
+                experiment_name="odd_unencoded_file_uri",
+                tracking_uri=f"file://{odd_dir.resolve().as_posix()}",
+            )
+        assert not (tmp_path / "odd").exists()
+
+        # Default CWD inside a directory containing '?'
+        cwd_odd = tmp_path / "cwd?odd"
+        cwd_odd.mkdir()
+        monkeypatch.chdir(cwd_odd)
+        reg_default = ModelRegistry(experiment_name="odd_cwd_exp")
+        assert "%3F" in reg_default.tracking_uri
+        assert (cwd_odd / "mlflow.db").is_file()
+        assert not (tmp_path / "cwd").exists()
+
+    def test_odd_path_legacy_store_fails_closed_and_preserves_runs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        odd_legacy = tmp_path / "legacy?dir"
+        odd_legacy.mkdir()
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=odd_legacy.as_uri())
+        exp_id = legacy_client.create_experiment("odd_legacy_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_metric(run.info.run_id, "sharpe", 2.7)
+
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        with pytest.raises(ValueError, match="mlflow migrate-filestore") as exc_info:
+            ModelRegistry(experiment_name="odd_legacy_exp", tracking_uri=str(odd_legacy))
+
+        msg = str(exc_info.value)
+        self._assert_no_unsafe_shell_migration_command(msg)
+        assert "sqlite:///" not in msg or "legacy?dir" not in msg
+        assert not (odd_legacy / "mlflow.db").exists()
+        assert not (tmp_path / "legacy").exists()
+
+        # Opt-in still reads legacy run cleanly
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        opt_in = ModelRegistry(experiment_name="odd_legacy_exp", tracking_uri=str(odd_legacy))
+        assert opt_in.compare_runs(metric="sharpe").iloc[0]["metrics.sharpe"] == 2.7
+
+        # Manual migration outside startup succeeds without redirecting DB
+        monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+        self._migrate_filestore_manually(odd_legacy, odd_legacy / "mlflow.db")
+        assert (odd_legacy / "mlflow.db").is_file()
+        assert not (tmp_path / "legacy").exists()
+
+        migrated = ModelRegistry(experiment_name="odd_legacy_exp", tracking_uri=str(odd_legacy))
+        assert migrated.compare_runs(metric="sharpe").iloc[0]["metrics.sharpe"] == 2.7
 
 
 def test_registry_import_error() -> None:

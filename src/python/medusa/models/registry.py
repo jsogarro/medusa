@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shlex
 import sqlite3
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, quote, unquote, urlparse, urlsplit, urlunsplit
 from urllib.request import url2pathname
 
 import pandas as pd
+import yaml  # type: ignore[import-untyped]
 from loguru import logger
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 try:
     import mlflow
@@ -24,6 +32,20 @@ try:
 except ImportError:
     HAS_MLFLOW = False
 
+_RESERVED_EXPERIMENT_SUBDIRS = frozenset({"tags", "datasets", "traces", "models", ".trash", "artifacts"})
+_INIT_THREAD_LOCKS_GUARD = threading.Lock()
+_INIT_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+@dataclass(frozen=True)
+class _LegacyIdentities:
+    experiment_ids: frozenset[int]
+    deleted_experiment_ids: frozenset[int]
+    default_experiment_name: str | None
+    runs: frozenset[tuple[str, int]]
+    registered_models: frozenset[str]
+    model_versions: frozenset[tuple[str, int]]
+
 
 def _redact_tracking_uri(uri: str) -> str:
     """Strip userinfo, query parameters, and fragments before logging a URI."""
@@ -34,11 +56,49 @@ def _redact_tracking_uri(uri: str) -> str:
     return urlunsplit((parsed.scheme, safe_netloc, parsed.path, "", ""))
 
 
+def _sqlite_uri_for_path(db_path: Path) -> str:
+    return f"sqlite:///{quote(db_path.as_posix(), safe='/:')}"
+
+
+def _local_sqlite_db_path(tracking_uri: str) -> Path | None:
+    if tracking_uri[:10].lower() != "sqlite:///":
+        return None
+    raw_path = tracking_uri[10:].split("?", 1)[0]
+    if not raw_path or raw_path == ":memory:":
+        return None
+    return Path(unquote(raw_path)).expanduser().resolve()
+
+
+def _find_stale_staging_files(db_path: Path) -> list[Path]:
+    parent = db_path.parent
+    if not parent.is_dir():
+        return []
+    prefix = f"{db_path.name}.migrating"
+    return sorted(entry for entry in parent.iterdir() if entry.name.startswith(prefix))
+
+
+def _raise_stale_staging_error(db_path: Path, staging_files: list[Path]) -> None:
+    staging_list = ", ".join(str(path) for path in staging_files)
+    raise ValueError(
+        f"Stale MLflow migration staging file detected ({staging_list}) alongside '{db_path}'. "
+        "Refusing to open or overwrite the SQLite database automatically. "
+        "Inspect and back up both files manually (do not overwrite an existing database that may "
+        "contain newer SQLite-only runs), remove stale staging files once verified, or run "
+        "`mlflow migrate-filestore` into a new empty SQLite target outside startup."
+    )
+
+
+def _ensure_no_stale_staging(db_path: Path) -> None:
+    staging_files = _find_stale_staging_files(db_path)
+    if staging_files:
+        _raise_stale_staging_error(db_path, staging_files)
+
+
 def _has_existing_file_store(local_dir: Path) -> bool:
     if not local_dir.is_dir():
         return False
     for child in local_dir.iterdir():
-        if not child.is_dir():
+        if not child.is_dir() or child.name == "artifacts":
             continue
         if (child / "meta.yaml").is_file():
             return True
@@ -49,75 +109,195 @@ def _has_existing_file_store(local_dir: Path) -> bool:
     return False
 
 
-def _count_legacy_entities(source_dir: Path) -> tuple[int, int]:
-    experiments = 0
-    runs = 0
+def _load_meta_yaml(path: Path) -> dict[str, Any] | None:
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _iter_legacy_experiment_dirs(source_dir: Path) -> Iterator[tuple[Path, bool]]:
     for child in source_dir.iterdir():
         if not child.is_dir() or child.name in {".trash", "models", "artifacts"}:
             continue
-        if not (child / "meta.yaml").is_file():
+        if (child / "meta.yaml").is_file():
+            yield child, False
+
+    trash_dir = source_dir / ".trash"
+    if trash_dir.is_dir():
+        for child in trash_dir.iterdir():
+            if child.is_dir() and (child / "meta.yaml").is_file():
+                yield child, True
+
+
+def _collect_legacy_models(
+    source_dir: Path,
+) -> tuple[frozenset[str], frozenset[tuple[str, int]]] | None:
+    models_dir = source_dir / "models"
+    if not models_dir.is_dir():
+        return frozenset(), frozenset()
+
+    registered_models: set[str] = set()
+    model_versions: set[tuple[str, int]] = set()
+    for model_dir in models_dir.iterdir():
+        if not model_dir.is_dir() or not (model_dir / "meta.yaml").is_file():
             continue
-        if child.name != "0":
-            experiments += 1
-        runs += sum(
-            1
-            for sub in child.iterdir()
-            if sub.is_dir()
-            and sub.name not in {"tags", "datasets", "traces", "models"}
-            and (sub / "meta.yaml").is_file()
-        )
-    return experiments, runs
+        model_meta = _load_meta_yaml(model_dir / "meta.yaml")
+        if model_meta is None:
+            return None
+        model_name = model_meta.get("name") or model_dir.name
+        if not isinstance(model_name, str) or not model_name:
+            return None
+        registered_models.add(model_name)
+
+        for ver_dir in model_dir.iterdir():
+            if (
+                not ver_dir.is_dir()
+                or not ver_dir.name.startswith("version-")
+                or not (ver_dir / "meta.yaml").is_file()
+            ):
+                continue
+            ver_meta = _load_meta_yaml(ver_dir / "meta.yaml")
+            if ver_meta is None:
+                return None
+            raw_ver = ver_meta.get("version", ver_dir.name.removeprefix("version-"))
+            try:
+                model_versions.add((model_name, int(raw_ver)))
+            except (TypeError, ValueError):
+                return None
+
+    return frozenset(registered_models), frozenset(model_versions)
+
+
+def _collect_legacy_identities(source_dir: Path) -> _LegacyIdentities | None:
+    experiment_ids: set[int] = set()
+    deleted_experiment_ids: set[int] = set()
+    default_experiment_name: str | None = None
+    runs: set[tuple[str, int]] = set()
+
+    for exp_dir, in_trash in _iter_legacy_experiment_dirs(source_dir):
+        exp_meta = _load_meta_yaml(exp_dir / "meta.yaml")
+        if exp_meta is None:
+            return None
+        try:
+            exp_id = int(str(exp_meta.get("experiment_id", exp_dir.name)))
+        except ValueError:
+            return None
+        experiment_ids.add(exp_id)
+        if in_trash or exp_meta.get("lifecycle_stage") == "deleted":
+            deleted_experiment_ids.add(exp_id)
+        if exp_id == 0 and isinstance(exp_meta.get("name"), str):
+            default_experiment_name = exp_meta["name"]
+
+        for sub in exp_dir.iterdir():
+            if (
+                not sub.is_dir()
+                or sub.name in _RESERVED_EXPERIMENT_SUBDIRS
+                or not (sub / "meta.yaml").is_file()
+            ):
+                continue
+            run_meta = _load_meta_yaml(sub / "meta.yaml")
+            if run_meta is None:
+                return None
+            run_uuid = run_meta.get("run_uuid") or run_meta.get("run_id")
+            if not isinstance(run_uuid, str) or not run_uuid:
+                return None
+            runs.add((run_uuid, exp_id))
+
+    models_result = _collect_legacy_models(source_dir)
+    if models_result is None:
+        return None
+    registered_models, model_versions = models_result
+
+    return _LegacyIdentities(
+        experiment_ids=frozenset(experiment_ids),
+        deleted_experiment_ids=frozenset(deleted_experiment_ids),
+        default_experiment_name=default_experiment_name,
+        runs=frozenset(runs),
+        registered_models=registered_models,
+        model_versions=model_versions,
+    )
 
 
 def _sqlite_missing_legacy_data(source_dir: Path, db_path: Path) -> bool:
-    legacy_exps, legacy_runs = _count_legacy_entities(source_dir)
-    try:
-        with contextlib.closing(sqlite3.connect(db_path)) as conn:
-            db_runs = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
-            db_exps = conn.execute(
-                "SELECT COUNT(*) FROM experiments WHERE experiment_id != 0"
-            ).fetchone()[0]
-    except sqlite3.Error:
+    identities = _collect_legacy_identities(source_dir)
+    if identities is None:
         return True
-    return (legacy_runs > 0 and db_runs < legacy_runs) or (
-        legacy_exps > 0 and db_exps < legacy_exps
-    )
+
+    ro_uri = f"file:{quote(db_path.as_posix(), safe='/:')}?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(ro_uri, uri=True)) as conn:
+            db_exps = {
+                int(row[0]): (row[1], row[2])
+                for row in conn.execute(
+                    "SELECT experiment_id, name, lifecycle_stage FROM experiments"
+                ).fetchall()
+            }
+            db_runs = {
+                (row[0], int(row[1]))
+                for row in conn.execute("SELECT run_uuid, experiment_id FROM runs").fetchall()
+            }
+            db_models = (
+                {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM registered_models").fetchall()
+                }
+                if identities.registered_models
+                else set()
+            )
+            db_versions = (
+                {
+                    (row[0], int(row[1]))
+                    for row in conn.execute("SELECT name, version FROM model_versions").fetchall()
+                }
+                if identities.model_versions
+                else set()
+            )
+    except (sqlite3.Error, TypeError, ValueError):
+        return True
+
+    if not identities.experiment_ids.issubset(db_exps):
+        return True
+    if any(db_exps[exp_id][1] != "deleted" for exp_id in identities.deleted_experiment_ids):
+        return True
+    if (
+        identities.default_experiment_name is not None
+        and db_exps[0][0] != identities.default_experiment_name
+    ):
+        return True
+    if not identities.runs.issubset(db_runs):
+        return True
+    if not identities.registered_models.issubset(db_models):
+        return True
+    return not identities.model_versions.issubset(db_versions)
 
 
 def _needs_file_store_migration(source_dir: Path, db_path: Path) -> bool:
     if not _has_existing_file_store(source_dir):
         return False
-    staging_db = db_path.with_name(f"{db_path.name}.migrating")
-    if not db_path.is_file() or staging_db.exists():
+    if not db_path.is_file() or _find_stale_staging_files(db_path):
         return True
     return _sqlite_missing_legacy_data(source_dir, db_path)
-
-
-def _build_migration_command(source_dir: Path, db_path: Path) -> str:
-    staging_db = db_path.with_name(f"{db_path.name}.migrating")
-    clean_cmd = shlex.join(["rm", "-f", str(staging_db)])
-    migrate_cmd = shlex.join(
-        [
-            "mlflow",
-            "migrate-filestore",
-            "--source",
-            str(source_dir),
-            "--target",
-            f"sqlite:///{staging_db.as_posix()}",
-        ]
-    )
-    promote_cmd = shlex.join(["mv", "-f", str(staging_db), str(db_path)])
-    return f"{clean_cmd} && {migrate_cmd} && {promote_cmd}"
 
 
 def _handle_existing_file_store(source_dir: Path, db_path: Path) -> tuple[str, str | None]:
     if os.environ.get("MLFLOW_ALLOW_FILE_STORE", "").lower() in {"true", "1"}:
         return source_dir.as_uri(), None
-    cmd = _build_migration_command(source_dir, db_path)
+    staging_files = _find_stale_staging_files(db_path)
+    if staging_files:
+        _raise_stale_staging_error(db_path, staging_files)
+    conflict_note = (
+        f" An existing SQLite database at '{db_path}' is missing one or more legacy entities; "
+        "do not overwrite it if it contains newer SQLite-only runs."
+        if db_path.is_file()
+        else ""
+    )
     raise ValueError(
-        f"Existing MLflow file store detected at '{source_dir}'. "
-        f"Migrate it with: {cmd} "
-        "or set MLFLOW_ALLOW_FILE_STORE=true to keep using the file store."
+        f"Existing MLflow file store detected at '{source_dir}'.{conflict_note} "
+        "Migrate it manually outside startup with `mlflow migrate-filestore` into a new empty "
+        "SQLite database before moving it into place, or set MLFLOW_ALLOW_FILE_STORE=true to "
+        "keep using the file store."
     )
 
 
@@ -133,16 +313,20 @@ def _resolve_file_uri_dir(parsed: ParseResult) -> Path:
                 f"Unsupported remote host '{parsed.netloc}' in file tracking URI; "
                 "use a local file:/// URI or a remote tracking server URI."
             )
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            "Query parameters and fragments are not supported in file tracking URIs; "
+            "percent-encode literal '?' or '#' characters or pass a local filesystem path."
+        )
     return Path(url2pathname(parsed.path)).expanduser().resolve()
 
 
 def _normalize_sqlite_uri(tracking_uri: str) -> tuple[str, str | None]:
-    if tracking_uri.startswith("sqlite:///"):
-        raw_path = tracking_uri.removeprefix("sqlite:///").split("?", 1)[0]
-        if raw_path and raw_path != ":memory:":
-            db_path = Path(unquote(raw_path)).expanduser().resolve()
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            return tracking_uri, (db_path.parent / "artifacts").as_uri()
+    db_path = _local_sqlite_db_path(tracking_uri)
+    if db_path is not None:
+        _ensure_no_stale_staging(db_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        return tracking_uri, (db_path.parent / "artifacts").as_uri()
     return tracking_uri, None
 
 
@@ -151,8 +335,9 @@ def _normalize_default_tracking_uri() -> tuple[str, str | None]:
     legacy_dir = Path("mlruns").resolve()
     if _needs_file_store_migration(legacy_dir, default_db):
         return _handle_existing_file_store(legacy_dir, default_db)
+    _ensure_no_stale_staging(default_db)
     return (
-        f"sqlite:///{quote(default_db.as_posix(), safe='/:')}",
+        _sqlite_uri_for_path(default_db),
         (default_db.parent / "artifacts").as_uri(),
     )
 
@@ -179,10 +364,39 @@ def _normalize_tracking_uri(tracking_uri: str | None) -> tuple[str, str | None]:
     db_path = local_dir / "mlflow.db"
     if _needs_file_store_migration(local_dir, db_path):
         return _handle_existing_file_store(local_dir, db_path)
+    _ensure_no_stale_staging(db_path)
 
     local_dir.mkdir(parents=True, exist_ok=True)
-    sqlite_uri = f"sqlite:///{quote(db_path.as_posix(), safe='/:')}"
-    return sqlite_uri, (local_dir / "artifacts").as_uri()
+    return _sqlite_uri_for_path(db_path), (local_dir / "artifacts").as_uri()
+
+
+def _get_thread_lock(db_path: Path) -> threading.Lock:
+    with _INIT_THREAD_LOCKS_GUARD:
+        lock = _INIT_THREAD_LOCKS.get(db_path)
+        if lock is None:
+            lock = threading.Lock()
+            _INIT_THREAD_LOCKS[db_path] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _sqlite_init_lock(db_path: Path | None) -> Iterator[None]:
+    if db_path is None:
+        yield
+        return
+    thread_lock = _get_thread_lock(db_path)
+    lock_path = db_path.with_name(f".{db_path.name}.init.lock")
+    with thread_lock:
+        if fcntl is None:
+            yield
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 class ModelRegistry:
@@ -218,14 +432,14 @@ class ModelRegistry:
         self.experiment_name = experiment_name
         self.tracking_uri = resolved_uri
 
-        mlflow.set_tracking_uri(resolved_uri)
-        self.client = MlflowClient(tracking_uri=resolved_uri)
-        self.experiment, self.experiment_id = self._ensure_experiment(
-            experiment_name,
-            artifact_location,
-        )
-
-        mlflow.set_experiment(experiment_name)
+        with _sqlite_init_lock(_local_sqlite_db_path(resolved_uri)):
+            mlflow.set_tracking_uri(resolved_uri)
+            self.client = MlflowClient(tracking_uri=resolved_uri)
+            self.experiment, self.experiment_id = self._ensure_experiment(
+                experiment_name,
+                artifact_location,
+            )
+            mlflow.set_experiment(experiment_name)
 
         logger.info(
             f"MLflow registry initialized: experiment={experiment_name}, "
