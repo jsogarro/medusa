@@ -26,7 +26,7 @@ ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_.`])(\.?[A-Za-z_][A-Za-z0-9_.]*)\s*(::?)
 QSQL_SELECT_RE = re.compile(r"\b(?:select|exec|update)\b")
 QSQL_FROM_RE = re.compile(r"\bfrom\b")
 TABLE_LITERAL_RE = re.compile(r"^\(\s*\[")
-IF_BLOCK_RE = re.compile(r"(?<![A-Za-z0-9_.`])if\s*$")
+SEQUENTIAL_BLOCK_KEYWORDS = frozenset({"if", "do", "while"})
 
 OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 CLOSERS = frozenset(")]}")
@@ -449,6 +449,19 @@ def _build_file_scope_index(orig_lines: list[str], masked: str) -> _FileScopeInd
     )
 
 
+def _is_sequential_block_open(masked: str, open_pos: int) -> bool:
+    """Return True if masked[open_pos] opens an if/do/while sequential block."""
+    if masked[open_pos] != "[":
+        return False
+    end = open_pos
+    while end > 0 and masked[end - 1] in " \t":
+        end -= 1
+    start = end
+    while start > 0 and (masked[start - 1].isalnum() or masked[start - 1] in "_.`"):
+        start -= 1
+    return masked[start:end] in SEQUENTIAL_BLOCK_KEYWORDS
+
+
 def _sequential_container(
     masked: str,
     first_pos: int,
@@ -460,11 +473,10 @@ def _sequential_container(
     best = scope if scope is not None else (-1, len(masked))
     for g_start, g_end in group_spans:
         if (
-            masked[g_start] == "["
-            and g_start < first_pos
+            g_start < first_pos
             and second_pos < g_end
             and (scope is None or (g_start > scope[0] and g_end < scope[1]))
-            and IF_BLOCK_RE.search(masked[max(0, g_start - 8) : g_start])
+            and _is_sequential_block_open(masked, g_start)
             and (g_end - g_start) < (best[1] - best[0])
         ):
             best = (g_start, g_end)

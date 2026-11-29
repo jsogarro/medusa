@@ -121,3 +121,60 @@ sameExprListRebind:{[cb]
   cb:{[a;b] a + b};
   (@[cb; (1; 2); {0}]; cb:sum)
  };
+
+/ 8. Sequential control bodies (if/do/while) keep binary diagnostic while same-expression RHS rebinds stay clean.
+ifSeqBodyRebind:{[cb]
+  cb:{[a;b] a + b};
+  r:-1;
+  if[1b; r:@[cb; (1; 2); {0}]; cb:sum];
+  r
+ };
+doSeqBodyRebind:{[cb]
+  cb:{[a;b] a + b};
+  r:-1;
+  do[1; r:@[cb; (1; 2); {0}]; cb:sum];
+  r
+ };
+doSpacedSeqBodyRebind:{[cb]
+  cb:{[a;b] a + b};
+  r:-1;
+  do [1; r:@[cb; (1; 2); {0}]; cb:sum];
+  r
+ };
+doSameExprRebind:{[cb]
+  cb:{[a;b] a + b};
+  r:-1;
+  do[1; r:@[cb; (1; 2); {0}] + count enlist (cb:sum)];
+  r
+ };
+doSameExprListRebind:{[cb]
+  cb:{[a;b] a + b};
+  r:();
+  do[1; r:(@[cb; (1; 2); {0}]; cb:sum)];
+  r
+ };
+whileSeqBodyRebind:{[cb]
+  cb:{[a;b] a + b};
+  flag:1b;
+  r:-1;
+  while[flag; r:@[cb; (1; 2); {0}]; cb:sum; flag:0b];
+  r
+ };
+whileSameExprRebind:{[cb]
+  cb:{[a;b] a + b};
+  flag:1b;
+  r:-1;
+  while[flag; r:@[cb; (1; 2); {0}] + count enlist (cb:sum); flag:0b];
+  r
+ };
+awhile:{[a;b;c] b};
+nonLoopIdentCallRebind:{[cb]
+  cb:{[a;b] a + b};
+  awhile   [1; @[cb; (1; 2); {0}]; cb:sum]
+ };
+gLoopBin:{[a;b] a + b};
+gLoopRes:-1;
+do[1; gLoopRes:@[gLoopBin; (1; 2); {0}]; gLoopBin:sum];
+gLoopSame:{[a;b] a + b};
+gLoopSameRes:-1;
+do[1; gLoopSameRes:@[gLoopSame; (1; 2); {0}] + count enlist (gLoopSame:sum)];
