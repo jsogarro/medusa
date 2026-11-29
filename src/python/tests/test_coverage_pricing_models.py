@@ -793,8 +793,9 @@ class TestModelRegistry:
         tracking_uri = str(tmp_path / "mlruns")
         registry = ModelRegistry(experiment_name="test_exp", tracking_uri=tracking_uri)
 
+        expected_uri = f"sqlite:///{(tmp_path / 'mlruns' / 'mlflow.db').resolve().as_posix()}"
         assert registry.experiment_name == "test_exp"
-        assert registry.tracking_uri == tracking_uri
+        assert registry.tracking_uri == expected_uri
         assert registry.experiment_id is not None
 
     def test_log_training_run(self, tmp_path) -> None:

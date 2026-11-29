@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pandas as pd
@@ -41,8 +42,9 @@ class TestModelRegistry:
             tracking_uri=temp_mlruns,
         )
 
+        expected_uri = f"sqlite:///{(Path(temp_mlruns).resolve() / 'mlflow.db').as_posix()}"
         assert registry.experiment_name == "test_experiment"
-        assert registry.tracking_uri == temp_mlruns
+        assert registry.tracking_uri == expected_uri
         assert registry.experiment_id is not None
 
     def test_log_training_run(self, temp_mlruns: str, mock_model: dict) -> None:
@@ -86,7 +88,7 @@ class TestModelRegistry:
             run_id = mlflow.active_run().info.run_id
 
         # Verify artifact was logged
-        client = mlflow.tracking.MlflowClient(tracking_uri=temp_mlruns)
+        client = mlflow.tracking.MlflowClient(tracking_uri=registry.tracking_uri)
         artifacts = client.list_artifacts(run_id)
         assert len(artifacts) > 0
         assert any(a.path == "config.json" for a in artifacts)
@@ -154,9 +156,116 @@ class TestModelRegistry:
         registry.delete_experiment(exp_id)
 
         # Verify experiment was deleted
-        client = mlflow.tracking.MlflowClient(tracking_uri=temp_mlruns)
+        client = mlflow.tracking.MlflowClient(tracking_uri=registry.tracking_uri)
         exp = client.get_experiment(exp_id)
         assert exp.lifecycle_stage == "deleted"
+
+    def test_init_default_tracking_uri_works(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        registry = ModelRegistry(experiment_name="test_default_uri")
+
+        assert registry.tracking_uri.startswith("sqlite:///")
+        assert registry.experiment_id is not None
+        assert (tmp_path / "mlflow.db").exists()
+
+    def test_init_file_uri_normalized_to_sqlite(self, tmp_path: Path, mock_model: dict) -> None:
+        store_dir = tmp_path / "file_store"
+        registry = ModelRegistry(
+            experiment_name="test_file_uri",
+            tracking_uri=store_dir.as_uri(),
+        )
+
+        expected_uri = f"sqlite:///{(store_dir.resolve() / 'mlflow.db').as_posix()}"
+        assert registry.tracking_uri == expected_uri
+
+        run_id = registry.log_training_run(
+            model=mock_model,
+            params={"lr": 0.01},
+            metrics={"sharpe": 1.5},
+        )
+        assert isinstance(run_id, str)
+        assert len(run_id) > 0
+
+    def test_init_explicit_sqlite_uri_colocates_artifacts(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cwd_dir = tmp_path / "cwd"
+        cwd_dir.mkdir()
+        monkeypatch.chdir(cwd_dir)
+
+        store_dir = tmp_path / "store"
+        explicit_uri = f"sqlite:///{(store_dir / 'custom.db').resolve().as_posix()}"
+        registry = ModelRegistry(
+            experiment_name="test_explicit_sqlite",
+            tracking_uri=explicit_uri,
+        )
+
+        assert registry.tracking_uri == explicit_uri
+        with mlflow.start_run():
+            registry.log_artifact_from_dict({"ok": True}, "meta.json")
+            run_id = mlflow.active_run().info.run_id
+
+        client = mlflow.tracking.MlflowClient(tracking_uri=explicit_uri)
+        assert any(a.path == "meta.json" for a in client.list_artifacts(run_id))
+        assert not (cwd_dir / "mlruns").exists()
+
+    @pytest.mark.parametrize(
+        "remote_uri",
+        [
+            "http://127.0.0.1:5000",
+            "https://mlflow.example.com",
+            "postgresql://user:pass@localhost:5432/mlflow",
+            "databricks",
+            "databricks://prod",
+            "sqlite:///:memory:",
+        ],
+    )
+    def test_remote_and_memory_uris_preserved(
+        self,
+        remote_uri: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import medusa.models.registry as registry_mod
+
+        seen: dict[str, object] = {}
+
+        class _FakeClient:
+            def __init__(self, tracking_uri: str) -> None:
+                seen["client_uri"] = tracking_uri
+
+            def get_experiment_by_name(self, name: str) -> None:
+                return None
+
+            def create_experiment(self, name: str, artifact_location: str | None = None) -> str:
+                seen["artifact_location"] = artifact_location
+                return "exp-1"
+
+            def get_experiment(self, exp_id: str) -> SimpleNamespace:
+                return SimpleNamespace(experiment_id=exp_id)
+
+        monkeypatch.setattr(
+            registry_mod.mlflow,
+            "set_tracking_uri",
+            lambda uri: seen.setdefault("tracking_uri", uri),
+        )
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        monkeypatch.setattr(registry_mod, "MlflowClient", _FakeClient)
+
+        registry = ModelRegistry(experiment_name="remote_exp", tracking_uri=remote_uri)
+
+        assert registry.tracking_uri == remote_uri
+        assert seen["tracking_uri"] == remote_uri
+        assert seen["client_uri"] == remote_uri
+        assert seen["artifact_location"] is None
 
 
 def test_registry_import_error() -> None:

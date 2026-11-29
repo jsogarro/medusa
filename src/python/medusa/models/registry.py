@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 import pandas as pd
 from loguru import logger
@@ -16,6 +18,35 @@ try:
     HAS_MLFLOW = True
 except ImportError:
     HAS_MLFLOW = False
+
+
+def _normalize_tracking_uri(tracking_uri: str) -> tuple[str, str | None]:
+    """Normalize local tracking paths to SQLite URIs compatible with MLflow 2.x and 3.x."""
+    if tracking_uri == "databricks":
+        return tracking_uri, None
+
+    parsed = urlparse(tracking_uri)
+    scheme = parsed.scheme.lower()
+
+    if scheme == "sqlite":
+        if tracking_uri.startswith("sqlite:///"):
+            raw_path = tracking_uri.removeprefix("sqlite:///").split("?", 1)[0]
+            if raw_path and raw_path != ":memory:":
+                db_path = Path(raw_path).expanduser().resolve()
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                return tracking_uri, (db_path.parent / "artifacts").as_uri()
+        return tracking_uri, None
+
+    if scheme == "file":
+        local_dir = Path(url2pathname(unquote(parsed.path))).expanduser().resolve()
+    elif scheme == "" or len(scheme) == 1:
+        local_dir = Path(tracking_uri).expanduser().resolve()
+    else:
+        return tracking_uri, None
+
+    local_dir.mkdir(parents=True, exist_ok=True)
+    db_path = local_dir / "mlflow.db"
+    return f"sqlite:///{db_path.as_posix()}", (local_dir / "artifacts").as_uri()
 
 
 class ModelRegistry:
@@ -31,13 +62,13 @@ class ModelRegistry:
     def __init__(
         self,
         experiment_name: str = "medusa",
-        tracking_uri: str = "mlruns/",
+        tracking_uri: str = "sqlite:///mlflow.db",
     ) -> None:
         """Initialize MLflow registry.
 
         Args:
             experiment_name: Name of the MLflow experiment.
-            tracking_uri: Path to MLflow tracking directory (local or remote).
+            tracking_uri: MLflow tracking URI or local directory path.
 
         Raises:
             ImportError: If mlflow is not installed.
@@ -45,24 +76,29 @@ class ModelRegistry:
         if not HAS_MLFLOW:
             raise ImportError("MLflow not installed. Install with: pip install mlflow>=2.10.0")
 
+        resolved_uri, artifact_location = _normalize_tracking_uri(tracking_uri)
+
         self.experiment_name = experiment_name
-        self.tracking_uri = tracking_uri
+        self.tracking_uri = resolved_uri
 
-        # Set tracking URI and experiment
-        mlflow.set_tracking_uri(tracking_uri)
-        mlflow.set_experiment(experiment_name)
+        mlflow.set_tracking_uri(resolved_uri)
+        self.client = MlflowClient(tracking_uri=resolved_uri)
+        self.experiment = self.client.get_experiment_by_name(experiment_name)
 
-        self.client = MlflowClient(tracking_uri=tracking_uri)
-        self.experiment = mlflow.get_experiment_by_name(experiment_name)
-
-        if self.experiment:
-            self.experiment_id = self.experiment.experiment_id
+        if self.experiment is None:
+            self.experiment_id = self.client.create_experiment(
+                experiment_name,
+                artifact_location=artifact_location,
+            )
+            self.experiment = self.client.get_experiment(self.experiment_id)
         else:
-            self.experiment_id = mlflow.create_experiment(experiment_name)
+            self.experiment_id = self.experiment.experiment_id
+
+        mlflow.set_experiment(experiment_name)
 
         logger.info(
             f"MLflow registry initialized: experiment={experiment_name}, "
-            f"tracking_uri={tracking_uri}"
+            f"tracking_uri={resolved_uri}"
         )
 
     def log_training_run(

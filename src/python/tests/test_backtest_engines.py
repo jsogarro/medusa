@@ -228,6 +228,26 @@ class TestVectorBTEngine:
                 metric="invalid_metric",
             )
 
+    def test_vectorbt_imports_with_compatible_plotly(self):
+        """VectorBT imports cleanly and pyproject constrains Plotly below 7.x."""
+        import importlib.metadata
+        import tomllib
+        from pathlib import Path
+
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        deps = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["dependencies"]
+        plotly_reqs = [Requirement(dep) for dep in deps if Requirement(dep).name == "plotly"]
+        assert len(plotly_reqs) == 1
+        assert Version("7.0.0") not in plotly_reqs[0].specifier
+        assert Version(importlib.metadata.version("plotly")) in plotly_reqs[0].specifier
+
+        import vectorbt as vbt
+
+        assert hasattr(vbt, "Portfolio")
+
 
 class TestOptunaOptimizer:
     """Test Optuna Bayesian optimizer."""
