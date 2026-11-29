@@ -10,6 +10,10 @@ getRows:{[p]
   select from orders where pair=p, side=`side
  };
 
+getAdjusted:{[]
+  select from orders where col=col+1, qty=qty|0, px=(px*2)
+ };
+
 clampZero:{[x]
   0 | x
  };
@@ -24,6 +28,16 @@ safeCancel:{[ex;oid]
 
 safeUnary:{[val]
   @[{"J"$x}; val; {0Nj}]
+ };
+
+safeUnaryCountTuple:{[]
+  @[count; (1; 2); {0}]
+ };
+
+unarySum:{[xs] sum xs};
+
+safeUnaryDefinedTuple:{[]
+  @[unarySum; (1; 2); {0}]
  };
 
 safeAmend:{[d;i;j]

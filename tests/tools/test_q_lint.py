@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -51,6 +50,34 @@ def test_clean_fixture_passes() -> None:
     assert proc.stdout.strip() == ""
 
 
+def test_protected_apply_paired_unary_and_binary_fixture() -> None:
+    fixture = FIXTURES / "protected_apply_pairs.q"
+    rel = fixture.relative_to(REPO_ROOT).as_posix()
+    proc = _run_linter(rel)
+    assert proc.returncode == 1
+    assert proc.stdout.strip().splitlines() == [
+        f"{rel}:11:unary-protected-apply",
+        f"{rel}:12:unary-protected-apply",
+        f"{rel}:13:unary-protected-apply",
+        f"{rel}:14:unary-protected-apply",
+    ]
+
+
+def test_where_operands_paired_fixture() -> None:
+    fixture = FIXTURES / "where_operands.q"
+    rel = fixture.relative_to(REPO_ROOT).as_posix()
+    proc = _run_linter(rel)
+    assert proc.returncode == 1
+    assert proc.stdout.strip().splitlines() == [
+        f"{rel}:8:where-self-compare",
+        f"{rel}:9:where-self-compare",
+        f"{rel}:10:where-self-compare",
+        f"{rel}:11:where-self-compare",
+        f"{rel}:12:where-self-compare",
+        f"{rel}:13:where-self-compare",
+    ]
+
+
 def test_multiline_patterns_detected(tmp_path: Path) -> None:
     sample = tmp_path / "multiline.q"
     sample.write_text(
@@ -82,80 +109,41 @@ def test_multiline_patterns_detected(tmp_path: Path) -> None:
     ]
 
 
-def test_baseline_multiset_detects_duplicate_and_stale_and_missing(tmp_path: Path) -> None:
+def test_baseline_multiset_and_empty_baseline(tmp_path: Path) -> None:
     q_dir = tmp_path / "q"
     q_dir.mkdir()
     target = q_dir / "sample.q"
-    target.write_text("f:{[x] max[0; x]};\n", encoding="utf-8")
-
     baseline = tmp_path / "baseline.txt"
-    baseline.write_text(
-        f"{target.as_posix()}:two-arg-minmax:f:{{[x] max[0; x]}};\n",
-        encoding="utf-8",
-    )
 
-    ok = _run_linter("--baseline", str(baseline), str(q_dir))
-    assert ok.returncode == 0
-
-    # Duplicating an identical offending line must fail (multiset count increases from 1 to 2).
-    target.write_text("f:{[x] max[0; x]};\nf:{[x] max[0; x]};\n", encoding="utf-8")
-    dup = _run_linter("--baseline", str(baseline), str(q_dir))
-    assert dup.returncode == 1
-
-    # Restoring the file and deleting the baseline line must fail.
-    target.write_text("f:{[x] max[0; x]};\n", encoding="utf-8")
-    baseline.write_text("", encoding="utf-8")
-    missing = _run_linter("--baseline", str(baseline), str(q_dir))
-    assert missing.returncode == 1
-
-    # Fixing the offence while leaving the baseline entry must fail as stale.
+    # Empty baseline passes on a clean tree and fails when a defect is added.
     target.write_text("f:{[x] 0 | x};\n", encoding="utf-8")
-    baseline.write_text(
-        f"{target.as_posix()}:two-arg-minmax:f:{{[x] max[0; x]}};\n",
-        encoding="utf-8",
-    )
-    stale = _run_linter("--baseline", str(baseline), str(q_dir))
-    assert stale.returncode == 1
+    baseline.write_text("# empty baseline\n", encoding="utf-8")
+    assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 0
+
+    target.write_text("f:{[x] max[0; x]};\n", encoding="utf-8")
+    assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 1
+
+    # Exact baseline entry passes.
+    entry = f"{target.as_posix()}:two-arg-minmax:f:{{[x] max[0; x]}};\n"
+    baseline.write_text(entry, encoding="utf-8")
+    assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 0
+
+    # Duplicating an identical offending line fails (multiset count increases from 1 to 2).
+    target.write_text("f:{[x] max[0; x]};\nf:{[x] max[0; x]};\n", encoding="utf-8")
+    assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 1
+
+    # Matching count of 2 passes, and deleting one baseline line fails.
+    baseline.write_text(entry + entry, encoding="utf-8")
+    assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 0
+    baseline.write_text(entry, encoding="utf-8")
+    assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 1
+
+    # Fixing the offence while leaving a baseline entry fails as stale.
+    target.write_text("f:{[x] 0 | x};\n", encoding="utf-8")
+    assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 1
 
 
-def test_repo_baseline_passes_and_guards_changes(tmp_path: Path) -> None:
+def test_repo_default_run_passes() -> None:
+    """Default repo invocation passes whether the baseline still has debt or is empty."""
     proc = _run_linter()
     assert proc.returncode == 0, proc.stdout + proc.stderr
-
-    baseline_path = REPO_ROOT / "tests" / "tools" / "q_lint_baseline.txt"
-    lines = [
-        line
-        for line in baseline_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-    assert lines, "expected non-empty baseline for current src/q debt"
-
-    shorter = tmp_path / "shorter_baseline.txt"
-    shorter.write_text("\n".join(lines[1:]) + "\n", encoding="utf-8")
-    fail_proc = _run_linter("--baseline", str(shorter))
-    assert fail_proc.returncode == 1
-
-    # Copy one offending file and duplicate an offending line to prove count enforcement.
-    copy_dir = tmp_path / "src_copy"
-    shutil.copytree(REPO_ROOT / "src" / "q" / "risk", copy_dir)
-    options_margin = copy_dir / "optionsMargin.q"
-    original_text = options_margin.read_text(encoding="utf-8")
-    duplicated = original_text.replace(
-        "  otmAmount:max[0; strike - underlyingPrice];",
-        "  otmAmount:max[0; strike - underlyingPrice];\n"
-        "  otmAmount:max[0; strike - underlyingPrice];",
-        1,
-    )
-    assert duplicated != original_text
-    options_margin.write_text(duplicated, encoding="utf-8")
-
-    # Build a baseline matching only the original copy_dir.
-    orig_baseline_lines = [
-        line.replace("src/q/risk/", f"{copy_dir.as_posix()}/", 1)
-        for line in lines
-        if line.startswith("src/q/risk/")
-    ]
-    orig_baseline = tmp_path / "orig_risk_baseline.txt"
-    orig_baseline.write_text("\n".join(orig_baseline_lines) + "\n", encoding="utf-8")
-    dup_proc = _run_linter("--baseline", str(orig_baseline), str(copy_dir))
-    assert dup_proc.returncode == 1
