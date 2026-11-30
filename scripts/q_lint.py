@@ -334,7 +334,7 @@ class _Assignment:
     name: str
     scope: tuple[int, int] | None
     is_local: bool
-    global_key: str | None
+    global_key: str
     rhs: str
     enclosing_groups: frozenset[tuple[int, int]]
 
@@ -403,7 +403,7 @@ def _build_file_scope_index(orig_lines: list[str], masked: str) -> _FileScopeInd
         rhs_end = _where_clause_end(masked, match.end())
         rhs = masked[match.end() : rhs_end].strip()
         is_local = scope is not None and op == ":" and "." not in name
-        global_key: str | None = None
+        global_key = ""
         if not is_local:
             ns = ns_by_line[_line_number(masked, pos) - 1]
             if name.startswith("."):
@@ -421,15 +421,13 @@ def _build_file_scope_index(orig_lines: list[str], masked: str) -> _FileScopeInd
             rhs=rhs,
             enclosing_groups=groups,
         )
-        if is_local:
-            assert scope is not None
+        if is_local and scope is not None:
             locals_by_scope.setdefault(scope, []).append(assignment)
         else:
             global_assignments.append(assignment)
 
     globals_all: dict[str, int | None] = {}
     for assignment in global_assignments:
-        assert assignment.global_key is not None
         resolved, arity, alias = _static_rhs_arity(assignment.rhs)
         if not resolved and alias is not None:
             ns = ns_by_line[_line_number(masked, assignment.pos) - 1]
@@ -519,14 +517,26 @@ def _has_statement_boundary_between(
     return False
 
 
+def _lookup_static_global(
+    key: str,
+    scope_index: _FileScopeIndex,
+    shared_qualified: dict[str, int | None],
+) -> int | None:
+    if key in scope_index.globals_all:
+        return scope_index.globals_all[key]
+    if key.startswith("."):
+        return shared_qualified.get(key)
+    return None
+
+
 def _resolve_global_at_top_level(
     key: str,
     call_pos: int,
-    call_groups: frozenset[tuple[int, int]],
     masked: str,
     scope_index: _FileScopeIndex,
     shared_qualified: dict[str, int | None],
 ) -> int | None:
+    call_groups = _enclosing_groups(call_pos, None, scope_index.group_spans)
     seen = False
     value: int | None = None
     for assignment in scope_index.global_assignments:
@@ -562,11 +572,50 @@ def _resolve_global_at_top_level(
             value = None
     if seen:
         return value
-    if key in scope_index.globals_all:
-        return scope_index.globals_all[key]
-    if key.startswith("."):
-        return shared_qualified.get(key)
-    return None
+    return _lookup_static_global(key, scope_index, shared_qualified)
+
+
+def _resolve_local_env(
+    scope: tuple[int, int],
+    call_pos: int,
+    masked: str,
+    scope_index: _FileScopeIndex,
+    shared_qualified: dict[str, int | None],
+) -> dict[str, int | None]:
+    call_ns = scope_index.ns_by_line[_line_number(masked, call_pos) - 1]
+    call_groups = _enclosing_groups(call_pos, scope, scope_index.group_spans)
+    local_env: dict[str, int | None] = dict.fromkeys(
+        _lambda_params(masked[scope[0] : scope[1] + 1])
+    )
+    for assignment in scope_index.locals_by_scope.get(scope, ()):
+        resolved, arity, alias = _static_rhs_arity(assignment.rhs)
+        if not resolved and alias is not None:
+            if not alias.startswith(".") and alias in local_env:
+                arity = local_env[alias]
+            else:
+                alias_key = (
+                    alias if alias.startswith(".") or call_ns == "." else f"{call_ns}.{alias}"
+                )
+                arity = _lookup_static_global(alias_key, scope_index, shared_qualified)
+        if assignment.pos < call_pos:
+            if assignment.enclosing_groups <= call_groups:
+                local_env[assignment.name] = arity
+            elif assignment.name not in local_env or local_env[assignment.name] != arity:
+                local_env[assignment.name] = None
+        elif assignment.name not in local_env or (
+            local_env[assignment.name] != arity
+            and not _has_statement_boundary_between(
+                masked,
+                call_pos,
+                assignment.pos,
+                _sequential_container(
+                    masked, call_pos, assignment.pos, scope, scope_index.group_spans
+                ),
+                allow_newline_boundary=False,
+            )
+        ):
+            local_env[assignment.name] = None
+    return local_env
 
 
 def _resolve_callable_arity(
@@ -577,77 +626,25 @@ def _resolve_callable_arity(
     shared_qualified: dict[str, int | None],
 ) -> int | None:
     """Establish arity of the callable passed to @[f; ...; h] at call_pos, or None."""
-    expr = _strip_outer_parens(func_expr)
-    if not expr:
-        return None
-    if (
-        expr.startswith("{")
-        and expr.endswith("}")
-        and _find_matching_bracket(expr, 0) == len(expr) - 1
-    ):
-        return _lambda_arity(expr)
-    if expr in UNARY_BUILTINS:
-        return 1
-    if expr in BINARY_BUILTINS:
-        return 2
-    if not CALLABLE_IDENT_RE.fullmatch(expr):
-        return None
+    resolved, static_arity, expr = _static_rhs_arity(func_expr)
+    if resolved or expr is None:
+        return static_arity
 
     scope = _innermost_lambda(call_pos, scope_index.lambda_spans)
     call_ns = scope_index.ns_by_line[_line_number(masked, call_pos) - 1]
-    call_groups = _enclosing_groups(call_pos, scope, scope_index.group_spans)
+    global_key = expr if expr.startswith(".") or call_ns == "." else f"{call_ns}.{expr}"
 
-    def _resolve_global(key: str) -> int | None:
-        if scope is None:
-            return _resolve_global_at_top_level(
-                key, call_pos, call_groups, masked, scope_index, shared_qualified
-            )
-        if key in scope_index.globals_all:
-            return scope_index.globals_all[key]
-        if key.startswith("."):
-            return shared_qualified.get(key)
-        return None
+    if scope is None:
+        return _resolve_global_at_top_level(
+            global_key, call_pos, masked, scope_index, shared_qualified
+        )
 
-    if expr.startswith("."):
-        return _resolve_global(expr)
-
-    if scope is not None:
-        local_env: dict[str, int | None] = {
-            param: None for param in _lambda_params(masked[scope[0] : scope[1] + 1])
-        }
-        for assignment in scope_index.locals_by_scope.get(scope, ()):
-            resolved, arity, alias = _static_rhs_arity(assignment.rhs)
-            if not resolved and alias is not None:
-                if alias.startswith("."):
-                    arity = _resolve_global(alias)
-                elif alias in local_env:
-                    arity = local_env[alias]
-                else:
-                    alias_key = f"{call_ns}.{alias}" if call_ns != "." else alias
-                    arity = _resolve_global(alias_key)
-            if assignment.pos < call_pos:
-                if assignment.enclosing_groups <= call_groups:
-                    local_env[assignment.name] = arity
-                elif assignment.name not in local_env or local_env[assignment.name] != arity:
-                    local_env[assignment.name] = None
-            elif assignment.name not in local_env or (
-                local_env[assignment.name] != arity
-                and not _has_statement_boundary_between(
-                    masked,
-                    call_pos,
-                    assignment.pos,
-                    _sequential_container(
-                        masked, call_pos, assignment.pos, scope, scope_index.group_spans
-                    ),
-                    allow_newline_boundary=False,
-                )
-            ):
-                local_env[assignment.name] = None
+    if not expr.startswith("."):
+        local_env = _resolve_local_env(scope, call_pos, masked, scope_index, shared_qualified)
         if expr in local_env:
             return local_env[expr]
 
-    global_key = f"{call_ns}.{expr}" if call_ns != "." else expr
-    return _resolve_global(global_key)
+    return _lookup_static_global(global_key, scope_index, shared_qualified)
 
 
 def _is_multi_arg_tuple(arg: str) -> bool:
