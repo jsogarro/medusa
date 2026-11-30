@@ -611,6 +611,9 @@ def test_boot_script_cleans_up_partial_startup_on_compose_up_failure(tmp_path: P
     down_lines = [line for line in lines if " down" in line]
     assert len(up_lines) == 1, f"Expected exactly one compose up call:\n{lines}"
     assert len(down_lines) == 1, f"Expected exactly one compose down call after partial startup:\n{lines}"
+    assert lines.index(up_lines[0]) < lines.index(down_lines[0]), (
+        f"Expected compose up before compose down:\n{chr(10).join(lines)}"
+    )
     up_match = re.search(r"-p (medusa-boot-\S+)", up_lines[0])
     down_match = re.search(r"-p (medusa-boot-\S+)", down_lines[0])
     assert up_match and down_match, f"Expected internal medusa-boot-* project:\n{up_lines}\n{down_lines}"
