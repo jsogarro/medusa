@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
 from urllib.request import url2pathname
@@ -28,7 +31,9 @@ except ImportError:
 try:
     import mlflow
     import mlflow.pytorch
+    from mlflow.entities import Metric, Param, RunTag
     from mlflow.exceptions import MlflowException
+    from mlflow.models import Model
     from mlflow.tracking import MlflowClient
 
     HAS_MLFLOW = True
@@ -37,6 +42,7 @@ except ImportError:
 
 _INIT_THREAD_LOCKS_GUARD = threading.Lock()
 _INIT_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_MLFLOW_GLOBAL_STATE_LOCK = threading.Lock()
 _RUN_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _RUN_DATA_DIRS = frozenset({"metrics", "params", "tags"})
 
@@ -52,6 +58,17 @@ def _redact_tracking_uri(uri: str) -> str:
 
 def _sqlite_uri_for_path(db_path: Path) -> str:
     return f"sqlite:///{quote(db_path.as_posix(), safe='/:')}"
+
+
+def _join_artifact_uri(base_uri: str, artifact_path: str) -> str:
+    cleaned = artifact_path.strip("/")
+    if not cleaned:
+        return base_uri
+    parsed = urlsplit(base_uri)
+    if parsed.scheme:
+        joined_path = f"{parsed.path.rstrip('/')}/{quote(cleaned, safe='/')}"
+        return urlunsplit((parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment))
+    return f"{base_uri.rstrip('/')}/{cleaned}"
 
 
 def _raw_local_sqlite_db_path(tracking_uri: str) -> Path | None:
@@ -154,6 +171,8 @@ def _is_valid_experiment_meta(exp_dir: Path, *, expected_stage: str | None = Non
     if meta is None:
         return False
     stage = meta.get("lifecycle_stage")
+    if not isinstance(stage, str):
+        return False
     valid_stage = (
         stage == expected_stage if expected_stage is not None else stage in {"active", "deleted"}
     )
@@ -419,12 +438,14 @@ class ModelRegistry:
         self.tracking_uri = resolved_uri
 
         with _sqlite_init_lock(_local_sqlite_db_path(resolved_uri)):
-            mlflow.set_tracking_uri(resolved_uri)
             self.client = MlflowClient(tracking_uri=resolved_uri)
             self.experiment, self.experiment_id = self._ensure_experiment(
                 experiment_name,
                 artifact_location,
             )
+
+        with _MLFLOW_GLOBAL_STATE_LOCK:
+            mlflow.set_tracking_uri(resolved_uri)
             mlflow.set_experiment(experiment_name)
 
         logger.info(
@@ -456,6 +477,77 @@ class ModelRegistry:
 
         return self.client.get_experiment(experiment_id), experiment_id
 
+    def _search_runs(
+        self,
+        *,
+        order_by: list[str] | None = None,
+        max_results: int = 20,
+    ) -> list[Any]:
+        runs: list[Any] = []
+        page_token: str | None = None
+        while len(runs) < max_results:
+            remaining = max_results - len(runs)
+            page = self.client.search_runs(
+                experiment_ids=[self.experiment_id],
+                order_by=order_by,
+                max_results=remaining,
+                page_token=page_token,
+            )
+            runs.extend(page)
+            page_token = page.token
+            if not page_token or not page:
+                break
+        return runs[:max_results]
+
+    def _log_run_model(self, run_id: str, model: Any, model_name: str) -> None:
+        with TemporaryDirectory() as tmpdir:
+            pytorch_dir = Path(tmpdir) / "pytorch"
+            sklearn_dir = Path(tmpdir) / "sklearn"
+            try:
+                mlflow.pytorch.save_model(model, str(pytorch_dir))
+                model_dir = pytorch_dir
+            except (MlflowException, TypeError, ValueError, RuntimeError):
+                mlflow.sklearn.save_model(model, str(sklearn_dir))
+                model_dir = sklearn_dir
+            self.client.log_artifacts(run_id, str(model_dir), artifact_path=model_name)
+
+    def _find_logged_model_for_run(self, run: Any, model_name: str) -> Any | None:
+        outputs = getattr(run, "outputs", None)
+        model_outputs = getattr(outputs, "model_outputs", None) or []
+        matches: list[tuple[int, Any]] = []
+        for output in model_outputs:
+            logged_model = self.client.get_logged_model(output.model_id)
+            if logged_model.name == model_name:
+                matches.append((getattr(output, "step", 0), logged_model))
+        if not matches:
+            return None
+        return max(matches, key=lambda item: item[0])[1]
+
+    def _resolve_run_model_source(self, run_id: str, model_name: str) -> tuple[str, str | None]:
+        run = self.client.get_run(run_id)
+        logged_model = self._find_logged_model_for_run(run, model_name)
+        if logged_model is not None:
+            return logged_model.artifact_location, logged_model.model_id
+        if self.client.list_artifacts(run_id, model_name):
+            return _join_artifact_uri(run.info.artifact_uri, model_name), None
+        raise MlflowException(f"Unable to find model '{model_name}' under run '{run_id}'")
+
+    @staticmethod
+    def _load_model_from_local_path(local_model_path: str) -> Any:
+        flavors = Model.load(local_model_path).flavors
+        if "pytorch" in flavors:
+            return mlflow.pytorch.load_model(local_model_path)
+        return mlflow.sklearn.load_model(local_model_path)
+
+    def _download_uri_and_load_model(self, artifact_uri: str) -> Any:
+        with TemporaryDirectory() as tmpdir:
+            local_model_path = mlflow.artifacts.download_artifacts(
+                artifact_uri=artifact_uri,
+                dst_path=tmpdir,
+                tracking_uri=self.tracking_uri,
+            )
+            return self._load_model_from_local_path(local_model_path)
+
     def log_training_run(
         self,
         model: Any,
@@ -478,37 +570,43 @@ class ModelRegistry:
         Returns:
             MLflow run ID.
         """
-        with mlflow.start_run() as run:
-            # Log parameters
-            mlflow.log_params(params)
+        run = self.client.create_run(experiment_id=self.experiment_id)
+        run_id = run.info.run_id
+        status = "FINISHED"
+        try:
+            timestamp_ms = int(time.time() * 1000)
+            param_entities = [Param(key, str(value)) for key, value in params.items()]
+            metric_entities = [
+                Metric(key, float(value), timestamp_ms, 0) for key, value in metrics.items()
+            ]
+            tag_entities = (
+                [RunTag(key, str(value)) for key, value in tags.items()] if tags else []
+            )
+            if param_entities or metric_entities or tag_entities:
+                self.client.log_batch(
+                    run_id=run_id,
+                    metrics=metric_entities,
+                    params=param_entities,
+                    tags=tag_entities,
+                )
 
-            # Log metrics
-            mlflow.log_metrics(metrics)
-
-            # Log tags
-            if tags:
-                mlflow.set_tags(tags)
-
-            # Log model
             if model_name:
-                try:
-                    mlflow.pytorch.log_model(model, model_name)
-                except Exception:
-                    # Fallback for non-PyTorch models
-                    mlflow.sklearn.log_model(model, model_name)
+                self._log_run_model(run_id, model, model_name)
 
-            # Log artifacts
             if artifacts:
                 for artifact_path in artifacts:
                     if Path(artifact_path).exists():
-                        mlflow.log_artifact(artifact_path)
+                        self.client.log_artifact(run_id, str(artifact_path))
                     else:
                         logger.warning(f"Artifact not found: {artifact_path}")
+        except Exception:
+            status = "FAILED"
+            raise
+        finally:
+            self.client.set_terminated(run_id, status=status)
 
-            run_id = run.info.run_id
-            logger.info(f"Logged MLflow run: {run_id}")
-
-            return run_id
+        logger.info(f"Logged MLflow run: {run_id}")
+        return run_id
 
     def compare_runs(
         self,
@@ -524,23 +622,31 @@ class ModelRegistry:
         Returns:
             DataFrame with columns: run_id, params, metrics, tags.
         """
-        runs = mlflow.search_runs(
-            experiment_ids=[self.experiment_id],
+        runs = self._search_runs(
             order_by=[f"metrics.{metric} DESC"],
             max_results=max_results,
         )
 
-        if runs.empty:
+        if not runs:
             logger.warning("No runs found in experiment")
             return pd.DataFrame()
 
-        # Select relevant columns
-        cols = ["run_id", "start_time", "status"]
-        param_cols = [c for c in runs.columns if c.startswith("params.")]
-        metric_cols = [c for c in runs.columns if c.startswith("metrics.")]
+        param_keys = sorted({key for run in runs for key in run.data.params})
+        metric_keys = sorted({key for run in runs for key in run.data.metrics})
 
-        result = runs[cols + param_cols + metric_cols].copy()
+        data: dict[str, list[Any]] = {
+            "run_id": [run.info.run_id for run in runs],
+            "start_time": [
+                pd.to_datetime(run.info.start_time, unit="ms", utc=True) for run in runs
+            ],
+            "status": [run.info.status for run in runs],
+        }
+        for key in param_keys:
+            data[f"params.{key}"] = [run.data.params.get(key) for run in runs]
+        for key in metric_keys:
+            data[f"metrics.{key}"] = [run.data.metrics.get(key, float("nan")) for run in runs]
 
+        result = pd.DataFrame(data)
         logger.info(f"Retrieved {len(result)} runs for comparison")
         return result
 
@@ -562,30 +668,33 @@ class ModelRegistry:
         Raises:
             ValueError: If no runs found or model not logged.
         """
-        # Find best run
-        runs = mlflow.search_runs(
-            experiment_ids=[self.experiment_id],
+        runs = self._search_runs(
             order_by=[f"metrics.{metric} DESC"],
             max_results=1,
         )
 
-        if runs.empty:
+        if not runs:
             raise ValueError("No runs found in experiment")
 
-        best_run_id = runs.iloc[0]["run_id"]
-        best_metric_value = runs.iloc[0][f"metrics.{metric}"]
-
+        best_run = runs[0]
+        best_run_id = best_run.info.run_id
+        best_metric_value = best_run.data.metrics.get(metric, float("nan"))
         logger.info(f"Best run: {best_run_id} ({metric}={best_metric_value:.4f})")
 
-        # Load model
-        try:
-            model_uri = f"runs:/{best_run_id}/{model_name}"
-            model = mlflow.pytorch.load_model(model_uri)
-        except Exception:
-            # Fallback for sklearn models
-            model = mlflow.sklearn.load_model(model_uri)
+        logged_model = self._find_logged_model_for_run(best_run, model_name)
+        if logged_model is not None:
+            return self._download_uri_and_load_model(logged_model.artifact_location)
 
-        return model
+        if self.client.list_artifacts(best_run_id, model_name):
+            with TemporaryDirectory() as tmpdir:
+                local_model_path = self.client.download_artifacts(
+                    best_run_id,
+                    model_name,
+                    dst_path=tmpdir,
+                )
+                return self._load_model_from_local_path(local_model_path)
+
+        raise ValueError(f"Model '{model_name}' not found in best run '{best_run_id}'")
 
     def register_model(
         self,
@@ -609,11 +718,23 @@ class ModelRegistry:
         if stage.lower() not in valid_stages:
             raise ValueError(f"Invalid stage: {stage}. Must be one of {valid_stages}")
 
-        # Register model
-        model_uri = f"runs:/{run_id}/{model_name}"
-        registered_model = mlflow.register_model(model_uri, registered_model_name)
+        source, model_id = self._resolve_run_model_source(run_id, model_name)
 
-        # Transition to stage
+        try:
+            self.client.create_registered_model(registered_model_name)
+        except MlflowException as exc:
+            if exc.error_code not in {"RESOURCE_ALREADY_EXISTS", "ALREADY_EXISTS"}:
+                raise
+
+        create_kwargs: dict[str, Any] = {
+            "name": registered_model_name,
+            "source": source,
+            "run_id": run_id,
+        }
+        if model_id is not None:
+            create_kwargs["model_id"] = model_id
+        registered_model = self.client.create_model_version(**create_kwargs)
+
         self.client.transition_model_version_stage(
             name=registered_model_name,
             version=registered_model.version,
@@ -634,12 +755,19 @@ class ModelRegistry:
         Returns:
             Loaded production model.
         """
-        model_uri = f"models:/{model_name}/production"
-        try:
-            model = mlflow.pytorch.load_model(model_uri)
-        except Exception:
-            model = mlflow.sklearn.load_model(model_uri)
+        versions = self.client.get_latest_versions(model_name, stages=["Production"])
+        if not versions:
+            raise ValueError(f"No production version found for model '{model_name}'")
 
+        download_uri = self.client.get_model_version_download_uri(
+            model_name,
+            versions[0].version,
+        )
+        if download_uri.startswith("models:/"):
+            model_id = download_uri.removeprefix("models:/").split("/", 1)[0]
+            download_uri = self.client.get_logged_model(model_id).artifact_location
+
+        model = self._download_uri_and_load_model(download_uri)
         logger.info(f"Loaded production model: {model_name}")
         return model
 
@@ -685,12 +813,29 @@ class ModelRegistry:
             data: Dictionary to log.
             filename: Filename for the artifact (e.g., "config.json").
         """
-        import json
-        from tempfile import TemporaryDirectory
+        active_run = mlflow.active_run()
+        if active_run is None:
+            raise ValueError(
+                "No active MLflow run; start a run in this registry before calling "
+                "log_artifact_from_dict."
+            )
+
+        active_run_id = active_run.info.run_id
+        try:
+            existing = self.client.get_run(active_run_id)
+        except MlflowException as exc:
+            raise ValueError(
+                f"Active MLflow run '{active_run_id}' does not belong to this ModelRegistry store."
+            ) from exc
+        if existing.info.experiment_id != self.experiment_id:
+            raise ValueError(
+                f"Active MLflow run '{active_run_id}' belongs to experiment "
+                f"'{existing.info.experiment_id}', not '{self.experiment_id}'."
+            )
 
         with TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / filename
-            with open(path, "w") as f:
+            with path.open("w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
 
-            mlflow.log_artifact(str(path))
+            self.client.log_artifact(active_run_id, str(path))

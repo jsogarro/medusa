@@ -2021,6 +2021,322 @@ class TestModelRegistry:
         registered = {m.name for m in registry.client.search_registered_models()}
         assert "m-demand" in registered
 
+    @staticmethod
+    def _constant_model(value: float) -> object:
+        import numpy as np
+        from sklearn.dummy import DummyRegressor
+
+        model = DummyRegressor(strategy="constant", constant=value)
+        model.fit(np.array([[0.0], [1.0]]), np.array([value, value]))
+        return model
+
+    def test_two_sqlite_stores_isolated_across_global_tracking_switch(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import numpy as np
+
+        store_a = tmp_path / "store_a"
+        store_b = tmp_path / "store_b"
+        store_c = tmp_path / "store_c"
+
+        reg_a = ModelRegistry(experiment_name="exp_a", tracking_uri=str(store_a))
+        reg_b = ModelRegistry(experiment_name="exp_b", tracking_uri=str(store_b))
+
+        store_c.mkdir()
+        distractor_uri = f"sqlite:///{(store_c / 'mlflow.db').resolve().as_posix()}"
+        distractor_client = mlflow.tracking.MlflowClient(tracking_uri=distractor_uri)
+        distractor_client.create_experiment(
+            "distractor_exp",
+            artifact_location=(store_c / "artifacts").resolve().as_uri(),
+        )
+        mlflow.set_tracking_uri(distractor_uri)
+        mlflow.set_experiment("distractor_exp")
+
+        artifact_a = tmp_path / "notes_a.txt"
+        artifact_a.write_text("from-store-a", encoding="utf-8")
+        artifact_b = tmp_path / "notes_b.txt"
+        artifact_b.write_text("from-store-b", encoding="utf-8")
+
+        run_a_low = reg_a.log_training_run(
+            model=self._constant_model(1.0),
+            params={"store": "a", "tier": "low"},
+            metrics={"sharpe_ratio": 1.2},
+            artifacts=[str(artifact_a)],
+            tags={"owner": "a"},
+            model_name="strategy_model",
+        )
+        run_b_low = reg_b.log_training_run(
+            model=self._constant_model(10.0),
+            params={"store": "b", "tier": "low"},
+            metrics={"sharpe_ratio": 0.5},
+            artifacts=[str(artifact_b)],
+            tags={"owner": "b"},
+            model_name="strategy_model",
+        )
+        run_a_best = reg_a.log_training_run(
+            model=self._constant_model(2.0),
+            params={"store": "a", "tier": "best"},
+            metrics={"sharpe_ratio": 2.5},
+            tags={"owner": "a"},
+            model_name="strategy_model",
+        )
+        run_b_best = reg_b.log_training_run(
+            model=self._constant_model(20.0),
+            params={"store": "b", "tier": "best"},
+            metrics={"sharpe_ratio": 3.8},
+            tags={"owner": "b"},
+            model_name="strategy_model",
+        )
+
+        client_a = mlflow.tracking.MlflowClient(tracking_uri=reg_a.tracking_uri)
+        client_b = mlflow.tracking.MlflowClient(tracking_uri=reg_b.tracking_uri)
+        client_c = mlflow.tracking.MlflowClient(tracking_uri=distractor_uri)
+
+        runs_a = client_a.search_runs(experiment_ids=[reg_a.experiment_id])
+        runs_b = client_b.search_runs(experiment_ids=[reg_b.experiment_id])
+        assert {r.info.run_id for r in runs_a} == {run_a_low, run_a_best}
+        assert {r.info.run_id for r in runs_b} == {run_b_low, run_b_best}
+        assert any(a.path == "notes_a.txt" for a in client_a.list_artifacts(run_a_low))
+        assert any(a.path == "notes_b.txt" for a in client_b.list_artifacts(run_b_low))
+        assert client_c.get_experiment_by_name("exp_a") is None
+        assert client_c.get_experiment_by_name("exp_b") is None
+        distractor_exp = client_c.get_experiment_by_name("distractor_exp")
+        assert distractor_exp is not None
+        assert client_c.search_runs(experiment_ids=[distractor_exp.experiment_id]) == []
+
+        mlflow.set_tracking_uri(reg_b.tracking_uri)
+        df_a = reg_a.compare_runs(metric="sharpe_ratio")
+        assert list(df_a["run_id"]) == [run_a_best, run_a_low]
+        assert list(df_a["metrics.sharpe_ratio"]) == [2.5, 1.2]
+        assert list(df_a.columns[:3]) == ["run_id", "start_time", "status"]
+        assert str(df_a["start_time"].dt.tz) == "UTC"
+        first_metric_idx = next(
+            i for i, col in enumerate(df_a.columns) if col.startswith("metrics.")
+        )
+        last_param_idx = max(i for i, col in enumerate(df_a.columns) if col.startswith("params."))
+        assert last_param_idx < first_metric_idx
+
+        mlflow.set_tracking_uri(reg_a.tracking_uri)
+        df_b = reg_b.compare_runs(metric="sharpe_ratio")
+        assert list(df_b["run_id"]) == [run_b_best, run_b_low]
+        assert list(df_b["metrics.sharpe_ratio"]) == [3.8, 0.5]
+
+        probe = np.array([[0.0]])
+        mlflow.set_tracking_uri(reg_b.tracking_uri)
+        best_a = reg_a.get_best_model(metric="sharpe_ratio", model_name="strategy_model")
+        assert float(best_a.predict(probe)[0]) == pytest.approx(2.0)
+
+        mlflow.set_tracking_uri(reg_a.tracking_uri)
+        best_b = reg_b.get_best_model(metric="sharpe_ratio", model_name="strategy_model")
+        assert float(best_b.predict(probe)[0]) == pytest.approx(20.0)
+
+        mlflow.set_tracking_uri(distractor_uri)
+        reg_a.register_model(run_a_best, "strategy_model", "shared_model", stage="production")
+        reg_b.register_model(run_b_best, "strategy_model", "shared_model", stage="production")
+
+        listed_a = reg_a.list_registered_models()
+        listed_b = reg_b.list_registered_models()
+        assert list(listed_a["run_id"]) == [run_a_best]
+        assert list(listed_b["run_id"]) == [run_b_best]
+        assert client_c.search_registered_models() == []
+
+        mlflow.set_tracking_uri(reg_b.tracking_uri)
+        prod_a = reg_a.get_production_model("shared_model")
+        assert float(prod_a.predict(probe)[0]) == pytest.approx(2.0)
+
+        mlflow.set_tracking_uri(reg_a.tracking_uri)
+        prod_b = reg_b.get_production_model("shared_model")
+        assert float(prod_b.predict(probe)[0]) == pytest.approx(20.0)
+
+    def test_logged_model_run_lookup_and_registration_isolated_across_stores(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import numpy as np
+
+        store_a = tmp_path / "logged_model_a"
+        store_b = tmp_path / "logged_model_b"
+
+        reg_a = ModelRegistry(experiment_name="lm_exp_a", tracking_uri=str(store_a))
+        with mlflow.start_run() as run_a:
+            mlflow.log_metric("sharpe_ratio", 4.2)
+            mlflow.sklearn.log_model(self._constant_model(42.0), name="legacy_lm")
+            run_a_id = run_a.info.run_id
+
+        reg_b = ModelRegistry(experiment_name="lm_exp_b", tracking_uri=str(store_b))
+        run_b_id = reg_b.log_training_run(
+            model=self._constant_model(99.0),
+            params={"store": "b"},
+            metrics={"sharpe_ratio": 9.9},
+            model_name="legacy_lm",
+        )
+        reg_b.register_model(run_b_id, "legacy_lm", "shared_lm", stage="production")
+
+        probe = np.array([[0.0]])
+        # Global tracking URI currently points to store_b; reg_a must still use store_a.
+        best_a = reg_a.get_best_model(metric="sharpe_ratio", model_name="legacy_lm")
+        assert float(best_a.predict(probe)[0]) == pytest.approx(42.0)
+
+        reg_a.register_model(run_a_id, "legacy_lm", "shared_lm", stage="production")
+        prod_a = reg_a.get_production_model("shared_lm")
+        assert float(prod_a.predict(probe)[0]) == pytest.approx(42.0)
+
+    def test_log_artifact_from_dict_isolated_across_stores(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import json
+
+        store_a = tmp_path / "artifact_store_a"
+        store_b = tmp_path / "artifact_store_b"
+
+        reg_a = ModelRegistry(experiment_name="art_exp_a", tracking_uri=str(store_a))
+        reg_a_other_exp = ModelRegistry(experiment_name="art_exp_a2", tracking_uri=str(store_a))
+        reg_b = ModelRegistry(experiment_name="art_exp_b", tracking_uri=str(store_b))
+
+        client_a = mlflow.tracking.MlflowClient(tracking_uri=reg_a.tracking_uri)
+        client_b = mlflow.tracking.MlflowClient(tracking_uri=reg_b.tracking_uri)
+
+        # No active run fails closed without creating runs in either store.
+        with pytest.raises(ValueError, match="No active MLflow run"):
+            reg_a.log_artifact_from_dict({"source": "no_run"}, "no_run.json")
+        assert client_a.search_runs(experiment_ids=[reg_a.experiment_id]) == []
+        assert client_b.search_runs(experiment_ids=[reg_b.experiment_id]) == []
+
+        # Active run started on store_a, then global tracking URI switches to store_b.
+        mlflow.set_tracking_uri(reg_a.tracking_uri)
+        mlflow.set_experiment(reg_a.experiment_name)
+        with mlflow.start_run() as active_a:
+            mlflow.set_tracking_uri(reg_b.tracking_uri)
+            try:
+                reg_a.log_artifact_from_dict({"source": "active_a"}, "active_a.json")
+            finally:
+                mlflow.set_tracking_uri(reg_a.tracking_uri)
+            active_a_id = active_a.info.run_id
+        active_file = Path(client_a.download_artifacts(active_a_id, "active_a.json"))
+        assert json.loads(active_file.read_text(encoding="utf-8")) == {"source": "active_a"}
+        assert client_b.search_runs(experiment_ids=[reg_b.experiment_id]) == []
+
+        # Active run in the same store but a different experiment is rejected.
+        mlflow.set_tracking_uri(reg_a_other_exp.tracking_uri)
+        mlflow.set_experiment(reg_a_other_exp.experiment_name)
+        with mlflow.start_run() as active_a2:
+            with pytest.raises(ValueError, match="belongs to experiment"):
+                reg_a.log_artifact_from_dict({"source": "wrong_exp"}, "wrong_exp.json")
+            active_a2_id = active_a2.info.run_id
+        assert client_a.list_artifacts(active_a2_id) == []
+
+        # Active run belonging to foreign store_b is rejected without contaminating store_b.
+        mlflow.set_tracking_uri(reg_b.tracking_uri)
+        mlflow.set_experiment(reg_b.experiment_name)
+        with mlflow.start_run() as active_b:
+            with pytest.raises(ValueError, match="does not belong"):
+                reg_a.log_artifact_from_dict({"source": "wrong_store"}, "wrong_store.json")
+            active_b_id = active_b.info.run_id
+        assert client_b.list_artifacts(active_b_id) == []
+
+    def test_concurrent_two_store_init_and_logging_stay_isolated(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import concurrent.futures
+        import threading
+
+        import numpy as np
+
+        store_a = tmp_path / "concurrent_a"
+        store_b = tmp_path / "concurrent_b"
+        barrier = threading.Barrier(2)
+
+        def _worker(
+            label: str,
+            store_dir: Path,
+            constant: float,
+        ) -> tuple[ModelRegistry, list[str], float]:
+            barrier.wait(timeout=15)
+            reg = ModelRegistry(experiment_name=f"exp_{label}", tracking_uri=str(store_dir))
+            barrier.wait(timeout=15)
+            run_ids: list[str] = []
+            for idx in range(3):
+                art_file = tmp_path / f"{label}_{idx}.txt"
+                art_file.write_text(f"{label}-{idx}", encoding="utf-8")
+                run_id = reg.log_training_run(
+                    model=self._constant_model(constant + idx),
+                    params={"worker": label, "idx": idx},
+                    metrics={"sharpe_ratio": float(idx + 1)},
+                    artifacts=[str(art_file)],
+                    tags={"worker": label},
+                    model_name="model",
+                )
+                run_ids.append(run_id)
+            reg.register_model(run_ids[-1], "model", "shared_concurrent", stage="production")
+            prod = reg.get_production_model("shared_concurrent")
+            pred = float(prod.predict(np.array([[0.0]]))[0])
+            return reg, run_ids, pred
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(_worker, "a", store_a, 10.0)
+            fut_b = pool.submit(_worker, "b", store_b, 100.0)
+            reg_a, run_ids_a, pred_a = fut_a.result(timeout=60)
+            reg_b, run_ids_b, pred_b = fut_b.result(timeout=60)
+
+        assert pred_a == pytest.approx(12.0)
+        assert pred_b == pytest.approx(102.0)
+
+        client_a = mlflow.tracking.MlflowClient(tracking_uri=reg_a.tracking_uri)
+        client_b = mlflow.tracking.MlflowClient(tracking_uri=reg_b.tracking_uri)
+        assert client_a.get_experiment_by_name("exp_b") is None
+        assert client_b.get_experiment_by_name("exp_a") is None
+        assert set(reg_a.compare_runs(metric="sharpe_ratio")["run_id"]) == set(run_ids_a)
+        assert set(reg_b.compare_runs(metric="sharpe_ratio")["run_id"]) == set(run_ids_b)
+
+    @pytest.mark.parametrize("allow_file_store", [False, True])
+    @pytest.mark.parametrize(
+        ("rel_meta_path", "meta_content"),
+        [
+            (
+                "0/meta.yaml",
+                "experiment_id: '0'\nname: Default\nlifecycle_stage:\n  - active\n",
+            ),
+            (
+                "0/meta.yaml",
+                "experiment_id: '0'\nname: Default\nlifecycle_stage:\n  stage: active\n",
+            ),
+            (
+                ".trash/0/meta.yaml",
+                "experiment_id: '0'\nname: Deleted\nlifecycle_stage:\n  - deleted\n",
+            ),
+            (
+                ".trash/0/meta.yaml",
+                "experiment_id: '0'\nname: Deleted\nlifecycle_stage:\n  stage: deleted\n",
+            ),
+        ],
+    )
+    def test_malformed_lifecycle_stage_yaml_fails_closed_without_type_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        allow_file_store: bool,
+        rel_meta_path: str,
+        meta_content: str,
+    ) -> None:
+        store_dir = tmp_path / "malformed_lifecycle_store"
+        meta_file = store_dir / rel_meta_path
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        meta_file.write_text(meta_content, encoding="utf-8")
+
+        if allow_file_store:
+            monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        else:
+            monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
+
+        with pytest.raises(ValueError, match="Manual migration is required") as exc_info:
+            ModelRegistry(experiment_name="bad_stage_exp", tracking_uri=str(store_dir))
+
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+        assert not (store_dir / "mlflow.db").exists()
+
 
 def test_registry_import_error() -> None:
     """Test that ImportError is raised when MLflow not installed."""
