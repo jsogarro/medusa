@@ -6,7 +6,12 @@ KDB_QHOME="${KDB_QHOME:-${HOME}/q}"
 LICENSE_FILE="${KDB_QHOME}/kc-linux.lic"
 IMAGE="${MEDUSA_KDB_IMAGE:-kdb-l64}"
 COMPOSE_FILE="${COMPOSE_FILE:-${ROOT_DIR}/docker-compose.yml}"
-COMPOSE_PROJECT="${COMPOSE_PROJECT:-medusa-boot-$$}"
+generate_compose_project() {
+  printf 'medusa-boot-%s-%s\n' "$$" "${RANDOM}"
+}
+
+unset COMPOSE_PROJECT_NAME
+COMPOSE_PROJECT="$(generate_compose_project)"
 COMPOSE_STARTED=0
 TMP_DIR=""
 PROBE_TIMEOUT_SEC="${PROBE_TIMEOUT_SEC:-30}"
@@ -18,8 +23,16 @@ cleanup() {
   local teardown_log=""
 
   if [ "${COMPOSE_STARTED}" -eq 1 ]; then
+    case "${COMPOSE_PROJECT}" in
+      medusa-boot-*) ;;
+      *)
+        echo "FAIL: refusing Compose teardown for non-test project '${COMPOSE_PROJECT}'" >&2
+        COMPOSE_STARTED=0
+        return 1
+        ;;
+    esac
     teardown_log="$(mktemp)"
-    QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down >"${teardown_log}" 2>&1 || teardown_rc=$?
+    env -u COMPOSE_PROJECT_NAME QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down >"${teardown_log}" 2>&1 || teardown_rc=$?
     if [ "${teardown_rc}" -ne 0 ]; then
       echo "FAIL: test-owned Compose teardown failed for project '${COMPOSE_PROJECT}' (exit ${teardown_rc})" >&2
       cat "${teardown_log}" >&2
@@ -85,16 +98,54 @@ assert_q_output() {
     return 1
   fi
 
-  local expected
+  local expected needle
   for expected in "$@"; do
-    if ! grep -Fq -- "${expected}" "${out_file}"; then
-      echo "FAIL: ${label} — expected '${expected}'" >&2
+    if [[ "${expected}" == contains:* ]]; then
+      needle="${expected#contains:}"
+      if ! grep -Fq -- "${needle}" "${out_file}"; then
+        echo "FAIL: ${label} — expected substring '${needle}'" >&2
+        cat "${out_file}" >&2
+        return 1
+      fi
+    elif ! grep -Fxq -- "${expected}" "${out_file}"; then
+      echo "FAIL: ${label} — expected exact line '${expected}'" >&2
       cat "${out_file}" >&2
       return 1
     fi
   done
 
   echo "PASS: ${label}"
+}
+
+run_q_case() {
+  local label="$1"
+  local workdir="$2"
+  local script="$3"
+  local probe="$4"
+  local log_name="$5"
+  shift 5
+
+  local out_file="${TMP_DIR}/${log_name}.log"
+  local rc=0
+  run_q_in_dir "${workdir}" "${script}" "${probe}" "${out_file}" || rc=$?
+  assert_q_output "${label}" "${out_file}" "${rc}" "$@"
+}
+
+run_q_entrypoint_matrix() {
+  local rel_script="$1"
+  local log_prefix="$2"
+  local probe="$3"
+  shift 3
+
+  local spec dir_label workdir script suffix
+  for spec in \
+    "repo root|/work|src/q/${rel_script}|root" \
+    "src/q|/work/src/q|${rel_script}|srcq" \
+    "/tmp|/tmp|/work/src/q/${rel_script}|tmp"
+  do
+    IFS='|' read -r dir_label workdir script suffix <<< "${spec}"
+    run_q_case "${rel_script} from ${dir_label}" "${workdir}" "${script}" "${probe}" "${log_prefix}_${suffix}" "$@"
+  done
 }
 
 emit_compose_probe() {
@@ -107,16 +158,18 @@ emit_compose_probe() {
 
   cat <<EOF
 waitReady:{[p;fn;pred;timeoutSec;connMs] deadline:.z.p + "n"\$1000000000j * timeoutSec; lastState:\`not_attempted; while[.z.p < deadline; hRes:@[{[pt;ms;dummy] (\`ok; hopen (\`\$":127.0.0.1:",string pt; ms))}[p;connMs];::;{ (\`connect_err;x) }]; if[\`ok~first hRes; h:last hRes; r:@[{[handle;f;dummy] (\`ok; f handle)}[h;fn];::;{ (\`ipc_err;x) }]; @[hclose;h;{::}]; if[\`ok~first r; if[pred last r; :last r]; lastState:(\`unexpected; last r)]; if[not \`ok~first r; lastState:r]]; if[not \`ok~first hRes; lastState:hRes]; if[.z.p < deadline; system "sleep 1"]]; -2 "TIMEOUT port ",string[p],": ",.Q.s1 lastState; exit 1};
+isPosInt:{if[not (type x) in -7 -6h; :0b]; 1<=x};
+isRiskReply:{if[not 0h=type x; :0b]; if[2>count x; :0b]; if[not -1h=type x 0; :0b]; if[not -11h=type x 1; :0b]; (x 0) or not null x 1};
 rdbSum:waitReady[${rdb_port};{x "1+1"};{2~x};${timeout_sec};${conn_timeout_ms}];
 -1 "COMPOSE_RDB_${rdb_port}_SUM:",string rdbSum;
 rdbTabs:waitReady[${rdb_port};{all \`orderbook\`trade\`gds_alert in x "tables \`."};{1b~x};${timeout_sec};${conn_timeout_ms}];
 -1 "COMPOSE_RDB_${rdb_port}_TABLES:",string rdbTabs;
-tpSubs:waitReady[${tp_port};{x (\`.u.subCount;::)};{1<=x};${timeout_sec};${conn_timeout_ms}];
--1 "COMPOSE_TP_${tp_port}_SUBS:",string tpSubs;
+tpSubs:waitReady[${tp_port};{x (\`.u.subCount;::)};isPosInt;${timeout_sec};${conn_timeout_ms}];
+-1 "COMPOSE_TP_${tp_port}_SUBS_OK:",string isPosInt tpSubs;
 hdbSum:waitReady[${hdb_port};{x "1+1"};{2~x};${timeout_sec};${conn_timeout_ms}];
 -1 "COMPOSE_HDB_${hdb_port}_SUM:",string hdbSum;
-engRes:waitReady[${eng_port};{x (\`.risk.validateOrder;\`momentum;\`BTCUSD;\`binance;\`buy;1000000j;50000000000j)};{0<count x};${timeout_sec};${conn_timeout_ms}];
--1 "COMPOSE_ENGINE_${eng_port}_OK:",string 0<count engRes;
+engRes:waitReady[${eng_port};{x (\`.risk.validateOrder;\`momentum;\`BTCUSD;\`binance;\`buy;1000000j;50000000000j)};isRiskReply;${timeout_sec};${conn_timeout_ms}];
+-1 "COMPOSE_ENGINE_${eng_port}_OK:",string isRiskReply engRes;
 exit 0
 EOF
 }
@@ -134,7 +187,7 @@ run_compose_probe() {
   local probe_cmd
   probe_cmd="$(compose_probe_shell_cmd "${wall_timeout_sec}")"
 
-  QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" \
+  env -u COMPOSE_PROJECT_NAME QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" \
     exec -T kdb sh -c "${probe_cmd}" < "${probe_file}" >"${out_file}" 2>&1 || rc=$?
   return "${rc}"
 }
@@ -145,7 +198,7 @@ verify_compose_config() {
   config_file="$(mktemp)"
   local rc=0
 
-  QHOME="${KDB_QHOME}" docker compose -f "${compose_file}" config --format json >"${config_file}" 2>&1 || rc=$?
+  env -u COMPOSE_PROJECT_NAME QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${compose_file}" config --format json >"${config_file}" 2>&1 || rc=$?
   if [ "${rc}" -ne 0 ]; then
     echo "FAIL: docker compose config failed for ${compose_file}" >&2
     cat "${config_file}" >&2
@@ -186,19 +239,26 @@ for name, svc in sorted(kdb_services.items()):
 kdb_svc = services.get("kdb") or {}
 ports = kdb_svc.get("ports") or []
 expected_targets = {5010, 5011, 5012, 5013}
-found_targets = {}
+mappings_by_target = {target: [] for target in expected_targets}
 for entry in ports:
     target = int(entry.get("target", 0))
-    if target in expected_targets:
-        found_targets[target] = entry
+    if target in mappings_by_target:
+        mappings_by_target[target].append(entry)
 
-missing = sorted(expected_targets - set(found_targets))
+missing = sorted(target for target, entries in mappings_by_target.items() if not entries)
 if missing:
     print(f"FAIL: rendered Compose kdb service missing advertised ports: {missing}", file=sys.stderr)
     sys.exit(1)
 
 for target in sorted(expected_targets):
-    mapping = found_targets[target]
+    entries = mappings_by_target[target]
+    if len(entries) != 1:
+        print(
+            f"FAIL: port {target} must have exactly one mapping (got {len(entries)}: {entries!r})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    mapping = entries[0]
     host_ip = mapping.get("host_ip")
     published = str(mapping.get("published") or "")
     protocol = mapping.get("protocol", "tcp")
@@ -227,6 +287,9 @@ PY
 }
 
 main() {
+  unset COMPOSE_PROJECT_NAME
+  COMPOSE_PROJECT="$(generate_compose_project)"
+
   if [ ! -f "${LICENSE_FILE}" ]; then
     echo "FAIL: missing Linux q license at ${LICENSE_FILE}" >&2
     exit 1
@@ -235,147 +298,62 @@ main() {
   TMP_DIR="$(mktemp -d)"
   trap on_exit EXIT
 
-  local init_probe
+  local init_probe schema_probe risk_probe tp_probe
   init_probe="$(cat <<'Q'
 -1 "BOOT_ROOT:",.medusa.root; -1 "BOOT_TABLES_OK:",string all `exchange`balance`position`target`order`trade`transaction`datum`flag in tables `.; -1 "BOOT_STATE_OK:",string (0<count .ipc.syncAllow) and (0<count .config.risk.limits) and (100h=type .risk.validateOrder) and (100h=type .tca.initTCASchema) and (100h=type .z.pg);
 Q
 )"
-
-  local out_file rc
-
-  echo "=== 1. Boot init.q from repo root ==="
-  out_file="${TMP_DIR}/init_root.log"
-  rc=0
-  run_q_in_dir "/work" "src/q/init.q" "${init_probe}" "${out_file}" || rc=$?
-  assert_q_output "init.q from repo root" "${out_file}" "${rc}" \
-    "Medusa initialized successfully" \
-    "BOOT_ROOT:/work" \
-    "BOOT_TABLES_OK:1" \
-    "BOOT_STATE_OK:1"
-
-  echo "=== 2. Boot init.q from src/q and arbitrary directory ==="
-  out_file="${TMP_DIR}/init_srcq.log"
-  rc=0
-  run_q_in_dir "/work/src/q" "init.q" "${init_probe}" "${out_file}" || rc=$?
-  assert_q_output "init.q from src/q" "${out_file}" "${rc}" \
-    "Medusa initialized successfully" \
-    "BOOT_ROOT:/work" \
-    "BOOT_TABLES_OK:1" \
-    "BOOT_STATE_OK:1"
-
-  out_file="${TMP_DIR}/init_tmp.log"
-  rc=0
-  run_q_in_dir "/tmp" "/work/src/q/init.q" "${init_probe}" "${out_file}" || rc=$?
-  assert_q_output "init.q from /tmp" "${out_file}" "${rc}" \
-    "Medusa initialized successfully" \
-    "BOOT_ROOT:/work" \
-    "BOOT_TABLES_OK:1" \
-    "BOOT_STATE_OK:1"
-
-  echo "=== 3. Nested loaders and tickerplant from repo root, src/q, and /tmp ==="
-  local schema_probe risk_probe tp_probe
   schema_probe='.qg.initAllTables[]; .qg.validateSchema[]; -1 "SCHEMA_ROOT:",.qg.schemaRoot; -1 "SCHEMA_OK:",string count tables `.;'
   risk_probe="$(cat <<'Q'
-.risk.init[]; -1 "RISK_ROOT:",.risk.loaderRoot; -1 "RISK_OK:",string (100h=type .risk.validateOrder) and 0<count .risk.validateOrder[`momentum;`BTCUSD;`binance;`buy;1000000j;50000000000j];
+isRiskReply:{if[not 0h=type x; :0b]; if[2>count x; :0b]; if[not -1h=type x 0; :0b]; if[not -11h=type x 1; :0b]; (x 0) or not null x 1}; .risk.init[]; -1 "RISK_ROOT:",.risk.loaderRoot; -1 "RISK_OK:",string (100h=type .risk.validateOrder) and isRiskReply .risk.validateOrder[`momentum;`BTCUSD;`binance;`buy;1000000j;50000000000j];
 Q
 )"
   tp_probe='-1 "TP_ROOT:",.tp.root; -1 "TP_OK:",string count .u.t; -1 "TP_IPC_OK:",string 100h=type .z.pg;'
 
-  out_file="${TMP_DIR}/schema_root.log"
-  rc=0
-  run_q_in_dir "/work" "src/q/schema/init.q" "${schema_probe}" "${out_file}" || rc=$?
-  assert_q_output "schema/init.q from repo root" "${out_file}" "${rc}" \
-    "Schema validation passed" \
+  echo "=== 1. Boot init.q from repo root, src/q, and /tmp ==="
+  run_q_entrypoint_matrix "init.q" "init" "${init_probe}" \
+    "Medusa initialized successfully" \
+    "BOOT_ROOT:/work" \
+    "BOOT_TABLES_OK:1" \
+    "BOOT_STATE_OK:1"
+
+  echo "=== 2. Nested loaders and tickerplant from repo root, src/q, and /tmp ==="
+  run_q_entrypoint_matrix "schema/init.q" "schema" "${schema_probe}" \
+    "contains:Schema validation passed" \
     "SCHEMA_ROOT:/work" \
     "SCHEMA_OK:9"
 
-  out_file="${TMP_DIR}/schema_srcq.log"
-  rc=0
-  run_q_in_dir "/work/src/q" "schema/init.q" "${schema_probe}" "${out_file}" || rc=$?
-  assert_q_output "schema/init.q from src/q" "${out_file}" "${rc}" \
-    "Schema validation passed" \
-    "SCHEMA_ROOT:/work" \
-    "SCHEMA_OK:9"
-
-  out_file="${TMP_DIR}/schema_tmp.log"
-  rc=0
-  run_q_in_dir "/tmp" "/work/src/q/schema/init.q" "${schema_probe}" "${out_file}" || rc=$?
-  assert_q_output "schema/init.q from /tmp" "${out_file}" "${rc}" \
-    "Schema validation passed" \
-    "SCHEMA_ROOT:/work" \
-    "SCHEMA_OK:9"
-
-  out_file="${TMP_DIR}/risk_root.log"
-  rc=0
-  run_q_in_dir "/work" "src/q/risk/init.q" "${risk_probe}" "${out_file}" || rc=$?
-  assert_q_output "risk/init.q from repo root" "${out_file}" "${rc}" \
-    "Risk management loaded: .risk namespace" \
+  run_q_entrypoint_matrix "risk/init.q" "risk" "${risk_probe}" \
+    "  Risk management loaded: .risk namespace" \
     "RISK_ROOT:/work" \
     "RISK_OK:1"
 
-  out_file="${TMP_DIR}/risk_srcq.log"
-  rc=0
-  run_q_in_dir "/work/src/q" "risk/init.q" "${risk_probe}" "${out_file}" || rc=$?
-  assert_q_output "risk/init.q from src/q" "${out_file}" "${rc}" \
-    "Risk management loaded: .risk namespace" \
-    "RISK_ROOT:/work" \
-    "RISK_OK:1"
-
-  out_file="${TMP_DIR}/risk_tmp.log"
-  rc=0
-  run_q_in_dir "/tmp" "/work/src/q/risk/init.q" "${risk_probe}" "${out_file}" || rc=$?
-  assert_q_output "risk/init.q from /tmp" "${out_file}" "${rc}" \
-    "Risk management loaded: .risk namespace" \
-    "RISK_ROOT:/work" \
-    "RISK_OK:1"
-
-  out_file="${TMP_DIR}/tp_root.log"
-  rc=0
-  run_q_in_dir "/work" "src/q/tick/tp.q" "${tp_probe}" "${out_file}" || rc=$?
-  assert_q_output "tick/tp.q from repo root" "${out_file}" "${rc}" \
-    "Medusa Tickerplant initialized on port" \
+  run_q_entrypoint_matrix "tick/tp.q" "tp" "${tp_probe}" \
+    "Medusa Tickerplant initialized on port 0" \
     "TP_ROOT:/work" \
     "TP_OK:3" \
     "TP_IPC_OK:1"
 
-  out_file="${TMP_DIR}/tp_srcq.log"
-  rc=0
-  run_q_in_dir "/work/src/q" "tick/tp.q" "${tp_probe}" "${out_file}" || rc=$?
-  assert_q_output "tick/tp.q from src/q" "${out_file}" "${rc}" \
-    "Medusa Tickerplant initialized on port" \
-    "TP_ROOT:/work" \
-    "TP_OK:3" \
-    "TP_IPC_OK:1"
-
-  out_file="${TMP_DIR}/tp_tmp.log"
-  rc=0
-  run_q_in_dir "/tmp" "/work/src/q/tick/tp.q" "${tp_probe}" "${out_file}" || rc=$?
-  assert_q_output "tick/tp.q from /tmp" "${out_file}" "${rc}" \
-    "Medusa Tickerplant initialized on port" \
-    "TP_ROOT:/work" \
-    "TP_OK:3" \
-    "TP_IPC_OK:1"
-
-  echo "=== 4. Rendered Compose configuration verifies 64-bit image and advertised host ports ==="
+  echo "=== 3. Rendered Compose configuration verifies 64-bit image and advertised host ports ==="
   verify_compose_config "${COMPOSE_FILE}"
 
-  echo "=== 5. Compose starts advertised kdb processes and ports ==="
+  echo "=== 4. Compose starts advertised kdb processes and ports ==="
   local kdb_services=()
   local svc
   while IFS= read -r svc; do
     [ -n "${svc}" ] && kdb_services+=("${svc}")
-  done < <(QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" config --services | grep -E '^kdb' || true)
+  done < <(env -u COMPOSE_PROJECT_NAME QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" config --services | grep -E '^kdb' || true)
   if [ "${#kdb_services[@]}" -eq 0 ]; then
     echo "FAIL: no kdb services found in ${COMPOSE_FILE}" >&2
     exit 1
   fi
 
   COMPOSE_STARTED=1
-  QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d "${kdb_services[@]}"
+  env -u COMPOSE_PROJECT_NAME QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d "${kdb_services[@]}"
 
   local port bound
   for port in 5010 5011 5012 5013; do
-    bound="$(QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" port kdb "${port}")"
+    bound="$(env -u COMPOSE_PROJECT_NAME QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" port kdb "${port}")"
     if [ "${bound}" != "127.0.0.1:${port}" ]; then
       echo "FAIL: Compose kdb port ${port} bound to '${bound}', expected '127.0.0.1:${port}'" >&2
       exit 1
@@ -387,15 +365,15 @@ Q
   local compose_out="${TMP_DIR}/compose_out.log"
   emit_compose_probe 5010 5011 5012 5013 "${PROBE_TIMEOUT_SEC}" "${IPC_CONNECT_TIMEOUT_MS}" > "${probe_file}"
 
-  rc=0
+  local rc=0
   run_compose_probe "${probe_file}" "${compose_out}" "${COMPOSE_PROBE_TIMEOUT_SEC}" || rc=$?
-  if [ "${rc}" -ne 0 ] || ! grep -Fq -- "COMPOSE_ENGINE_5013_OK:1" "${compose_out}"; then
+  if [ "${rc}" -ne 0 ] || ! grep -Fxq -- "COMPOSE_ENGINE_5013_OK:1" "${compose_out}"; then
     echo "--- Compose logs ---" >&2
-    QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" logs --no-color >&2 || true
+    env -u COMPOSE_PROJECT_NAME QHOME="${KDB_QHOME}" docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" logs --no-color >&2 || true
   fi
 
   assert_q_output "Compose TP/RDB/HDB/Engine readiness" "${compose_out}" "${rc}" \
-    "COMPOSE_TP_5010_SUBS:1" \
+    "COMPOSE_TP_5010_SUBS_OK:1" \
     "COMPOSE_RDB_5011_SUM:2" \
     "COMPOSE_RDB_5011_TABLES:1" \
     "COMPOSE_HDB_5012_SUM:2" \
