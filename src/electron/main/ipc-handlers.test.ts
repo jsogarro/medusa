@@ -253,6 +253,7 @@ describe('kdb:placeOrder outcome once the request has been issued', () => {
     ['a contradictory rejected status with malformed string filled', () => ({ orderId: 101, status: 'rejected', filled: '1' })],
     ['a contradictory rejected status with null filled', () => ({ orderId: 101, status: 'rejected', filled: null })],
     ['a contradictory rejected status with NaN filled', () => ({ orderId: 101, status: 'rejected', filled: Number.NaN })],
+    ['a contradictory rejected status with undefined filled', () => ({ status: 'rejected', filled: undefined })],
     ['a malformed non-boolean ok field', () => ({ ok: null })],
     ['an uncertain coordinator exception', () => {
       throw new Error('Exchange did not accept order: ORD_G1_1_alpaca')
