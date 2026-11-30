@@ -2030,6 +2030,27 @@ class TestModelRegistry:
         assert "m-demand" in registered
 
     @staticmethod
+    def _start_proxy_server(
+        stack: object,
+        model_dir: Path | None,
+        hits: list[str],
+        rel_root: str,
+    ) -> str:
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
+        stack.callback(server.server_close)  # type: ignore[attr-defined]
+        server.model_dir = model_dir  # type: ignore[attr-defined]
+        server.hits = hits  # type: ignore[attr-defined]
+        server.rel_root = rel_root  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 5.0)  # type: ignore[attr-defined]
+        stack.callback(server.shutdown)  # type: ignore[attr-defined]
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    @staticmethod
     def _disable_mlflow_telemetry_probes(monkeypatch: pytest.MonkeyPatch) -> None:
         import importlib
 
@@ -2792,8 +2813,6 @@ class TestModelRegistry:
         artifact_uri_mode: str,
     ) -> None:
         import contextlib
-        import threading
-        from http.server import ThreadingHTTPServer
         from types import SimpleNamespace
 
         import numpy as np
@@ -2807,26 +2826,12 @@ class TestModelRegistry:
         run_uuid = "a" * 32
         rel_root = f"1/{run_uuid}/artifacts"
 
-        def _start_server(
-            stack: contextlib.ExitStack,
-            model_dir: Path | None,
-            hits: list[str],
-        ) -> str:
-            server = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
-            stack.callback(server.server_close)
-            stack.callback(server.shutdown)
-            server.model_dir = model_dir  # type: ignore[attr-defined]
-            server.hits = hits  # type: ignore[attr-defined]
-            server.rel_root = rel_root  # type: ignore[attr-defined]
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            return f"http://127.0.0.1:{server.server_address[1]}"
-
         prev_tracking = mlflow.get_tracking_uri()
         self._disable_mlflow_telemetry_probes(monkeypatch)
         with contextlib.ExitStack() as stack:
             stack.callback(mlflow.set_tracking_uri, prev_tracking)
-            uri_a = _start_server(stack, storage_a, hits_a)
-            uri_b = _start_server(stack, None, hits_b)
+            uri_a = self._start_proxy_server(stack, storage_a, hits_a, rel_root)
+            uri_b = self._start_proxy_server(stack, None, hits_b, rel_root)
 
             run_artifact_uri = (
                 f"mlflow-artifacts:/{rel_root}"
@@ -3006,6 +3011,164 @@ class TestModelRegistry:
         assert repo is not None
         assert len(seen_calls) == 1
         assert seen_calls[0][1] == {}
+
+    def test_databricks_profile_qualifies_dbfs_artifact_uris_offline(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        import medusa.models.registry as registry_mod
+
+        saved_model_dir = tmp_path / "db_saved_model"
+        mlflow.sklearn.save_model(self._constant_model(66.0), str(saved_model_dir))
+
+        run_uuid = "b" * 32
+        unqualified_root = f"dbfs:/databricks/mlflow-tracking/1/{run_uuid}/artifacts"
+        expected_root = f"dbfs://profile-a@databricks/databricks/mlflow-tracking/1/{run_uuid}/artifacts"
+        expected_model_uri = f"{expected_root}/model"
+
+        run_obj = SimpleNamespace(
+            info=SimpleNamespace(
+                run_id=run_uuid,
+                experiment_id="1",
+                status="FINISHED",
+                start_time=0,
+                artifact_uri=unqualified_root,
+            ),
+            data=SimpleNamespace(params={}, metrics={"sharpe_ratio": 6.6}, tags={}),
+            outputs=None,
+        )
+
+        seen_repo_uris: list[str] = []
+        seen_download_uris: list[str] = []
+
+        class _FakeDbfsRepo:
+            def log_artifact(self, _local_path: str) -> None:
+                return None
+
+            def log_artifacts(self, _local_dir: str, artifact_path: str | None = None) -> None:
+                return None
+
+            def list_artifacts(self, path: str | None = None) -> list[SimpleNamespace]:
+                return [SimpleNamespace(path=f"{path}/MLmodel")]
+
+            def download_artifacts(self, _path: str, **_kwargs: object) -> str:
+                return str(saved_model_dir)
+
+        class _DatabricksFakeClient(_ProxiedRunClient):
+            def get_latest_versions(
+                self,
+                name: str,
+                stages: list[str] | None = None,
+            ) -> list[SimpleNamespace]:
+                return [SimpleNamespace(version="1")]
+
+            def get_model_version_download_uri(self, name: str, version: str) -> str:
+                return f"{unqualified_root}/model"
+
+        def _fake_get_repo(artifact_uri: str) -> _FakeDbfsRepo:
+            seen_repo_uris.append(artifact_uri)
+            return _FakeDbfsRepo()
+
+        def _fake_download_artifacts(
+            *,
+            artifact_uri: str | None = None,
+            **_kwargs: object,
+        ) -> str:
+            assert artifact_uri is not None
+            seen_download_uris.append(artifact_uri)
+            return str(saved_model_dir)
+
+        prev_tracking = mlflow.get_tracking_uri()
+        monkeypatch.setattr(
+            registry_mod,
+            "MlflowClient",
+            lambda tracking_uri, registry_uri=None: _DatabricksFakeClient(
+                tracking_uri,
+                registry_uri,
+                run_obj=run_obj,
+            ),
+        )
+        monkeypatch.setattr(registry_mod, "get_artifact_repository", _fake_get_repo)
+        monkeypatch.setattr(
+            registry_mod.mlflow.artifacts,
+            "download_artifacts",
+            _fake_download_artifacts,
+        )
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        try:
+            reg_a = ModelRegistry(
+                experiment_name="db_exp_a",
+                tracking_uri="databricks://profile-a",
+            )
+            mlflow.set_tracking_uri("databricks://profile-b")
+
+            logged_id = reg_a.log_training_run(
+                model=self._constant_model(66.0),
+                params={"profile": "a"},
+                metrics={"sharpe_ratio": 6.6},
+                model_name="model",
+            )
+            reg_a.log_artifact_from_dict({"profile": "a"}, "cfg.json", run_id=logged_id)
+            best = reg_a.get_best_model(metric="sharpe_ratio", model_name="model")
+            prod = reg_a.get_production_model("prod_model")
+
+            probe = np.array([[0.0]])
+            assert float(best.predict(probe)[0]) == pytest.approx(66.0)
+            assert float(prod.predict(probe)[0]) == pytest.approx(66.0)
+            assert seen_repo_uris == [expected_root, expected_root, expected_root]
+            assert seen_download_uris == [expected_model_uri]
+            assert all("profile-b" not in u for u in seen_repo_uris + seen_download_uris)
+
+            monkeypatch.setattr(registry_mod, "add_databricks_profile_info_to_artifact_uri", None)
+            with pytest.raises(ValueError, match="Cannot qualify DBFS artifact URI"):
+                reg_a._bind_artifact_uri(unqualified_root)
+        finally:
+            mlflow.set_tracking_uri(prev_tracking)
+
+    def test_start_proxy_server_cleans_up_without_hanging_when_thread_start_fails(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import contextlib
+        import threading
+        import time
+        from http.server import ThreadingHTTPServer
+
+        events: list[str] = []
+        orig_close = ThreadingHTTPServer.server_close
+        orig_shutdown = ThreadingHTTPServer.shutdown
+
+        def _spy_close(server: ThreadingHTTPServer) -> None:
+            events.append("server_close")
+            orig_close(server)
+
+        def _spy_shutdown(server: ThreadingHTTPServer) -> None:
+            events.append("shutdown")
+            orig_shutdown(server)
+
+        def _failing_start(_self: threading.Thread) -> None:
+            raise RuntimeError("cannot start thread")
+
+        monkeypatch.setattr(ThreadingHTTPServer, "server_close", _spy_close)
+        monkeypatch.setattr(ThreadingHTTPServer, "shutdown", _spy_shutdown)
+        monkeypatch.setattr(threading.Thread, "start", _failing_start)
+
+        started = time.monotonic()
+        with (
+            pytest.raises(RuntimeError, match="cannot start thread"),
+            contextlib.ExitStack() as stack,
+        ):
+            self._start_proxy_server(stack, tmp_path, [], "1/run/artifacts")
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 2.0
+        assert events == ["server_close"]
 
 
 def test_registry_import_error() -> None:
