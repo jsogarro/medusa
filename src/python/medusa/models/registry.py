@@ -550,20 +550,15 @@ class ModelRegistry:
                 break
         return runs[:max_results]
 
-    def _run_artifact_repo(self, run: Any) -> Any | None:
-        artifact_uri = run.info.artifact_uri
-        scheme = urlsplit(artifact_uri).scheme.lower()
-        if scheme in {"mlflow-artifacts", "file", ""}:
-            bound_root = self._bind_artifact_uri(artifact_uri)
-            return get_artifact_repository(bound_root)
-        return None
+    def _run_artifact_repo(self, run: Any) -> Any:
+        bound_root = self._bind_artifact_uri(run.info.artifact_uri)
+        return get_artifact_repository(bound_root)
 
     def _log_run_model(
         self,
-        run_id: str,
         model: Any,
         model_name: str,
-        artifact_repo: Any | None = None,
+        artifact_repo: Any,
     ) -> None:
         with TemporaryDirectory() as tmpdir:
             pytorch_dir = Path(tmpdir) / "pytorch"
@@ -574,10 +569,7 @@ class ModelRegistry:
             except (MlflowException, TypeError, ValueError, RuntimeError):
                 mlflow.sklearn.save_model(model, str(sklearn_dir))
                 model_dir = sklearn_dir
-            if artifact_repo is not None:
-                artifact_repo.log_artifacts(str(model_dir), artifact_path=model_name)
-            else:
-                self.client.log_artifacts(run_id, str(model_dir), artifact_path=model_name)
+            artifact_repo.log_artifacts(str(model_dir), artifact_path=model_name)
 
     def _find_logged_model_for_run(self, run: Any, model_name: str) -> Any | None:
         outputs = getattr(run, "outputs", None)
@@ -597,12 +589,7 @@ class ModelRegistry:
         if logged_model is not None:
             return logged_model.artifact_location, logged_model.model_id
         artifact_repo = self._run_artifact_repo(run)
-        artifacts = (
-            artifact_repo.list_artifacts(model_name)
-            if artifact_repo is not None
-            else self.client.list_artifacts(run_id, model_name)
-        )
-        if artifacts:
+        if artifact_repo.list_artifacts(model_name):
             return _join_artifact_uri(run.info.artifact_uri, model_name), None
         raise MlflowException(f"Unable to find model '{model_name}' under run '{run_id}'")
 
@@ -663,7 +650,6 @@ class ModelRegistry:
         """
         run = self.client.create_run(experiment_id=self.experiment_id)
         run_id = run.info.run_id
-        artifact_repo = self._run_artifact_repo(run)
         status = "FAILED"
         try:
             timestamp_ms = int(time.time() * 1000)
@@ -682,18 +668,24 @@ class ModelRegistry:
                     tags=tag_entities,
                 )
 
-            if model_name:
-                self._log_run_model(run_id, model, model_name, artifact_repo=artifact_repo)
-
+            existing_artifacts: list[Path] = []
             if artifacts:
                 for artifact_path in artifacts:
-                    if Path(artifact_path).exists():
-                        if artifact_repo is not None:
-                            artifact_repo.log_artifact(str(artifact_path))
-                        else:
-                            self.client.log_artifact(run_id, str(artifact_path))
+                    candidate = Path(artifact_path)
+                    if candidate.exists():
+                        existing_artifacts.append(candidate)
                     else:
                         logger.warning(f"Artifact not found: {artifact_path}")
+
+            if model_name or existing_artifacts:
+                artifact_repo = self._run_artifact_repo(run)
+                if model_name:
+                    self._log_run_model(model, model_name, artifact_repo)
+                for candidate in existing_artifacts:
+                    if candidate.is_dir():
+                        artifact_repo.log_artifacts(str(candidate), artifact_path=candidate.name)
+                    else:
+                        artifact_repo.log_artifact(str(candidate))
             status = "FINISHED"
         finally:
             self.client.set_terminated(run_id, status=status)
@@ -779,26 +771,13 @@ class ModelRegistry:
             return self._download_uri_and_load_model(logged_model.artifact_location)
 
         artifact_repo = self._run_artifact_repo(best_run)
-        artifacts = (
-            artifact_repo.list_artifacts(model_name)
-            if artifact_repo is not None
-            else self.client.list_artifacts(best_run_id, model_name)
-        )
-        if artifacts:
+        if artifact_repo.list_artifacts(model_name):
             if urlsplit(best_run.info.artifact_uri).scheme.lower() == "file":
                 return self._download_uri_and_load_model(
                     _join_artifact_uri(best_run.info.artifact_uri, model_name)
                 )
             with TemporaryDirectory() as tmpdir:
-                local_model_path = (
-                    artifact_repo.download_artifacts(model_name, dst_path=tmpdir)
-                    if artifact_repo is not None
-                    else self.client.download_artifacts(
-                        best_run_id,
-                        model_name,
-                        dst_path=tmpdir,
-                    )
-                )
+                local_model_path = artifact_repo.download_artifacts(model_name, dst_path=tmpdir)
                 return self._load_model_from_local_path(local_model_path)
 
         raise ValueError(f"Model '{model_name}' not found in best run '{best_run_id}'")
@@ -954,7 +933,4 @@ class ModelRegistry:
             with path.open("w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
 
-            if artifact_repo is not None:
-                artifact_repo.log_artifact(str(path))
-            else:
-                self.client.log_artifact(run_id, str(path))
+            artifact_repo.log_artifact(str(path))

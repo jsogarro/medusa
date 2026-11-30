@@ -2030,6 +2030,17 @@ class TestModelRegistry:
         assert "m-demand" in registered
 
     @staticmethod
+    def _disable_mlflow_telemetry_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+        import importlib
+
+        try:
+            telemetry_client = importlib.import_module("mlflow.telemetry.client")
+        except ImportError:
+            return
+        if hasattr(telemetry_client, "_fetch_server_info"):
+            monkeypatch.setattr(telemetry_client, "_fetch_server_info", lambda _uri: None)
+
+    @staticmethod
     def _constant_model(value: float) -> object:
         import numpy as np
         from sklearn.dummy import DummyRegressor
@@ -2525,6 +2536,7 @@ class TestModelRegistry:
                 return f"mlflow-artifacts:/{rel_root}"
 
         prev_tracking = mlflow.get_tracking_uri()
+        self._disable_mlflow_telemetry_probes(monkeypatch)
         monkeypatch.setattr(registry_mod, "MlflowClient", _ProxyClient)
         monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
         try:
@@ -2653,8 +2665,8 @@ class TestModelRegistry:
                     outputs=None,
                 )
 
-            def list_artifacts(self, run_id: str, path: str | None = None) -> list[SimpleNamespace]:
-                return [SimpleNamespace(path=f"{path}/MLmodel")]
+            def list_artifacts(self, *_args: object, **_kwargs: object) -> list[SimpleNamespace]:
+                raise AssertionError("Must use instance-bound artifact repo, not client fallback")
 
             def create_registered_model(self, name: str) -> None:
                 return None
@@ -2678,13 +2690,25 @@ class TestModelRegistry:
             ) -> None:
                 return None
 
+        seen_repo_uris: list[str] = []
+
+        class _S3FakeRepo:
+            def list_artifacts(self, path: str | None = None) -> list[SimpleNamespace]:
+                return [SimpleNamespace(path=f"{path}/MLmodel")]
+
+        def _fake_get_repo(artifact_uri: str) -> _S3FakeRepo:
+            seen_repo_uris.append(artifact_uri)
+            return _S3FakeRepo()
+
         with monkeypatch.context() as mp:
             mp.setattr(registry_mod, "MlflowClient", _S3FakeClient)
+            mp.setattr(registry_mod, "get_artifact_repository", _fake_get_repo)
             mp.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
             mp.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
             s3_reg = ModelRegistry(experiment_name="s3_exp", tracking_uri="http://127.0.0.1:5000")
             s3_reg.register_model("run1", "my model", "s3_reg_model", stage="production")
 
+        assert seen_repo_uris == ["s3://medusa-bucket/exp/run1/artifacts"]
         assert seen_sources == ["s3://medusa-bucket/exp/run1/artifacts/my model"]
 
         # End-to-end SQLite store with space in model_name also round-trips cleanly.
@@ -2760,18 +2784,19 @@ class TestModelRegistry:
         prod = reg.get_production_model("special_prod")
         assert float(prod.predict(probe)[0]) == pytest.approx(44.0)
 
+    @pytest.mark.parametrize("artifact_uri_mode", ["mlflow-artifacts", "direct-http"])
     def test_proxied_server_ab_isolates_log_training_run_and_get_best_model(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        artifact_uri_mode: str,
     ) -> None:
+        import contextlib
         import threading
         from http.server import ThreadingHTTPServer
         from types import SimpleNamespace
 
         import numpy as np
-        from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
-        from mlflow.tracking._tracking_service import utils as tracking_utils
 
         import medusa.models.registry as registry_mod
 
@@ -2782,50 +2807,55 @@ class TestModelRegistry:
         run_uuid = "a" * 32
         rel_root = f"1/{run_uuid}/artifacts"
 
-        server_a = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
-        server_a.model_dir = storage_a  # type: ignore[attr-defined]
-        server_a.hits = hits_a  # type: ignore[attr-defined]
-        server_a.rel_root = rel_root  # type: ignore[attr-defined]
-
-        server_b = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
-        server_b.model_dir = None  # type: ignore[attr-defined]
-        server_b.hits = hits_b  # type: ignore[attr-defined]
-        server_b.rel_root = rel_root  # type: ignore[attr-defined]
-
-        threading.Thread(target=server_a.serve_forever, daemon=True).start()
-        threading.Thread(target=server_b.serve_forever, daemon=True).start()
-
-        uri_a = f"http://127.0.0.1:{server_a.server_address[1]}"
-        uri_b = f"http://127.0.0.1:{server_b.server_address[1]}"
-
-        run_obj = SimpleNamespace(
-            info=SimpleNamespace(
-                run_id=run_uuid,
-                experiment_id="1",
-                status="FINISHED",
-                start_time=0,
-                artifact_uri=f"mlflow-artifacts:/{rel_root}",
-            ),
-            data=SimpleNamespace(params={}, metrics={"sharpe_ratio": 8.8}, tags={}),
-            outputs=None,
-        )
+        def _start_server(
+            stack: contextlib.ExitStack,
+            model_dir: Path | None,
+            hits: list[str],
+        ) -> str:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            server.model_dir = model_dir  # type: ignore[attr-defined]
+            server.hits = hits  # type: ignore[attr-defined]
+            server.rel_root = rel_root  # type: ignore[attr-defined]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            return f"http://127.0.0.1:{server.server_address[1]}"
 
         prev_tracking = mlflow.get_tracking_uri()
-        monkeypatch.setattr(
-            registry_mod,
-            "MlflowClient",
-            lambda tracking_uri, registry_uri=None: _ProxiedRunClient(
-                tracking_uri,
-                registry_uri,
-                run_obj=run_obj,
-            ),
-        )
-        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
-        poisoned_repo = get_artifact_repository(
-            f"{uri_b}/api/2.0/mlflow-artifacts/artifacts/{rel_root}"
-        )
-        tracking_utils._artifact_repos_cache[run_uuid] = poisoned_repo
-        try:
+        self._disable_mlflow_telemetry_probes(monkeypatch)
+        with contextlib.ExitStack() as stack:
+            stack.callback(mlflow.set_tracking_uri, prev_tracking)
+            uri_a = _start_server(stack, storage_a, hits_a)
+            uri_b = _start_server(stack, None, hits_b)
+
+            run_artifact_uri = (
+                f"mlflow-artifacts:/{rel_root}"
+                if artifact_uri_mode == "mlflow-artifacts"
+                else f"{uri_a}/api/2.0/mlflow-artifacts/artifacts/{rel_root}"
+            )
+            run_obj = SimpleNamespace(
+                info=SimpleNamespace(
+                    run_id=run_uuid,
+                    experiment_id="1",
+                    status="FINISHED",
+                    start_time=0,
+                    artifact_uri=run_artifact_uri,
+                ),
+                data=SimpleNamespace(params={}, metrics={"sharpe_ratio": 8.8}, tags={}),
+                outputs=None,
+            )
+
+            monkeypatch.setattr(
+                registry_mod,
+                "MlflowClient",
+                lambda tracking_uri, registry_uri=None: _ProxiedRunClient(
+                    tracking_uri,
+                    registry_uri,
+                    run_obj=run_obj,
+                ),
+            )
+            monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+
             reg_a = ModelRegistry(experiment_name="proxied_a", tracking_uri=uri_a)
             mlflow.set_tracking_uri(uri_b)
 
@@ -2848,13 +2878,56 @@ class TestModelRegistry:
             assert _json.loads((storage_a / "cfg.json").read_text(encoding="utf-8")) == {"cfg": "a"}
             assert hits_a
             assert hits_b == []
-        finally:
-            tracking_utils._artifact_repos_cache.pop(run_uuid, None)
-            mlflow.set_tracking_uri(prev_tracking)
-            server_a.shutdown()
-            server_b.shutdown()
-            server_a.server_close()
-            server_b.server_close()
+
+    def test_log_training_run_repo_construction_error_marks_run_failed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        reg = ModelRegistry(
+            experiment_name="repo_err_exp",
+            tracking_uri=str(tmp_path / "repo_err_store"),
+        )
+
+        def _broken_repo(_run: object) -> object:
+            raise RuntimeError("artifact backend unavailable")
+
+        monkeypatch.setattr(reg, "_run_artifact_repo", _broken_repo)
+
+        with pytest.raises(RuntimeError, match="artifact backend unavailable"):
+            reg.log_training_run(
+                model=self._constant_model(1.0),
+                params={"lr": 0.1},
+                metrics={"sharpe_ratio": 1.0},
+                model_name="model",
+            )
+
+        runs = reg.client.search_runs(experiment_ids=[reg.experiment_id])
+        assert len(runs) == 1
+        assert runs[0].info.status == "FAILED"
+
+    def test_log_training_run_uploads_directory_artifacts_under_basename(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        reg = ModelRegistry(
+            experiment_name="dir_artifact_exp",
+            tracking_uri=str(tmp_path / "dir_artifact_store"),
+        )
+        report_dir = tmp_path / "reports"
+        nested_file = report_dir / "nested" / "summary.txt"
+        nested_file.parent.mkdir(parents=True)
+        nested_file.write_text("nested-report-content", encoding="utf-8")
+
+        run_id = reg.log_training_run(
+            model={"m": 1},
+            params={"k": "v"},
+            metrics={"sharpe_ratio": 1.5},
+            artifacts=[str(report_dir)],
+        )
+
+        downloaded = Path(reg.client.download_artifacts(run_id, "reports/nested/summary.txt"))
+        assert downloaded.read_text(encoding="utf-8") == "nested-report-content"
 
     def test_artifact_proxy_handler_rejects_outside_sentinel_paths(
         self,
