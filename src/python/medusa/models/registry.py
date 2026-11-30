@@ -49,21 +49,35 @@ def _sqlite_uri_for_path(db_path: Path) -> str:
     return f"sqlite:///{quote(db_path.as_posix(), safe='/:')}"
 
 
-def _local_sqlite_db_path(tracking_uri: str) -> Path | None:
+def _raw_local_sqlite_db_path(tracking_uri: str) -> Path | None:
     if tracking_uri[:10].lower() != "sqlite:///":
         return None
     raw_path = tracking_uri[10:].split("?", 1)[0]
     if not raw_path or raw_path == ":memory:":
         return None
-    return Path(unquote(raw_path)).expanduser().resolve()
+    return Path(unquote(raw_path)).expanduser()
+
+
+def _local_sqlite_db_path(tracking_uri: str) -> Path | None:
+    raw_path = _raw_local_sqlite_db_path(tracking_uri)
+    return raw_path.resolve() if raw_path is not None else None
 
 
 def _find_stale_staging_files(db_path: Path) -> list[Path]:
-    parent = db_path.parent
-    if not parent.is_dir():
-        return []
-    prefix = f"{db_path.name}.migrating"
-    return sorted(entry for entry in parent.iterdir() if entry.name.startswith(prefix))
+    candidates = [db_path]
+    resolved = db_path.resolve()
+    if resolved != db_path:
+        candidates.append(resolved)
+    found: set[Path] = set()
+    for candidate in candidates:
+        parent = candidate.parent
+        if not parent.is_dir():
+            continue
+        prefix = f"{candidate.name}.migrating"
+        for entry in parent.iterdir():
+            if entry.name.startswith(prefix):
+                found.add(entry)
+    return sorted(found)
 
 
 def _raise_stale_staging_error(db_path: Path, staging_files: list[Path]) -> None:
@@ -80,6 +94,11 @@ def _ensure_no_stale_staging(db_path: Path) -> None:
     staging_files = _find_stale_staging_files(db_path)
     if staging_files:
         _raise_stale_staging_error(db_path, staging_files)
+    if db_path.is_symlink():
+        raise ValueError(
+            f"Symlinked SQLite database '{db_path}' is not supported; "
+            "pass the target database path or directory directly."
+        )
 
 
 def _is_run_uuid(name: str) -> bool:
@@ -89,13 +108,16 @@ def _is_run_uuid(name: str) -> bool:
 def _is_allowed_sqlite_store_entry(entry: os.DirEntry[str], db_name: str) -> bool:
     name = entry.name
     if name == "artifacts":
-        return entry.is_dir()
+        return entry.is_dir(follow_symlinks=False)
     if entry.is_dir():
+        return False
+    if name == db_name:
+        return True
+    if entry.is_symlink():
         return False
     return (
         name
         in {
-            db_name,
             f"{db_name}-wal",
             f"{db_name}-shm",
             f"{db_name}-journal",
@@ -105,20 +127,71 @@ def _is_allowed_sqlite_store_entry(entry: os.DirEntry[str], db_name: str) -> boo
     )
 
 
+def _is_logged_model_dir(model_dir: Path) -> bool:
+    if model_dir.name.startswith("m-"):
+        return True
+    meta_path = model_dir / "meta.yaml"
+    if not meta_path.is_file():
+        return False
+    try:
+        text = meta_path.read_text(encoding="utf-8")
+    except OSError:
+        return True
+    return any(
+        line.lstrip().startswith(("model_id:", "experiment_id:")) for line in text.splitlines()
+    )
+
+
 def _is_legacy_entity_subdir(local_dir: Path) -> bool:
     if (local_dir / "meta.yaml").is_file() or local_dir.name == ".trash":
         return True
     with os.scandir(local_dir) as entries:
-        child_names = {entry.name for entry in entries if entry.is_dir()}
+        child_dirs = [Path(entry.path) for entry in entries if entry.is_dir()]
+    child_names = {child.name for child in child_dirs}
     if _RUN_DATA_DIRS.issubset(child_names) or (
         _is_run_uuid(local_dir.name) and bool(_RUN_DATA_DIRS.intersection(child_names))
     ):
         return True
-    for name in child_names:
+    for child in child_dirs:
+        name = child.name
         if _is_run_uuid(name):
             return True
         if name.startswith("version-") and name.removeprefix("version-").isdigit():
             return True
+        if name == "models":
+            with os.scandir(child) as model_entries:
+                model_dirs = [Path(entry.path) for entry in model_entries if entry.is_dir()]
+            if local_dir.name.isdigit() and model_dirs:
+                return True
+            if any(_is_logged_model_dir(model_dir) for model_dir in model_dirs):
+                return True
+    return False
+
+
+def _is_proven_legacy_file_store_root(local_dir: Path) -> bool:
+    with os.scandir(local_dir) as entries:
+        child_dirs = [Path(entry.path) for entry in entries if entry.is_dir()]
+    for child in child_dirs:
+        if child.name.isdigit() and (child / "meta.yaml").is_file():
+            return True
+        if child.name == ".trash":
+            with os.scandir(child) as trashed:
+                if any(
+                    entry.is_dir()
+                    and entry.name.isdigit()
+                    and (Path(entry.path) / "meta.yaml").is_file()
+                    for entry in trashed
+                ):
+                    return True
+        if child.name == "models" and not local_dir.name.isdigit():
+            with os.scandir(child) as model_entries:
+                if any(
+                    entry.is_dir()
+                    and (Path(entry.path) / "meta.yaml").is_file()
+                    and not _is_logged_model_dir(Path(entry.path))
+                    for entry in model_entries
+                ):
+                    return True
     return False
 
 
@@ -140,7 +213,8 @@ def _handle_existing_file_store(source_dir: Path, db_path: Path) -> tuple[str, s
             "legacy MLflow store instead; refusing to open SQLite or direct file-store "
             "access on a subdirectory."
         )
-    if os.environ.get("MLFLOW_ALLOW_FILE_STORE", "").lower() in {"true", "1"}:
+    is_proven_legacy = _is_proven_legacy_file_store_root(source_dir)
+    if is_proven_legacy and os.environ.get("MLFLOW_ALLOW_FILE_STORE", "").lower() in {"true", "1"}:
         return source_dir.as_uri(), None
     details: list[str] = []
     if db_path.is_file():
@@ -153,6 +227,14 @@ def _handle_existing_file_store(source_dir: Path, db_path: Path) -> tuple[str, s
         staging_list = ", ".join(str(path) for path in staging_files)
         details.append(f"Stale migration staging file(s) also exist ({staging_list}).")
     detail_text = f" {' '.join(details)}" if details else ""
+    if not is_proven_legacy:
+        raise ValueError(
+            f"Unexpected non-SQLite entries detected in '{source_dir}'.{detail_text} "
+            f"Manual migration is required before opening SQLite at '{db_path}'; "
+            "refusing to open SQLite or switch to the legacy file store automatically. "
+            "Inspect the directory and pass an explicit SQLite tracking URI (keeping any "
+            "legacy directory in place to preserve existing run artifact paths)."
+        )
     raise ValueError(
         f"Legacy MLflow file store detected at '{source_dir}'.{detail_text} "
         f"Manual migration is required before opening SQLite at '{db_path}'. "
@@ -191,16 +273,17 @@ def _normalize_sqlite_uri(tracking_uri: str) -> tuple[str, str | None]:
             "Fragments and unencoded '#' characters are not supported in SQLite tracking URIs; "
             "percent-encode literal '#' characters as '%23'."
         )
-    db_path = _local_sqlite_db_path(tracking_uri)
-    if db_path is not None:
-        _ensure_no_stale_staging(db_path)
+    raw_db_path = _raw_local_sqlite_db_path(tracking_uri)
+    if raw_db_path is not None:
+        _ensure_no_stale_staging(raw_db_path)
+        db_path = raw_db_path.resolve()
         db_path.parent.mkdir(parents=True, exist_ok=True)
         return tracking_uri, (db_path.parent / "artifacts").as_uri()
     return tracking_uri, None
 
 
 def _normalize_default_tracking_uri() -> tuple[str, str | None]:
-    default_db = Path("mlflow.db").resolve()
+    default_db = Path.cwd().resolve() / "mlflow.db"
     legacy_dir = Path("mlruns").resolve()
     if _has_existing_file_store(legacy_dir):
         return _handle_existing_file_store(legacy_dir, default_db)

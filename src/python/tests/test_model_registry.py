@@ -1754,7 +1754,7 @@ class TestModelRegistry:
             unreadable_root.chmod(0o700)
         assert not (unreadable_root / "mlflow.db").exists()
 
-        # Unreadable child experiment subdir still fails closed without opening SQLite.
+        # Unreadable child experiment subdir propagates PermissionError without opening SQLite.
         store_dir = tmp_path / "unreadable_child_store"
         blocked_exp = store_dir / "12"
         blocked_exp.mkdir(parents=True)
@@ -1764,11 +1764,170 @@ class TestModelRegistry:
             with monkeypatch.context() as spy:
                 spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
                 spy.setattr(registry_mod, "MlflowClient", _forbid_open)
-                with pytest.raises(ValueError, match="Manual migration is required"):
+                with pytest.raises(PermissionError):
                     ModelRegistry(experiment_name="chmod_child_exp", tracking_uri=str(store_dir))
             assert not (store_dir / "mlflow.db").exists()
         finally:
             blocked_exp.chmod(0o700)
+
+    @pytest.mark.parametrize("opt_in_value", ["true", "1"])
+    def test_sqlite_store_with_ds_store_under_opt_in_never_selects_file_store(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_model: dict,
+        opt_in_value: str,
+    ) -> None:
+        from urllib.parse import quote
+
+        import medusa.models.registry as registry_mod
+
+        store_dir = tmp_path / "sqlite_with_ds_store"
+        reg = ModelRegistry(experiment_name="persisted_sqlite_exp", tracking_uri=str(store_dir))
+        run_id = reg.log_training_run(
+            model=mock_model,
+            params={"source": "sqlite"},
+            metrics={"sharpe": 3.4},
+        )
+        (store_dir / ".DS_Store").write_bytes(b"finder-metadata")
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError(
+                "Must not select FileStore or open client for SQLite DB + .DS_Store"
+            )
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(ValueError, match="Unexpected non-SQLite entries") as exc_info:
+                ModelRegistry(experiment_name="persisted_sqlite_exp", tracking_uri=str(store_dir))
+
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+        assert not (store_dir / "0").exists()
+        assert not (store_dir / ".trash").exists()
+
+        sqlite_uri = f"sqlite:///{quote((store_dir / 'mlflow.db').resolve().as_posix(), safe='/:')}"
+        client = mlflow.tracking.MlflowClient(tracking_uri=sqlite_uri)
+        preserved = client.get_run(run_id)
+        assert preserved.data.params["source"] == "sqlite"
+        assert preserved.data.metrics["sharpe"] == 3.4
+
+    @pytest.mark.parametrize("opt_in_value", ["true", "1"])
+    @pytest.mark.parametrize(
+        ("model_dirname", "meta_content"),
+        [
+            (
+                "m-5344722f02c44b02a87f21bcb89f09e1",
+                "experiment_id: '12'\nmodel_id: m-5344722f02c44b02a87f21bcb89f09e1\nname: alpha\n",
+            ),
+            (
+                "custom-model-id",
+                "name: custom\n",
+            ),
+        ],
+    )
+    def test_opt_in_rejects_damaged_experiment_with_logged_model_and_no_exp_meta(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        opt_in_value: str,
+        model_dirname: str,
+        meta_content: str,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        exp_dir = tmp_path / "legacy_root" / "12"
+        model_dir = exp_dir / "models" / model_dirname
+        model_dir.mkdir(parents=True)
+        (model_dir / "meta.yaml").write_text(meta_content, encoding="utf-8")
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("Must not open FileStore or SQLite on damaged experiment 12")
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            for target in (str(exp_dir), exp_dir.as_uri()):
+                with pytest.raises(ValueError, match="subdirectory") as exc_info:
+                    ModelRegistry(experiment_name="damaged_exp_models", tracking_uri=target)
+                self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+
+        assert not (exp_dir / ".trash").exists()
+        assert not (exp_dir / "0").exists()
+        assert not (exp_dir / "mlflow.db").exists()
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["default_cwd", "explicit_local", "explicit_file_uri", "explicit_sqlite_uri"],
+    )
+    def test_symlinked_mlflow_db_with_target_stale_staging_refuses_before_sqlite(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_model: dict,
+        mode: str,
+    ) -> None:
+        from urllib.parse import quote
+
+        import medusa.models.registry as registry_mod
+
+        real_dir = tmp_path / "real"
+        real_reg = ModelRegistry(experiment_name="real_sqlite_exp", tracking_uri=str(real_dir))
+        run_id = real_reg.log_training_run(
+            model=mock_model,
+            params={"origin": "real_db"},
+            metrics={"sharpe": 2.6},
+        )
+        real_db = real_dir / "mlflow.db"
+        staging = real_dir / "mlflow.db.migrating"
+        staging.write_bytes(b"real-stale-staging")
+
+        alias_dir = tmp_path / "alias"
+        alias_dir.mkdir()
+        alias_db = alias_dir / "mlflow.db"
+        alias_db.symlink_to(real_db)
+
+        if mode == "default_cwd":
+            monkeypatch.chdir(alias_dir)
+            tracking_uri: str | None = None
+        elif mode == "explicit_local":
+            tracking_uri = str(alias_dir)
+        elif mode == "explicit_file_uri":
+            tracking_uri = alias_dir.as_uri()
+        else:
+            tracking_uri = f"sqlite:///{quote(alias_db.as_posix(), safe='/:')}"
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError(
+                "Must not open SQLite when symlinked DB target has stale staging"
+            )
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(ValueError, match="migrating") as exc_info:
+                ModelRegistry(experiment_name="real_sqlite_exp", tracking_uri=tracking_uri)
+
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+        assert staging.read_bytes() == b"real-stale-staging"
+
+        # Even without a staging file, a symlinked DB still refuses before opening SQLite.
+        staging.unlink()
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(ValueError, match="[Ss]ymlink"):
+                ModelRegistry(experiment_name="real_sqlite_exp", tracking_uri=tracking_uri)
+
+        real_uri = f"sqlite:///{quote(real_db.resolve().as_posix(), safe='/:')}"
+        client = mlflow.tracking.MlflowClient(tracking_uri=real_uri)
+        preserved = client.get_run(run_id)
+        assert preserved.data.params["origin"] == "real_db"
+        assert preserved.data.metrics["sharpe"] == 2.6
 
 
 def test_registry_import_error() -> None:
