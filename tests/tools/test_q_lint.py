@@ -174,6 +174,94 @@ def test_baseline_multiset_and_empty_baseline(tmp_path: Path) -> None:
     assert _run_linter("--baseline", str(baseline), str(q_dir)).returncode == 1
 
 
+def test_top_level_global_rebind_alias_and_lambda_global_resolution(tmp_path: Path) -> None:
+    sample = tmp_path / "global_resolution.q"
+    sample.write_text(
+        "topBin:{[x;y] x + y};\n"
+        "r1:@[topBin; (1; 2); {0}];\n"
+        "topBin:sum;\n"
+        "r2:@[topBin; (1; 2); {0}];\n"
+        "condBin:{[x;y] x + y};\n"
+        "if[1b; condBin:sum];\n"
+        "r3:@[condBin; (1; 2); {0}];\n"
+        "r4:@[lateBin; (1; 2); {0}];\n"
+        "lateBin:{[x;y] x + y};\n"
+        "\\d .nsAlias\n"
+        "binFn:{[x;y] x + y};\n"
+        "aliasFn:binFn;\n"
+        "r5:@[aliasFn; (1; 2); {0}];\n"
+        "defInLambda:{[] .nsAlias.fromLambda:{[x;y] x + y}; gFromLambda::{[x;y] x + y}};\n"
+        "r6:@[.nsAlias.fromLambda; (1; 2); {0}];\n"
+        "r7:@[gFromLambda; (1; 2); {0}];\n"
+        "\\d .\n",
+        encoding="utf-8",
+    )
+    proc = _run_linter(str(sample))
+    assert proc.returncode == 1
+    assert proc.stdout.strip().splitlines() == [
+        f"{sample.as_posix()}:2:unary-protected-apply",
+        f"{sample.as_posix()}:8:unary-protected-apply",
+        f"{sample.as_posix()}:13:unary-protected-apply",
+        f"{sample.as_posix()}:15:unary-protected-apply",
+        f"{sample.as_posix()}:16:unary-protected-apply",
+    ]
+
+
+def test_local_alias_branch_and_post_call_shadow_resolution(tmp_path: Path) -> None:
+    sample = tmp_path / "local_resolution.q"
+    sample.write_text(
+        "\\d .nsLocal\n"
+        "nsBin:{[x;y] x + y};\n"
+        "useAliases:{[]\n"
+        "  a:{[x;y] x + y};\n"
+        "  b:a;\n"
+        "  r1:@[b; (1; 2); {0}];\n"
+        "  c:.nsLocal.nsBin;\n"
+        "  r2:@[c; (1; 2); {0}];\n"
+        "  d:nsBin;\n"
+        "  r3:@[d; (1; 2); {0}];\n"
+        "  h:{[x;y] x + y};\n"
+        "  if[1b; h:sum];\n"
+        "  r4:@[h; (1; 2); {0}];\n"
+        "  (r1; r2; r3; r4)\n"
+        " };\n"
+        "postCallLocalShadowsGlobal:{[]\n"
+        "  r:@[nsBin; (1; 2); {0}];\n"
+        "  nsBin:sum;\n"
+        "  r\n"
+        " };\n"
+        "\\d .\n",
+        encoding="utf-8",
+    )
+    proc = _run_linter(str(sample))
+    assert proc.returncode == 1
+    assert proc.stdout.strip().splitlines() == [
+        f"{sample.as_posix()}:6:unary-protected-apply",
+        f"{sample.as_posix()}:8:unary-protected-apply",
+        f"{sample.as_posix()}:10:unary-protected-apply",
+    ]
+
+
+def test_lambda_uses_global_alias_captured_before_rebind(tmp_path: Path) -> None:
+    sample = tmp_path / "global_alias_in_lambda.q"
+    sample.write_text(
+        "f:{[x;y] x + y};\n"
+        "g:f;\n"
+        "f:sum;\n"
+        "callAlias:{[]\n"
+        "  r1:@[g; (1; 2); {0}];\n"
+        "  r2:@[f; (1; 2); {0}];\n"
+        "  (r1; r2)\n"
+        " };\n",
+        encoding="utf-8",
+    )
+    proc = _run_linter(str(sample))
+    assert proc.returncode == 1
+    assert proc.stdout.strip().splitlines() == [
+        f"{sample.as_posix()}:5:unary-protected-apply",
+    ]
+
+
 def test_repo_default_run_passes() -> None:
     """Default repo invocation passes whether the baseline still has debt or is empty."""
     proc = _run_linter()
