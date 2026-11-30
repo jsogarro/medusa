@@ -12,14 +12,17 @@ resolveRoot:{[]
   envRoot:getenv `MEDUSA_ROOT;
   if[(0<count envRoot) and not ()~key hsym `$envRoot,"/src/q/init.q"; :envRoot];
   cwd:first system "pwd";
+  f:string .z.f;
+  if[0<count f;
+    fullPath:$["/"~first f; f; cwd,"/",f];
+    if[fullPath like "*/src/q/*";
+      root:(last ss[fullPath;"/src/q/"])#fullPath;
+      if[not ()~key hsym `$root,"/src/q/init.q"; :root]
+    ]
+  ];
   cands:(cwd; cwd,"/.."; cwd,"/../.."; cwd,"/../../..");
   hits:cands where {not ()~key hsym `$x,"/src/q/init.q"} each cands;
   if[0<count hits; :first hits];
-  f:string .z.f;
-  if[f like "*/src/q/*";
-    root:(first ss[f;"/src/q/"])#f;
-    if[not ()~key hsym `$root,"/src/q/init.q"; :root]
-  ];
   '"Cannot resolve Medusa repo root for src/q/init.q"
  };
 

@@ -96,12 +96,26 @@ init:{[]
   / Parse command line
   parseArgs[];
 
-  / Load schema (works from repo root, src/q, or MEDUSA_ROOT)
+  / Load schema (prefers MEDUSA_ROOT, then launched script path, then CWD)
   -1 "Loading schema...";
   symPath:{[]
     envRoot:getenv `MEDUSA_ROOT;
     if[(0<count envRoot) and not ()~key hsym `$envRoot,"/src/q/tick/sym.q"; :envRoot,"/src/q/tick/sym.q"];
     cwd:first system "pwd";
+    f:string .z.f;
+    if[0<count f;
+      fullPath:$["/"~first f; f; cwd,"/",f];
+      if[fullPath like "*/src/q/*";
+        root:(last ss[fullPath;"/src/q/"])#fullPath;
+        cand:root,"/src/q/tick/sym.q";
+        if[not ()~key hsym `$cand; :cand]
+      ];
+      if["/" in fullPath;
+        dir:(last where "/"=fullPath)#fullPath;
+        cand:dir,"/sym.q";
+        if[not ()~key hsym `$cand; :cand]
+      ]
+    ];
     cands:(cwd,"/src/q/tick/sym.q"; cwd,"/tick/sym.q"; cwd,"/sym.q");
     hits:cands where {not ()~key hsym `$x} each cands;
     if[0<count hits; :first hits];
