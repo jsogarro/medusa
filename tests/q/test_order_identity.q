@@ -1,0 +1,311 @@
+/ T1.0: Public order identity before cancellation (Q7, E6, XI-3)
+/ Placement returns one public coordinator ID regardless of adapter native ID type.
+/ Cancellation takes the public ID, resolves venue and native ID/type server-side,
+/ keeps dry-run cancels local, never routes unknown IDs, isolates shared native IDs
+/ across venues, treats negative receipts as failures, and propagates public IDs to algo children.
+
+\l tests/q/test_framework.q
+\l src/q/lib/logger.q
+\l src/q/schema/types.q
+\l src/q/exchange/base.q
+\l src/q/exchange/registry.q
+\l src/q/exchange/stub.q
+\l src/q/exchange/coordinator.q
+\l src/q/risk/init.q
+\l src/q/algo/schema.q
+\l src/q/algo/engine.q
+
+.toid.placeLog:();
+.toid.cancelLog:();
+.toid.nextNum:100j;
+.toid.nextSym:200j;
+.toid.cancelResp:()!();
+.toid.origValidate:.risk.validateOrder;
+
+.toid.mkImpl:{[placeFn;cancelFn]
+  `placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition!(
+    placeFn; cancelFn; {x}; {x}; {x}; {x})
+ };
+
+.toid.placeNumeric:{[ex;pair;ot;side;price;qty]
+  .toid.nextNum+:1;
+  nid:.toid.nextNum;
+  .toid.placeLog,:enlist (ex;nid;type nid);
+  `orderId`status`filled`price!(nid;`open;0j;price)
+ };
+
+.toid.placeSymbol:{[ex;pair;ot;side;price;qty]
+  .toid.nextSym+:1;
+  nid:`$"ALP_",string .toid.nextSym;
+  .toid.placeLog,:enlist (ex;nid;type nid);
+  `orderId`status`filled`price!(nid;`open;0j;price)
+ };
+
+.toid.placeFixed:{[fixedId;ex;pair;ot;side;price;qty]
+  .toid.placeLog,:enlist (ex;fixedId;type fixedId);
+  `orderId`status`filled`price!(fixedId;`open;0j;price)
+ };
+
+.toid.cancelOk:{[ex;oid]
+  .toid.cancelLog,:enlist (ex;oid;type oid);
+  if[ex in key .toid.cancelResp; :.toid.cancelResp[ex][oid]];
+  `orderId`status!(oid;`cancelled)
+ };
+
+.toid.placeResp:()!();
+
+.toid.placeBin:{[p;ot;s;pr;q]
+  if[`binance in key .toid.placeResp; :.toid.placeResp[`binance][p;ot;s;pr;q]];
+  .toid.placeNumeric[`binance;p;ot;s;pr;q]
+ };
+.toid.cancelBin:{[oid] .toid.cancelOk[`binance;oid]};
+.toid.placeCb:{[p;ot;s;pr;q] .toid.placeSymbol[`coinbase;p;ot;s;pr;q]};
+.toid.cancelCb:{[oid] .toid.cancelOk[`coinbase;oid]};
+.toid.placeBinFixed:{[p;ot;s;pr;q] .toid.placeFixed[42j;`binance;p;ot;s;pr;q]};
+.toid.placeKrkFixed:{[p;ot;s;pr;q] .toid.placeFixed[42j;`kraken;p;ot;s;pr;q]};
+.toid.placeBinFixedSym:{[p;ot;s;pr;q] .toid.placeFixed[`SHARED_1;`binance;p;ot;s;pr;q]};
+.toid.placeKrkFixedSym:{[p;ot;s;pr;q] .toid.placeFixed[`SHARED_1;`kraken;p;ot;s;pr;q]};
+.toid.cancelKrk:{[oid] .toid.cancelOk[`kraken;oid]};
+
+.toid.setup:{[]
+  .exchange.coordinator.init[];
+  .exchange.coordinator.setMode[`live];
+  .exchange.registry.implementations:()!();
+  .exchange.registry.register[`binance;.toid.mkImpl[.toid.placeBin;.toid.cancelBin]];
+  .exchange.registry.register[`coinbase;.toid.mkImpl[.toid.placeCb;.toid.cancelCb]];
+  .exchange.coordinator.connect[`binance];
+  .exchange.coordinator.connect[`coinbase];
+  .risk.validateOrder:{[s;p;e;sd;q;pr] (1b;`)};
+  .risk.deactivateEmergencyStop[`test];
+  .toid.placeLog::();
+  .toid.cancelLog::();
+  .toid.nextNum::100j;
+  .toid.nextSym::200j;
+  .toid.cancelResp::()!();
+  .toid.placeResp::()!();
+ };
+
+.toid.teardown:{[]
+  .risk.validateOrder:.toid.origValidate;
+  .risk.deactivateEmergencyStop[`test];
+  .exchange.registry.implementations:()!();
+  .exchange.coordinator.init[];
+  .algo.initAlgoOrderTable[];
+  .algo.initChildOrderTable[];
+  .toid.cancelResp::()!();
+  .toid.placeResp::()!();
+ };
+
+.toid.status:{[coid] first exec status from .exchange.coordinator.orderRouting where orderId=coid};
+
+test_oid_place_returns_public_coordinator_id_for_numeric_and_symbol_adapters:{
+  .toid.setup[];
+  rNum:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  rSym:.exchange.coordinator.placeOrderAs[`strat;`coinbase;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+
+  .test.assertEqual["numeric adapter placement returns symbol public ID";-11h;type rNum`orderId];
+  .test.assert["numeric adapter public ID is in orderRouting";rNum[`orderId] in key .exchange.coordinator.orderRouting];
+  .test.assertEqual["numeric adapter native ID preserved as long";101j;rNum`exchangeOrderId];
+  .test.assertEqual["numeric adapter native ID type is long";-7h;type rNum`exchangeOrderId];
+
+  .test.assertEqual["symbol adapter placement returns symbol public ID";-11h;type rSym`orderId];
+  .test.assert["symbol adapter public ID is in orderRouting";rSym[`orderId] in key .exchange.coordinator.orderRouting];
+  .test.assert["symbol adapter public ID differs from venue native ID";not rSym[`orderId]~`ALP_201];
+  .test.assertEqual["symbol adapter native ID preserved as symbol";`ALP_201;rSym`exchangeOrderId];
+  .test.assertEqual["symbol adapter native ID type is symbol";-11h;type rSym`exchangeOrderId];
+
+  .test.assertEqual["reverse lookup resolves numeric native ID";rNum`orderId;.exchange.coordinator.resolvePublicOrderId[`binance;101j]];
+  .test.assertEqual["reverse lookup resolves symbol native ID";rSym`orderId;.exchange.coordinator.resolvePublicOrderId[`coinbase;`ALP_201]];
+  .toid.teardown[];
+ };
+
+test_oid_cancel_by_public_id_resolves_venue_and_native_id_and_type:{
+  .toid.setup[];
+  rNum:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  rSym:.exchange.coordinator.placeOrderAs[`strat;`coinbase;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+
+  / Cancel numeric-venue order with null exchange (server resolves venue from stored route)
+  c1:.exchange.coordinator.cancelOrder[`;rNum`orderId];
+  / Cancel symbol-venue order even with wrong venue hint (stored route must win)
+  c2:.exchange.coordinator.cancelOrder[`binance;rSym`orderId];
+
+  .test.assertEqual["two adapter cancels executed";2;count .toid.cancelLog];
+  .test.assertEqual["numeric order routed to binance with long 101j";(`binance;101j;-7h);.toid.cancelLog 0];
+  .test.assertEqual["symbol order routed to coinbase with symbol ALP_201";(`coinbase;`ALP_201;-11h);.toid.cancelLog 1];
+  .test.assertEqual["first cancel receipt carries public ID";rNum`orderId;c1`orderId];
+  .test.assertEqual["second cancel receipt carries public ID";rSym`orderId;c2`orderId];
+  .test.assertEqual["first order marked cancelled";`cancelled;.toid.status rNum`orderId];
+  .test.assertEqual["second order marked cancelled";`cancelled;.toid.status rSym`orderId];
+  .toid.teardown[];
+ };
+
+test_oid_unknown_id_never_calls_adapter:{
+  .toid.setup[];
+  r1:.[.exchange.coordinator.cancelOrder;(`binance;`ORD_999_binance);{(enlist `err)!enlist x}];
+  r2:.[.exchange.coordinator.cancelOrder;( `;`ORD_999_binance);{(enlist `err)!enlist x}];
+  r3:.[.exchange.coordinator.cancelOrder;(`binance;101j);{(enlist `err)!enlist x}];
+  r4:.[.exchange.coordinator.cancelOrder;(`binance;`);{(enlist `err)!enlist x}];
+
+  .test.assert["unknown public ID with venue errors with Unknown order";(`err in key r1) and (r1`err) like "Unknown order*"];
+  .test.assert["unknown public ID without venue errors with Unknown order";(`err in key r2) and (r2`err) like "Unknown order*"];
+  .test.assert["raw native numeric ID is rejected";`err in key r3];
+  .test.assert["null public ID is rejected";`err in key r4];
+  .test.assertEqual["no adapter cancel was ever called";0;count .toid.cancelLog];
+  .toid.teardown[];
+ };
+
+test_oid_dryrun_cancel_is_local_and_never_calls_adapter:{
+  .toid.setup[];
+  .exchange.coordinator.setMode[`dryrun];
+  r1:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  r2:.exchange.coordinator.placeOrderAs[`strat;`coinbase;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  .test.assertEqual["dryrun placement never calls adapter";0;count .toid.placeLog];
+
+  c1:.exchange.coordinator.cancelOrder[`;r1`orderId];
+  .test.assertEqual["dryrun cancel returns cancelled status";`cancelled;c1`status];
+  .test.assertEqual["dryrun cancel returns public ID";r1`orderId;c1`orderId];
+  .test.assertEqual["dryrun routing status updated to cancelled";`cancelled;.toid.status r1`orderId];
+  .test.assertEqual["dryrun cancel never calls adapter";0;count .toid.cancelLog];
+
+  / Even after mode switches to live, cancelling an order placed in dryrun must stay local
+  .exchange.coordinator.setMode[`live];
+  c2:.exchange.coordinator.cancelOrder[`coinbase;r2`orderId];
+  .test.assertEqual["dryrun order still cancels locally after mode switch";`cancelled;c2`status];
+  .test.assertEqual["still zero adapter calls";0;count .toid.cancelLog];
+
+  / Cancelling an already-cancelled dryrun order is refused locally
+  again:.[.exchange.coordinator.cancelOrder;( `;r1`orderId);{(enlist `err)!enlist x}];
+  .test.assert["re-cancelling already-cancelled dryrun order fails";`err in key again];
+  .test.assertEqual["re-cancel never calls adapter";0;count .toid.cancelLog];
+  .toid.teardown[];
+ };
+
+test_oid_same_native_id_on_two_venues_is_isolated:{
+  .toid.setup[];
+  .exchange.registry.register[`binance;.toid.mkImpl[.toid.placeBinFixed;.toid.cancelBin]];
+  .exchange.registry.register[`kraken;.toid.mkImpl[.toid.placeKrkFixed;.toid.cancelKrk]];
+  .exchange.coordinator.connect[`kraken];
+
+  rBin:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  rKrk:.exchange.coordinator.placeOrderAs[`strat;`kraken;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+
+  .test.assert["two venues with same native ID get distinct public IDs";not rBin[`orderId]~rKrk`orderId];
+  .test.assertEqual["binance reverse lookup isolates binance order";rBin`orderId;.exchange.coordinator.resolvePublicOrderId[`binance;42j]];
+  .test.assertEqual["kraken reverse lookup isolates kraken order";rKrk`orderId;.exchange.coordinator.resolvePublicOrderId[`kraken;42j]];
+
+  / Cancel binance order even with kraken passed as hint: must ONLY hit binance
+  .exchange.coordinator.cancelOrder[`kraken;rBin`orderId];
+  .test.assertEqual["only binance received cancel";enlist (`binance;42j;-7h);.toid.cancelLog];
+  .test.assertEqual["binance order cancelled";`cancelled;.toid.status rBin`orderId];
+  .test.assertEqual["kraken order still open";`open;.toid.status rKrk`orderId];
+
+  / Now cancel kraken order by public ID via cancelOrderById
+  .exchange.coordinator.cancelOrderById[rKrk`orderId];
+  .test.assertEqual["second cancel routed to kraken with 42j";(`kraken;42j;-7h);.toid.cancelLog 1];
+  .test.assertEqual["kraken order cancelled";`cancelled;.toid.status rKrk`orderId];
+
+  / Same isolation holds when two venues share an identical symbol native ID
+  .toid.cancelLog::();
+  .exchange.registry.register[`binance;.toid.mkImpl[.toid.placeBinFixedSym;.toid.cancelBin]];
+  .exchange.registry.register[`kraken;.toid.mkImpl[.toid.placeKrkFixedSym;.toid.cancelKrk]];
+  sBin:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  sKrk:.exchange.coordinator.placeOrderAs[`strat;`kraken;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  .exchange.coordinator.cancelOrder[`binance;sKrk`orderId];
+  .test.assertEqual["shared symbol ID cancelled only on kraken";enlist (`kraken;`SHARED_1;-11h);.toid.cancelLog];
+  .test.assertEqual["binance shared symbol order still open";`open;.toid.status sBin`orderId];
+  .test.assertEqual["kraken shared symbol order cancelled";`cancelled;.toid.status sKrk`orderId];
+  .toid.teardown[];
+ };
+
+test_oid_negative_cancel_receipt_is_failure_not_cancellation:{
+  .toid.setup[];
+  negReceipts:(
+    {[oid] `orderId`status!(oid;`rejected)};
+    {[oid] `orderId`status!(oid;`open)};
+    {[oid] `ok`reason!(0b;`alreadyFilled)};
+    {[oid] (enlist `cancelled)!enlist 0b};
+    {[oid] `orderId`status`error!(oid;`cancelled;"venue rejected")};
+    {[oid] `orderId`status!(999999j;`cancelled)};
+    {[oid] 0b}
+  );
+
+  {[fn]
+    r:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+    .toid.cancelResp[`binance]:fn;
+    out:.[.exchange.coordinator.cancelOrder;( `;r`orderId);{(enlist `err)!enlist x}];
+    .test.assert["negative cancel receipt fails";`err in key out];
+    .test.assertEqual["order remains open after negative cancel receipt";`open;.toid.status r`orderId];
+  } each negReceipts;
+
+  .toid.teardown[];
+ };
+
+test_oid_stub_adapter_roundtrip_and_type_checks:{
+  .toid.setup[];
+  .exchange.stub.init[()!()];
+  .exchange.stub.setBalances[`USD`BTC!(100000.0;10.0)];
+  .exchange.registry.register[`kraken;.exchange.stub.implementation[]];
+  .exchange.coordinator.connect[`kraken];
+
+  / Resting limit buy below mid so it stays open on stub
+  r:.exchange.coordinator.placeOrderAs[`strat;`kraken;`BTCUSD;`limit;`buy;.qg.toPrice[40.0];.qg.toVolume[1.0]];
+  .test.assertEqual["stub placement returns symbol public ID";-11h;type r`orderId];
+  .test.assertEqual["stub native ID is long 1j";1j;r`exchangeOrderId];
+  .test.assertEqual["stub hold placed before cancel";99960.0;.exchange.stub.getAvailableBalance[`USD]];
+
+  c:.exchange.coordinator.cancelOrder[`;r`orderId];
+  .test.assertEqual["stub cancel via public ID succeeds";`cancelled;c`status];
+  .test.assertEqual["stub cancel receipt returns public ID";r`orderId;c`orderId];
+  .test.assertEqual["stub table row cancelled";`cancelled;first exec status from .exchange.stub.orders where orderId=1j];
+  .test.assertEqual["stub hold released after cancel";100000.0;.exchange.stub.getAvailableBalance[`USD]];
+
+  / Direct stub.cancelOrder rejects wrong type and unknown ID with clear errors
+  badType:@[.exchange.stub.cancelOrder;`ORD_1_kraken;{x}];
+  .test.assert["stub.cancelOrder rejects symbol ID";10h=type badType];
+  notFound:@[.exchange.stub.cancelOrder;999j;{x}];
+  .test.assert["stub.cancelOrder reports Order not found for unknown ID";notFound~"Order not found"];
+  .toid.teardown[];
+ };
+
+test_oid_algo_child_propagates_public_coordinator_id:{
+  .toid.setup[];
+  .algo.initAlgoOrderTable[];
+  .algo.initChildOrderTable[];
+  `.algo.algoOrder upsert ([algoOrderId:enlist `ALGO_T1]
+    exchange:enlist `binance; pair:enlist `BTCUSD; side:enlist `buy;
+    targetQty:enlist 10000000j; filledQty:enlist 0j; algo:enlist `twap;
+    algoParams:enlist ()!(); benchmark:enlist `arrival; benchmarkPrice:enlist 0Nj;
+    status:enlist `active; startTime:enlist .z.p; endTime:enlist 0Np;
+    createdAt:enlist .z.p; completedAt:enlist 0Np);
+
+  cid:.algo.engine.submitChildOrder[`ALGO_T1;`limit;50000000000j;1000000j];
+  .test.assertEqual["algo child ID is a symbol";-11h;type cid];
+  .test.assert["algo child ID is registered in coordinator orderRouting";cid in key .exchange.coordinator.orderRouting];
+  .test.assert["algo child table stores public coordinator ID";cid in key .algo.childOrder];
+
+  / Cancelling the child by its stored childOrderId resolves to binance's native numeric ID 101j
+  c:.exchange.coordinator.cancelOrder[`;cid];
+  .test.assertEqual["child cancel succeeded";`cancelled;c`status];
+  .test.assertEqual["child cancel sent native numeric ID to binance";enlist (`binance;101j;-7h);.toid.cancelLog];
+  .toid.teardown[];
+ };
+
+test_oid_negative_place_receipt_is_rejected_without_binding_route:{
+  .toid.setup[];
+  badPlaces:(
+    {[p;ot;s;pr;q] `orderId`status!(101j;`rejected)};
+    {[p;ot;s;pr;q] (enlist `status)!enlist `open};
+    {[p;ot;s;pr;q] `orderId`status!(0j;`open)};
+    {[p;ot;s;pr;q] `orderId`status!(`;`open)};
+    {[p;ot;s;pr;q] 0b}
+  );
+  {[fn]
+    .toid.placeResp[`binance]:fn;
+    out:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+    .test.assert["negative place receipt fails";`err in key out];
+  } each badPlaces;
+  .test.assertEqual["no route bound for rejected placements";0;count .exchange.coordinator.orderRoutes];
+  .toid.teardown[];
+ };
+
+if[not `medusaRunAll in key `.; exit .test.run[`.]];

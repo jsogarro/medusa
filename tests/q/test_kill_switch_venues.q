@@ -50,8 +50,10 @@ test_kv_mixed_id_venues_both_place:{
   kvSetup[];
   r1:kvPlace`binance;
   r2:kvPlace`coinbase;
-  .test.assertEqual["long venue order id kept";-7h;type r1`orderId];
-  .test.assertEqual["symbol venue order id kept";-11h;type r2`orderId];
+  .test.assertEqual["binance public coordinator id is a symbol";-11h;type r1`orderId];
+  .test.assertEqual["coinbase public coordinator id is a symbol";-11h;type r2`orderId];
+  .test.assertEqual["long venue order id kept";-7h;type r1`exchangeOrderId];
+  .test.assertEqual["symbol venue order id kept";-11h;type r2`exchangeOrderId];
   .test.assertEqual["both routing rows are open";`open`open;kvStatus each exec orderId from .exchange.coordinator.orderRouting];
   kvTeardown[];
  };
@@ -59,10 +61,9 @@ test_kv_mixed_id_venues_both_place:{
 test_kv_cancel_uses_each_venues_own_id:{
   kvSetup[];
   r1:kvPlace`binance; r2:kvPlace`coinbase;
-  coids:exec orderId from .exchange.coordinator.orderRouting;
-  .exchange.coordinator.cancelOrder[`binance;coids 0];
-  .exchange.coordinator.cancelOrder[`coinbase;coids 1];
-  .test.assertEqual["each venue received its own id, long and symbol";(r1`orderId;r2`orderId);kvCancelled];
+  .exchange.coordinator.cancelOrder[`binance;r1`orderId];
+  .exchange.coordinator.cancelOrder[`coinbase;r2`orderId];
+  .test.assertEqual["each venue received its own id, long and symbol";(r1`exchangeOrderId;r2`exchangeOrderId);kvCancelled];
   kvTeardown[];
  };
 
@@ -102,7 +103,7 @@ test_kv_base_cancel_accepts_symbol_order_id:{
 test_kv_killswitch_reports_which_orders_are_still_live:{
   kvSetup[];
   r1:kvPlace`binance; r2:kvPlace`coinbase;
-  kvFail::enlist r2`orderId;
+  kvFail::enlist r2`exchangeOrderId;
   out:.risk.activateEmergencyStop[`drawdown;`system];
   s:kvSummary[];
   .test.assertEqual["summary: one failed";1;s`failed];

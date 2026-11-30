@@ -331,8 +331,10 @@ stub.submitOrder:{[pair;orderType;side;price;quantity]
 / @param quoteCurrency symbol - Quote currency
 / @return dict - Match result
 stub.matchOrder:{[oid;baseCurrency;quoteCurrency]
-  ord:first select from stub.orders where orderId=oid;
-  if[0 = count ord; '"Order not found"];
+  if[not -7h=type oid; '"Invalid order ID: expected long"];
+  rows:select from stub.orders where orderId=oid;
+  if[0 = count rows; '"Order not found"];
+  ord:first rows;
   if[not ord[`status] in `open`partially_filled; :()];
 
   / Get current orderbook
@@ -416,8 +418,10 @@ stub.matchOrder:{[oid;baseCurrency;quoteCurrency]
 / @param orderId long - Order ID
 / @return dict - Cancelled order
 stub.cancelOrder:{[oid]
-  ord:first select from stub.orders where orderId=oid;
-  if[0 = count ord; '"Order not found"];
+  if[not -7h=type oid; '"Invalid order ID: expected long"];
+  rows:select from stub.orders where orderId=oid;
+  if[0 = count rows; '"Order not found"];
+  ord:first rows;
   if[not ord[`status] in `open`partially_filled;
     '"Cannot stub.cancel order in status: ",string ord`status
   ];
@@ -492,20 +496,21 @@ stub.getPosition:{[pair]
 // REGISTRATION
 // ============================================================================
 
-/ Register stub exchange implementation
-stub.registerStub:{[]
-  / Create implementation dict
-  impl:`stub.placeOrder`stub.cancelOrder`stub.getBalance`stub.getOrderbook`stub.getOpenOrders`stub.getPosition!(
+/ Build stub exchange implementation dictionary
+stub.implementation:{[]
+  `placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition!(
     stub.placeOrder;
     stub.cancel;
     stub.getBalance;
     stub.getOrderbook;
     stub.getOpenOrders;
     stub.getPosition
-  );
+  )
+ };
 
-  / Register with registry
-  .exchange.registry.register[`stub;impl];
+/ Register stub exchange implementation
+stub.registerStub:{[]
+  .exchange.registry.register[`stub;stub.implementation[]];
  };
 
 \d .

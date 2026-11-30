@@ -316,11 +316,9 @@ engine.nextChildOrderId:{[algoOrderId]
 / @return symbol - childOrderId
 engine.submitChildOrder:{[aoid;orderType;price;quantity]
   / Get parent order
-  parentOrd:first select from `.algo.algoOrder where algoOrderId=aoid;
-  if[0=count parentOrd; '"Parent algo order not found"];
-
-  / Generate childOrderId
-  childOrderId:engine.nextChildOrderId[aoid];
+  parentRows:select from `.algo.algoOrder where algoOrderId=aoid;
+  if[0=count parentRows; '"Parent algo order not found"];
+  parentOrd:first parentRows;
 
   / Submit order via coordinator as strategy `algo. The coordinator runs the pre-trade risk
   / pipeline (.risk.validateOrder) and books fills against `algo, so there is one check, not two.
@@ -330,11 +328,17 @@ engine.submitChildOrder:{[aoid;orderType;price;quantity]
     {[err] $[err like "Risk check failed*"; err; 'err]}];
   if[10h=type result;
     / Risk check failed - log and skip this slice
-    -1 "  [ALGO] ",result," for child order ",string childOrderId;
+    -1 "  [ALGO] ",result," for algo order ",string aoid;
     :`;  / Return null symbol
   ];
 
-  / Insert into childOrder table
+  if[not (99h=type result) and `orderId in key result;
+    '"Coordinator did not return a public order ID"];
+  childOrderId:result`orderId;
+  if[(not -11h=type childOrderId) or null childOrderId;
+    '"Coordinator returned invalid public order ID"];
+
+  / Insert into childOrder table keyed by the coordinator's public order ID
   `.algo.childOrder upsert (
     childOrderId;
     aoid;

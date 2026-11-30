@@ -67,6 +67,22 @@ coordinator.orderOwners:([orderId:`symbol$()] strategy:`symbol$(); pair:`symbol$
 / Cumulative filled quantity already booked into risk, per coordinator order ID
 coordinator.bookedFills:()!();
 
+/ Fallback when coordinator.q is loaded standalone without base.q
+if[()~key `.exchange.isValidNativeOrderId;
+  .exchange.isValidNativeOrderId:{[oid]
+    $[-7h=type oid; oid > 0j; -11h=type oid; not null oid; 0b]
+   }];
+
+/ Authoritative route per public coordinator order ID.
+/ nativeOrderId stores a 1-element list (or empty list for dryrun) so long and symbol
+/ venue IDs coexist in one general list column without type promotion errors.
+coordinator.orderRoutes:([orderId:`symbol$()]
+  exchange:`symbol$();
+  nativeOrderId:();
+  nativeOrderIdType:`short$();
+  mode:`symbol$()
+ );
+
 / The exchange's own order ID for each coordinator order ID (what cancelOrder must send).
 / Each value is a one-element list so venues with different ID types (long, symbol) can coexist.
 coordinator.exchangeOrderIds:()!();
@@ -104,6 +120,7 @@ coordinator.init:{[]
   coordinator.holdings::0#coordinator.holdings;
   coordinator.positions::0#coordinator.positions;
   coordinator.orderRouting::0#coordinator.orderRouting;
+  coordinator.orderRoutes::0#coordinator.orderRoutes;
   coordinator.orderOwners::0#coordinator.orderOwners;
   coordinator.bookedFills::()!();
   coordinator.exchangeOrderIds::()!();
@@ -190,6 +207,50 @@ coordinator.isConnected:{[exchangeName]
 / ORDER ROUTING
 // ============================================================================
 
+/ True when an adapter placement receipt is a valid acceptance with a typed native ID
+coordinator.isAcceptedPlaceReceipt:{[receipt]
+  if[not 99h=type receipt; :0b];
+  ks:key receipt;
+  if[not `orderId in ks; :0b];
+  if[not .exchange.isValidNativeOrderId[receipt`orderId]; :0b];
+  if[`error in ks;
+    err:receipt`error;
+    if[$[10h=type err; 0<count err; -11h=type err; not null err; not ()~err]; :0b]
+  ];
+  if[`ok in ks; if[not 1b~receipt`ok; :0b]];
+  if[`success in ks; if[not 1b~receipt`success; :0b]];
+  if[`status in ks; if[receipt[`status] in `rejected`failed`error; :0b]];
+  1b
+ };
+
+/ True only when an adapter cancel receipt positively confirms cancellation of expectedNativeId
+coordinator.isConfirmedCancelReceipt:{[receipt;expectedNativeId]
+  if[not 99h=type receipt; :0b];
+  ks:key receipt;
+  if[`error in ks;
+    err:receipt`error;
+    if[$[10h=type err; 0<count err; -11h=type err; not null err; not ()~err]; :0b]
+  ];
+  if[`ok in ks; if[not 1b~receipt`ok; :0b]];
+  if[`success in ks; if[not 1b~receipt`success; :0b]];
+  if[`cancelled in ks; if[not 1b~receipt`cancelled; :0b]];
+  if[`orderId in ks; if[not expectedNativeId~receipt`orderId; :0b]];
+  if[`status in ks; :receipt[`status] in `cancelled`canceled];
+  if[`cancelled in ks; :1b~receipt`cancelled];
+  0b
+ };
+
+/ Resolve a live (exchange, nativeOrderId) pair back to its public coordinator order ID.
+/ Returns null symbol if not found. Matches exact native ID value and type within the venue.
+coordinator.resolvePublicOrderId:{[ex;nativeId]
+  t:type nativeId;
+  target:enlist nativeId;
+  r:select orderId, nativeOrderId from coordinator.orderRoutes where exchange=ex, mode=`live, nativeOrderIdType=t;
+  if[0=count r; :`];
+  matches:exec orderId from r where {x~y}[;target] each nativeOrderId;
+  $[count matches; first matches; `]
+ };
+
 / Place order with routing, checked by pre-trade risk as strategy `direct
 / (callers that know their strategy should use placeOrderAs)
 / @param exchangeName symbol - Exchange name
@@ -246,12 +307,13 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
   .log.event[`INFO;`exchange;`placeOrder;`orderId`exchange`pair`side`price`quantity`mode!(coid;exchangeName;pair;side;price;quantity;coordinator.coordinatorMode)];
 
   / Check mode - in dryrun mode, simulate order placement
-  result:$[coordinator.coordinatorMode=`dryrun;
+  isDryRun:coordinator.coordinatorMode=`dryrun;
+  result:$[isDryRun;
     [
       / Dry-run mode: simulate order placement
       -1 "  [DRY-RUN] Simulating order placement: ",string coid;
       .log.event[`INFO;`exchange;`orderSimulated;`orderId`exchange`pair!(coid;exchangeName;pair)];
-      `orderId`status`exchange`pair`side`price`quantity!(coid;`simulated;exchangeName;pair;side;price;quantity)
+      `orderId`status`exchange`pair`side`price`quantity`mode!(coid;`simulated;exchangeName;pair;side;price;quantity;`dryrun)
     ];
     [
       / Live mode: delegate to exchange implementation
@@ -261,17 +323,34 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
     ]
   ];
 
-  / Update routing status to open, remembering the exchange's own ID for it
-  if[`orderId in key result;
-    coordinator.exchangeOrderIds[coid]:enlist result`orderId;
-    update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
+  / Persist route and normalize the response so callers always receive the public coordinator ID
+  publicResult:$[isDryRun;
+    [
+      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist (); nativeOrderIdType:enlist 0h; mode:enlist `dryrun);
+      update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
+      result
+    ];
+    [
+      if[not coordinator.isAcceptedPlaceReceipt[result];
+        coordinator.updateHealth[exchangeName;0b];
+        if[(99h=type result) and `status in key result;
+          if[result[`status] in `rejected`failed`error;
+            update status:`rejected from `.exchange.coordinator.orderRouting where orderId=coid]];
+        '"Exchange did not accept order: ",string coid];
+      nativeId:result`orderId;
+      coordinator.exchangeOrderIds[coid]:enlist nativeId;
+      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist enlist nativeId; nativeOrderIdType:enlist type nativeId; mode:enlist `live);
+      update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
+      rest:(`orderId`exchangeOrderId`exchange`mode) _ result;
+      (`orderId`exchangeOrderId`exchange`mode!(coid;nativeId;exchangeName;`live)),rest
+    ]
   ];
 
   / Book any fill the exchange has already reported (cumulative, at the limit price
   / unless the exchange reports an average fill price)
-  if[(`filled in key result) and not null result`filled;
-    if[result[`filled] > 0;
-      coordinator.recordFill[coid;result`filled;$[`avgPrice in key result;result`avgPrice;result`price];result`status]];
+  if[(`filled in key publicResult) and not null publicResult`filled;
+    if[publicResult[`filled] > 0;
+      coordinator.recordFill[coid;publicResult`filled;$[`avgPrice in key publicResult;publicResult`avgPrice;publicResult`price];publicResult`status]];
   ];
 
   / Invalidate balance cache for this exchange after order placement
@@ -281,7 +360,7 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
   / Update health (successful operation)
   coordinator.updateHealth[exchangeName;1b];
 
-  result
+  publicResult
  };
 
 / Evaluate the drawdown monitor against the intraday P&L the risk module holds. A fill
@@ -324,27 +403,61 @@ coordinator.recordFill:{[oid;cumFilled;fillPrice;st]
   ok
  };
 
-/ Cancel order
-/ @param exchangeName symbol - Exchange name
-/ @param orderId long - Order ID
-/ @return dict - Cancellation response
+/ Cancel order by public coordinator ID.
+/ The stored route chooses the venue, execution mode, and typed native ID server-side;
+/ exchangeName is accepted only for backward-compatible arity and cannot reroute cancels.
+/ @param exchangeName symbol - Ignored hint (may be null symbol `)
+/ @param coid symbol - Public coordinator order ID
+/ @return dict - Cancellation response carrying the public order ID
 coordinator.cancelOrder:{[exchangeName;coid]
-  / Validate exchange connection
-  if[not coordinator.isConnected[exchangeName];
-    '"Exchange not connected: ",string exchangeName];
+  if[(not -11h=type coid) or null coid;
+    '"Invalid public order ID: ",(-3!coid)];
+  if[not coid in key coordinator.orderRoutes;
+    '"Unknown order: ",string coid];
 
-  / Delegate to exchange implementation, using the exchange's own ID when the order was
-  / routed by this coordinator (coid is the coordinator's ID in that case)
-  exId:$[coid in key coordinator.exchangeOrderIds;first coordinator.exchangeOrderIds coid;coid];
-  result:.exchange.cancelOrder[exchangeName;exId];
+  route:coordinator.orderRoutes[coid];
+  targetExchange:route`exchange;
 
-  / Update routing status
+  / Dry-run orders cancel locally and never reach an exchange adapter
+  if[`dryrun~route`mode;
+    rows:select status from coordinator.orderRouting where orderId=coid;
+    curStatus:$[count rows; first exec status from rows; `];
+    if[not curStatus in `pending`open`partially_filled;
+      '"Cannot cancel order in status: ",string curStatus];
+    update status:`cancelled from `.exchange.coordinator.orderRouting where orderId=coid;
+    if[not ()~key `.log.event;
+      .log.event[`INFO;`exchange;`orderCancelledDryRun;`orderId`exchange!(coid;targetExchange)]];
+    :`orderId`exchange`status`mode!(coid;targetExchange;`cancelled;`dryrun)
+  ];
+
+  / Live orders resolve venue and native ID/type strictly from the stored route
+  if[not coordinator.isConnected[targetExchange];
+    '"Exchange not connected: ",string targetExchange];
+
+  nativeCell:route`nativeOrderId;
+  if[1<>count nativeCell;
+    '"No native order ID recorded for order: ",string coid];
+  nativeId:first nativeCell;
+  if[(not (type nativeId)=route`nativeOrderIdType) or not .exchange.isValidNativeOrderId[nativeId];
+    '"Invalid stored native order ID for order: ",string coid];
+
+  result:.[.exchange.cancelOrder;(targetExchange;nativeId);
+    {[ex;err] coordinator.updateHealth[ex;0b]; 'err}[targetExchange]];
+
+  if[not coordinator.isConfirmedCancelReceipt[result;nativeId];
+    coordinator.updateHealth[targetExchange;0b];
+    '"Cancel not confirmed by exchange: ",string coid];
+
   update status:`cancelled from `.exchange.coordinator.orderRouting where orderId=coid;
+  coordinator.updateHealth[targetExchange;1b];
 
-  / Update health
-  coordinator.updateHealth[exchangeName;1b];
+  rest:(`orderId`exchangeOrderId`exchange`status`mode) _ result;
+  (`orderId`exchangeOrderId`exchange`status`mode!(coid;nativeId;targetExchange;`cancelled;`live)),rest
+ };
 
-  result
+/ Cancel order using only the public coordinator ID
+coordinator.cancelOrderById:{[coid]
+  coordinator.cancelOrder[`;coid]
  };
 
 // ============================================================================
