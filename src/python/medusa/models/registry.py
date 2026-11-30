@@ -587,6 +587,7 @@ class ModelRegistry:
         run = self.client.get_run(run_id)
         logged_model = self._find_logged_model_for_run(run, model_name)
         if logged_model is not None:
+            self._bind_artifact_uri(logged_model.artifact_location)
             return logged_model.artifact_location, logged_model.model_id
         artifact_repo = self._run_artifact_repo(run)
         if artifact_repo.list_artifacts(model_name):

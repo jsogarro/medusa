@@ -3012,6 +3012,43 @@ class TestModelRegistry:
         assert len(seen_calls) == 1
         assert seen_calls[0][1] == {}
 
+    @staticmethod
+    def _install_dbfs_transport_spies(
+        monkeypatch: pytest.MonkeyPatch,
+        forbid_fn: object,
+    ) -> int:
+        import importlib
+
+        spy_targets = (
+            (
+                "mlflow.store.artifact.databricks_tracking_artifact_repo",
+                ("DatabricksSdkArtifactRepository", "DatabricksArtifactRepository"),
+            ),
+            (
+                "mlflow.store.artifact.dbfs_artifact_repo",
+                ("DatabricksArtifactRepository", "DbfsRestArtifactRepository"),
+            ),
+            (
+                "mlflow.store.artifact.databricks_artifact_repo",
+                ("DatabricksArtifactRepository",),
+            ),
+            (
+                "mlflow.store.artifact.databricks_sdk_artifact_repo",
+                ("DatabricksSdkArtifactRepository",),
+            ),
+        )
+        installed_spies = 0
+        for module_name, attr_names in spy_targets:
+            try:
+                mod = importlib.import_module(module_name)
+            except ImportError:
+                continue
+            for attr_name in attr_names:
+                if hasattr(mod, attr_name):
+                    monkeypatch.setattr(mod, attr_name, forbid_fn)
+                    installed_spies += 1
+        return installed_spies
+
     @pytest.mark.parametrize(
         "dbfs_root_template",
         [
@@ -3025,11 +3062,6 @@ class TestModelRegistry:
         dbfs_root_template: str,
     ) -> None:
         from types import SimpleNamespace
-
-        from mlflow.store.artifact import (
-            databricks_tracking_artifact_repo,
-            dbfs_artifact_repo,
-        )
 
         import medusa.models.registry as registry_mod
 
@@ -3049,6 +3081,7 @@ class TestModelRegistry:
         )
 
         sdk_or_transport_calls: list[str] = []
+        registry_mutations: list[str] = []
 
         def _forbid_sdk_repo(*args: object, **_kwargs: object) -> object:
             sdk_or_transport_calls.append(f"sdk_repo:{args}")
@@ -3069,6 +3102,18 @@ class TestModelRegistry:
             def get_model_version_download_uri(self, name: str, version: str) -> str:
                 return f"{dbfs_root}/model"
 
+            def create_registered_model(self, name: str) -> SimpleNamespace:
+                registry_mutations.append(f"create_registered_model:{name}")
+                return SimpleNamespace(name=name)
+
+            def create_model_version(self, **kwargs: object) -> SimpleNamespace:
+                registry_mutations.append(f"create_model_version:{kwargs.get('name')}")
+                return SimpleNamespace(version="1")
+
+            def transition_model_version_stage(self, **kwargs: object) -> SimpleNamespace:
+                registry_mutations.append(f"transition:{kwargs.get('name')}")
+                return SimpleNamespace(version="1")
+
         prev_tracking = mlflow.get_tracking_uri()
         monkeypatch.setattr(
             registry_mod,
@@ -3080,26 +3125,7 @@ class TestModelRegistry:
             ),
         )
         monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
-        monkeypatch.setattr(
-            databricks_tracking_artifact_repo,
-            "DatabricksSdkArtifactRepository",
-            _forbid_sdk_repo,
-        )
-        monkeypatch.setattr(
-            databricks_tracking_artifact_repo,
-            "DatabricksArtifactRepository",
-            _forbid_sdk_repo,
-        )
-        monkeypatch.setattr(
-            dbfs_artifact_repo,
-            "DatabricksArtifactRepository",
-            _forbid_sdk_repo,
-        )
-        monkeypatch.setattr(
-            dbfs_artifact_repo,
-            "DbfsRestArtifactRepository",
-            _forbid_sdk_repo,
-        )
+        assert self._install_dbfs_transport_spies(monkeypatch, _forbid_sdk_repo) > 0
         monkeypatch.setattr(
             registry_mod.mlflow.artifacts,
             "download_artifacts",
@@ -3133,6 +3159,108 @@ class TestModelRegistry:
             with pytest.raises(ValueError, match="DBFS artifact I/O is refused"):
                 reg_a.get_production_model("prod_model")
 
+            assert sdk_or_transport_calls == []
+            assert registry_mutations == []
+        finally:
+            mlflow.set_tracking_uri(prev_tracking)
+
+    @pytest.mark.parametrize(
+        "dbfs_model_uri_template",
+        [
+            "dbfs:/databricks/mlflow-tracking/1/logged_models/{model_id}/artifacts",
+            "dbfs://profile-a@databricks/databricks/mlflow-tracking/1/logged_models/{model_id}/artifacts",
+        ],
+    )
+    def test_register_model_with_dbfs_logged_model_output_fails_closed_without_mutations(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        dbfs_model_uri_template: str,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import medusa.models.registry as registry_mod
+
+        run_uuid = "c" * 32
+        model_id = "m-dbfs-1"
+        dbfs_model_uri = dbfs_model_uri_template.format(model_id=model_id)
+
+        run_obj = SimpleNamespace(
+            info=SimpleNamespace(
+                run_id=run_uuid,
+                experiment_id="1",
+                status="FINISHED",
+                start_time=0,
+                artifact_uri=f"dbfs:/databricks/mlflow-tracking/1/{run_uuid}/artifacts",
+            ),
+            data=SimpleNamespace(params={}, metrics={"sharpe_ratio": 7.7}, tags={}),
+            outputs=SimpleNamespace(
+                model_outputs=[SimpleNamespace(model_id=model_id, step=1)],
+            ),
+        )
+
+        sdk_or_transport_calls: list[str] = []
+        registry_mutations: list[str] = []
+
+        def _forbid_sdk_repo(*args: object, **_kwargs: object) -> object:
+            sdk_or_transport_calls.append(f"sdk_repo:{args}")
+            raise AssertionError("DBFS SDK transport must not be constructed or called")
+
+        def _forbid_download(*args: object, **kwargs: object) -> str:
+            sdk_or_transport_calls.append(f"download:{kwargs.get('artifact_uri', args)}")
+            raise AssertionError("DBFS download must be refused before downloader I/O")
+
+        class _DatabricksLoggedModelClient(_ProxiedRunClient):
+            def get_logged_model(self, requested_id: str) -> SimpleNamespace:
+                assert requested_id == model_id
+                return SimpleNamespace(
+                    model_id=model_id,
+                    name="model",
+                    artifact_location=dbfs_model_uri,
+                )
+
+            def create_registered_model(self, name: str) -> SimpleNamespace:
+                registry_mutations.append(f"create_registered_model:{name}")
+                return SimpleNamespace(name=name)
+
+            def create_model_version(self, **kwargs: object) -> SimpleNamespace:
+                registry_mutations.append(f"create_model_version:{kwargs.get('name')}")
+                return SimpleNamespace(version="1")
+
+            def transition_model_version_stage(self, **kwargs: object) -> SimpleNamespace:
+                registry_mutations.append(f"transition:{kwargs.get('name')}")
+                return SimpleNamespace(version="1")
+
+        prev_tracking = mlflow.get_tracking_uri()
+        monkeypatch.setattr(
+            registry_mod,
+            "MlflowClient",
+            lambda tracking_uri, registry_uri=None: _DatabricksLoggedModelClient(
+                tracking_uri,
+                registry_uri,
+                run_obj=run_obj,
+            ),
+        )
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        assert self._install_dbfs_transport_spies(monkeypatch, _forbid_sdk_repo) > 0
+        monkeypatch.setattr(
+            registry_mod.mlflow.artifacts,
+            "download_artifacts",
+            _forbid_download,
+        )
+        try:
+            reg_a = ModelRegistry(
+                experiment_name="db_exp_a",
+                tracking_uri="databricks://profile-a",
+            )
+            mlflow.set_tracking_uri("databricks://profile-b")
+
+            with pytest.raises(ValueError, match="DBFS artifact I/O is refused"):
+                reg_a.register_model(run_uuid, "model", "prod_model", stage="production")
+
+            with pytest.raises(ValueError, match="DBFS artifact I/O is refused"):
+                reg_a.get_best_model(metric="sharpe_ratio", model_name="model")
+
+            assert registry_mutations == []
             assert sdk_or_transport_calls == []
         finally:
             mlflow.set_tracking_uri(prev_tracking)
