@@ -66,9 +66,53 @@ def _join_artifact_uri(base_uri: str, artifact_path: str) -> str:
         return base_uri
     parsed = urlsplit(base_uri)
     if parsed.scheme:
-        joined_path = f"{parsed.path.rstrip('/')}/{quote(cleaned, safe='/')}"
+        joined_path = f"{parsed.path.rstrip('/')}/{cleaned}"
         return urlunsplit((parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment))
     return f"{base_uri.rstrip('/')}/{cleaned}"
+
+
+def _validate_artifact_filename(filename: str) -> str:
+    if (
+        not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).is_absolute()
+        or Path(filename).parts != (filename,)
+    ):
+        raise ValueError(
+            f"Invalid artifact filename '{filename}': must be a plain basename without path separators."
+        )
+    return filename
+
+
+def _resolve_mlflow_artifacts_uri(artifact_uri: str, tracking_uri: str) -> str:
+    parsed_uri = urlsplit(artifact_uri)
+    parsed_tracking = urlsplit(tracking_uri)
+    if parsed_tracking.scheme.lower() not in {"http", "https"}:
+        raise ValueError(
+            f"Tracking URI '{_redact_tracking_uri(tracking_uri)}' must use http or https "
+            "to download mlflow-artifacts URIs."
+        )
+    if parsed_uri.port is not None and not parsed_uri.hostname:
+        raise ValueError(f"Invalid mlflow-artifacts URI without hostname: '{artifact_uri}'")
+    artifacts_root = "/api/2.0/mlflow-artifacts/artifacts"
+    if parsed_uri.path == "/":
+        resolved_path = f"{artifacts_root}/"
+    elif parsed_uri.path == artifacts_root:
+        resolved_path = artifacts_root
+    else:
+        resolved_path = f"{parsed_tracking.path}/{artifacts_root}/{parsed_uri.path}"
+    resolved_path = re.sub(r"//+", "/", resolved_path).rstrip("/") or "/"
+    return urlunsplit(
+        (
+            parsed_tracking.scheme,
+            parsed_uri.netloc or parsed_tracking.netloc,
+            resolved_path,
+            "",
+            "",
+        )
+    )
 
 
 def _raw_local_sqlite_db_path(tracking_uri: str) -> Path | None:
@@ -438,7 +482,7 @@ class ModelRegistry:
         self.tracking_uri = resolved_uri
 
         with _sqlite_init_lock(_local_sqlite_db_path(resolved_uri)):
-            self.client = MlflowClient(tracking_uri=resolved_uri)
+            self.client = MlflowClient(tracking_uri=resolved_uri, registry_uri=resolved_uri)
             self.experiment, self.experiment_id = self._ensure_experiment(
                 experiment_name,
                 artifact_location,
@@ -539,10 +583,21 @@ class ModelRegistry:
             return mlflow.pytorch.load_model(local_model_path)
         return mlflow.sklearn.load_model(local_model_path)
 
+    def _bind_artifact_uri(self, artifact_uri: str) -> str:
+        scheme = urlsplit(artifact_uri).scheme.lower()
+        if scheme == "mlflow-artifacts":
+            return _resolve_mlflow_artifacts_uri(artifact_uri, self.tracking_uri)
+        if scheme in {"runs", "models"}:
+            raise ValueError(
+                f"Refusing to download unresolved MLflow URI '{artifact_uri}' via global state."
+            )
+        return artifact_uri
+
     def _download_uri_and_load_model(self, artifact_uri: str) -> Any:
+        bound_uri = self._bind_artifact_uri(artifact_uri)
         with TemporaryDirectory() as tmpdir:
             local_model_path = mlflow.artifacts.download_artifacts(
-                artifact_uri=artifact_uri,
+                artifact_uri=bound_uri,
                 dst_path=tmpdir,
                 tracking_uri=self.tracking_uri,
             )
@@ -572,7 +627,7 @@ class ModelRegistry:
         """
         run = self.client.create_run(experiment_id=self.experiment_id)
         run_id = run.info.run_id
-        status = "FINISHED"
+        status = "FAILED"
         try:
             timestamp_ms = int(time.time() * 1000)
             param_entities = [Param(key, str(value)) for key, value in params.items()]
@@ -599,9 +654,7 @@ class ModelRegistry:
                         self.client.log_artifact(run_id, str(artifact_path))
                     else:
                         logger.warning(f"Artifact not found: {artifact_path}")
-        except Exception:
-            status = "FAILED"
-            raise
+            status = "FINISHED"
         finally:
             self.client.set_terminated(run_id, status=status)
 
@@ -813,11 +866,18 @@ class ModelRegistry:
             data: Dictionary to log.
             filename: Filename for the artifact (e.g., "config.json").
         """
+        safe_filename = _validate_artifact_filename(filename)
+
         active_run = mlflow.active_run()
         if active_run is None:
             raise ValueError(
                 "No active MLflow run; start a run in this registry before calling "
                 "log_artifact_from_dict."
+            )
+
+        if mlflow.get_tracking_uri() != self.tracking_uri:
+            raise ValueError(
+                "Active MLflow tracking URI does not match this ModelRegistry store."
             )
 
         active_run_id = active_run.info.run_id
@@ -832,9 +892,18 @@ class ModelRegistry:
                 f"Active MLflow run '{active_run_id}' belongs to experiment "
                 f"'{existing.info.experiment_id}', not '{self.experiment_id}'."
             )
+        if existing.info.status != "RUNNING":
+            raise ValueError(
+                f"Active MLflow run '{active_run_id}' is not active in this ModelRegistry store."
+            )
+        if existing.info.artifact_uri != active_run.info.artifact_uri:
+            raise ValueError(
+                f"Active MLflow run '{active_run_id}' artifact URI does not match this "
+                "ModelRegistry store."
+            )
 
         with TemporaryDirectory() as tmpdir:
-            path = Path(tmpdir) / filename
+            path = Path(tmpdir) / safe_filename
             with path.open("w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
 

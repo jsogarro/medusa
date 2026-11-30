@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json as _json
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs as _parse_qs
+from urllib.parse import urlsplit as _urlsplit
 
 import pandas as pd
 import pytest
@@ -239,8 +243,9 @@ class TestModelRegistry:
         seen: dict[str, object] = {}
 
         class _FakeClient:
-            def __init__(self, tracking_uri: str) -> None:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
                 seen["client_uri"] = tracking_uri
+                seen["registry_uri"] = registry_uri
 
             def get_experiment_by_name(self, name: str) -> None:
                 return None
@@ -265,6 +270,7 @@ class TestModelRegistry:
         assert registry.tracking_uri == remote_uri
         assert seen["tracking_uri"] == remote_uri
         assert seen["client_uri"] == remote_uri
+        assert seen["registry_uri"] == remote_uri
         assert seen["artifact_location"] is None
 
     def test_existing_file_store_stops_with_migration_instruction(
@@ -321,8 +327,9 @@ class TestModelRegistry:
         import medusa.models.registry as registry_mod
 
         class _FakeClient:
-            def __init__(self, tracking_uri: str) -> None:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
                 self.tracking_uri = tracking_uri
+                self.registry_uri = registry_uri
 
             def get_experiment_by_name(self, name: str) -> SimpleNamespace:
                 return SimpleNamespace(experiment_id="exp-1")
@@ -364,8 +371,9 @@ class TestModelRegistry:
         lookups = 0
 
         class _RacingClient:
-            def __init__(self, tracking_uri: str) -> None:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
                 self.tracking_uri = tracking_uri
+                self.registry_uri = registry_uri
 
             def get_experiment_by_name(self, name: str) -> SimpleNamespace | None:
                 nonlocal lookups
@@ -396,8 +404,9 @@ class TestModelRegistry:
         import medusa.models.registry as registry_mod
 
         class _DeniedClient:
-            def __init__(self, tracking_uri: str) -> None:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
                 self.tracking_uri = tracking_uri
+                self.registry_uri = registry_uri
 
             def get_experiment_by_name(self, name: str) -> None:
                 return None
@@ -2204,18 +2213,22 @@ class TestModelRegistry:
         assert client_a.search_runs(experiment_ids=[reg_a.experiment_id]) == []
         assert client_b.search_runs(experiment_ids=[reg_b.experiment_id]) == []
 
-        # Active run started on store_a, then global tracking URI switches to store_b.
+        # Same-store active run with matching tracking URI succeeds.
         mlflow.set_tracking_uri(reg_a.tracking_uri)
         mlflow.set_experiment(reg_a.experiment_name)
         with mlflow.start_run() as active_a:
+            reg_a.log_artifact_from_dict({"source": "active_a"}, "active_a.json")
+            active_a_id = active_a.info.run_id
+            # Switching global tracking URI away from reg_a fails closed.
             mlflow.set_tracking_uri(reg_b.tracking_uri)
             try:
-                reg_a.log_artifact_from_dict({"source": "active_a"}, "active_a.json")
+                with pytest.raises(ValueError, match="tracking URI"):
+                    reg_a.log_artifact_from_dict({"source": "switched"}, "switched.json")
             finally:
                 mlflow.set_tracking_uri(reg_a.tracking_uri)
-            active_a_id = active_a.info.run_id
         active_file = Path(client_a.download_artifacts(active_a_id, "active_a.json"))
         assert json.loads(active_file.read_text(encoding="utf-8")) == {"source": "active_a"}
+        assert not any(a.path == "switched.json" for a in client_a.list_artifacts(active_a_id))
         assert client_b.search_runs(experiment_ids=[reg_b.experiment_id]) == []
 
         # Active run in the same store but a different experiment is rejected.
@@ -2231,8 +2244,14 @@ class TestModelRegistry:
         mlflow.set_tracking_uri(reg_b.tracking_uri)
         mlflow.set_experiment(reg_b.experiment_name)
         with mlflow.start_run() as active_b:
-            with pytest.raises(ValueError, match="does not belong"):
+            with pytest.raises(ValueError, match="tracking URI"):
                 reg_a.log_artifact_from_dict({"source": "wrong_store"}, "wrong_store.json")
+            mlflow.set_tracking_uri(reg_a.tracking_uri)
+            try:
+                with pytest.raises(ValueError, match="does not belong"):
+                    reg_a.log_artifact_from_dict({"source": "wrong_store"}, "wrong_store.json")
+            finally:
+                mlflow.set_tracking_uri(reg_b.tracking_uri)
             active_b_id = active_b.info.run_id
         assert client_b.list_artifacts(active_b_id) == []
 
@@ -2337,6 +2356,388 @@ class TestModelRegistry:
         self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
         assert not (store_dir / "mlflow.db").exists()
 
+    def test_global_registry_uri_does_not_override_instance_clients(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import numpy as np
+        from mlflow.tracking._model_registry import utils as mr_utils
+
+        store_a = tmp_path / "reg_iso_a"
+        store_b = tmp_path / "reg_iso_b"
+        store_c = tmp_path / "reg_iso_c"
+        store_c.mkdir()
+        uri_c = f"sqlite:///{(store_c / 'mlflow.db').resolve().as_posix()}"
+
+        monkeypatch.setattr(mr_utils, "_registry_uri", None)
+        monkeypatch.delenv("MLFLOW_REGISTRY_URI", raising=False)
+        mlflow.set_registry_uri(uri_c)
+        try:
+            reg_a = ModelRegistry(experiment_name="reg_exp_a", tracking_uri=str(store_a))
+            reg_b = ModelRegistry(experiment_name="reg_exp_b", tracking_uri=str(store_b))
+
+            run_a = reg_a.log_training_run(
+                model=self._constant_model(11.0),
+                params={"store": "a"},
+                metrics={"sharpe_ratio": 1.1},
+                model_name="model",
+            )
+            run_b = reg_b.log_training_run(
+                model=self._constant_model(22.0),
+                params={"store": "b"},
+                metrics={"sharpe_ratio": 2.2},
+                model_name="model",
+            )
+
+            reg_a.register_model(run_a, "model", "shared_prod", stage="production")
+            reg_b.register_model(run_b, "model", "shared_prod", stage="production")
+
+            client_c = mlflow.tracking.MlflowClient(tracking_uri=uri_c, registry_uri=uri_c)
+            assert client_c.search_registered_models() == []
+            assert list(reg_a.list_registered_models()["run_id"]) == [run_a]
+            assert list(reg_b.list_registered_models()["run_id"]) == [run_b]
+
+            probe = np.array([[0.0]])
+            assert float(reg_a.get_production_model("shared_prod").predict(probe)[0]) == (
+                pytest.approx(11.0)
+            )
+            assert float(reg_b.get_production_model("shared_prod").predict(probe)[0]) == (
+                pytest.approx(22.0)
+            )
+        finally:
+            monkeypatch.setattr(mr_utils, "_registry_uri", None)
+            monkeypatch.delenv("MLFLOW_REGISTRY_URI", raising=False)
+
+    def test_mlflow_artifacts_uri_bound_to_instance_under_mlflow_210_download_semantics(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        import medusa.models.registry as registry_mod
+
+        saved_model_dir = tmp_path / "saved_sk"
+        mlflow.sklearn.save_model(self._constant_model(77.0), str(saved_model_dir))
+        downloaded_uris: list[str] = []
+
+        class _RemoteClient:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
+                self.tracking_uri = tracking_uri
+                self.registry_uri = registry_uri
+
+            def get_experiment_by_name(self, name: str) -> SimpleNamespace:
+                return SimpleNamespace(experiment_id="1")
+
+            def get_latest_versions(
+                self,
+                name: str,
+                stages: list[str] | None = None,
+            ) -> list[SimpleNamespace]:
+                return [SimpleNamespace(version="1")]
+
+            def get_model_version_download_uri(self, name: str, version: str) -> str:
+                return "mlflow-artifacts:/1/run_a/artifacts/model"
+
+        def _mlflow_210_download_artifacts(
+            *,
+            artifact_uri: str | None = None,
+            **_kwargs: object,
+        ) -> str:
+            # MLflow 2.10 ignores tracking_uri when artifact_uri is supplied and resolves
+            # mlflow-artifacts:/ via the process-global tracking URI.
+            assert artifact_uri is not None
+            effective_uri = artifact_uri
+            if effective_uri.startswith("mlflow-artifacts:"):
+                effective_uri = registry_mod._resolve_mlflow_artifacts_uri(
+                    effective_uri,
+                    mlflow.get_tracking_uri(),
+                )
+            downloaded_uris.append(effective_uri)
+            return str(saved_model_dir)
+
+        prev_tracking = mlflow.get_tracking_uri()
+        monkeypatch.setattr(registry_mod, "MlflowClient", _RemoteClient)
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        monkeypatch.setattr(
+            registry_mod.mlflow.artifacts,
+            "download_artifacts",
+            _mlflow_210_download_artifacts,
+        )
+        try:
+            reg_a = ModelRegistry(
+                experiment_name="remote_a",
+                tracking_uri="http://server-a:5000",
+            )
+            mlflow.set_tracking_uri("http://server-b:5000")
+
+            loaded = reg_a.get_production_model("prod_model")
+            assert float(loaded.predict(np.array([[0.0]]))[0]) == pytest.approx(77.0)
+            assert downloaded_uris == [
+                "http://server-a:5000/api/2.0/mlflow-artifacts/artifacts/1/run_a/artifacts/model"
+            ]
+
+            with pytest.raises(ValueError, match="unresolved MLflow URI"):
+                reg_a._download_uri_and_load_model("runs:/run_a/model")
+        finally:
+            mlflow.set_tracking_uri(prev_tracking)
+
+    def test_mlflow_artifacts_proxy_downloads_from_bound_http_server_not_global(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import threading
+        from http.server import ThreadingHTTPServer
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        import medusa.models.registry as registry_mod
+
+        model_dir_a = tmp_path / "server_a_model"
+        mlflow.sklearn.save_model(self._constant_model(55.0), str(model_dir_a))
+        rel_root = "1/run_a/artifacts/model"
+        hits_a: list[str] = []
+        hits_b: list[str] = []
+
+        server_a = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
+        server_a.model_dir = model_dir_a  # type: ignore[attr-defined]
+        server_a.hits = hits_a  # type: ignore[attr-defined]
+        server_a.rel_root = rel_root  # type: ignore[attr-defined]
+
+        server_b = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
+        server_b.model_dir = None  # type: ignore[attr-defined]
+        server_b.hits = hits_b  # type: ignore[attr-defined]
+        server_b.rel_root = rel_root  # type: ignore[attr-defined]
+
+        threading.Thread(target=server_a.serve_forever, daemon=True).start()
+        threading.Thread(target=server_b.serve_forever, daemon=True).start()
+
+        uri_a = f"http://127.0.0.1:{server_a.server_address[1]}"
+        uri_b = f"http://127.0.0.1:{server_b.server_address[1]}"
+
+        class _ProxyClient:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
+                self.tracking_uri = tracking_uri
+                self.registry_uri = registry_uri
+
+            def get_experiment_by_name(self, name: str) -> SimpleNamespace:
+                return SimpleNamespace(experiment_id="1")
+
+            def get_latest_versions(
+                self,
+                name: str,
+                stages: list[str] | None = None,
+            ) -> list[SimpleNamespace]:
+                return [SimpleNamespace(version="1")]
+
+            def get_model_version_download_uri(self, name: str, version: str) -> str:
+                return f"mlflow-artifacts:/{rel_root}"
+
+        prev_tracking = mlflow.get_tracking_uri()
+        monkeypatch.setattr(registry_mod, "MlflowClient", _ProxyClient)
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        try:
+            reg_a = ModelRegistry(experiment_name="proxy_a", tracking_uri=uri_a)
+            mlflow.set_tracking_uri(uri_b)
+
+            loaded = reg_a.get_production_model("prod_model")
+            assert float(loaded.predict(np.array([[0.0]]))[0]) == pytest.approx(55.0)
+            assert hits_a
+            assert hits_b == []
+        finally:
+            mlflow.set_tracking_uri(prev_tracking)
+            server_a.shutdown()
+            server_b.shutdown()
+            server_a.server_close()
+            server_b.server_close()
+
+    def test_log_artifact_from_dict_rejects_copied_uuid_across_stores(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import shutil
+
+        store_a = tmp_path / "copied_a"
+        store_b = tmp_path / "copied_b"
+
+        reg_a = ModelRegistry(experiment_name="shared_exp", tracking_uri=str(store_a))
+        finished_run_id = reg_a.log_training_run(
+            model={"m": 1},
+            params={"k": "v"},
+            metrics={"sharpe_ratio": 1.0},
+        )
+        running_run_id = reg_a.client.create_run(experiment_id=reg_a.experiment_id).info.run_id
+
+        store_b.mkdir()
+        shutil.copy2(store_a / "mlflow.db", store_b / "mlflow.db")
+        reg_b = ModelRegistry(experiment_name="shared_exp", tracking_uri=str(store_b))
+        assert reg_b.experiment_id == reg_a.experiment_id
+
+        # Case 1: copied RUNNING UUID active under global store_b must not write into store_a.
+        mlflow.set_tracking_uri(reg_b.tracking_uri)
+        with (
+            mlflow.start_run(run_id=running_run_id),
+            pytest.raises(ValueError, match="tracking URI"),
+        ):
+            reg_a.log_artifact_from_dict({"leak": "running"}, "leak_running.json")
+        assert reg_a.client.list_artifacts(running_run_id) == []
+
+        # Case 2: copied FINISHED UUID resumed in store_b must still fail closed on reg_a
+        # even if global tracking URI is switched back to store_a before the call.
+        mlflow.set_tracking_uri(reg_b.tracking_uri)
+        with mlflow.start_run(run_id=finished_run_id):
+            mlflow.set_tracking_uri(reg_a.tracking_uri)
+            try:
+                with pytest.raises(ValueError, match="not active"):
+                    reg_a.log_artifact_from_dict({"leak": "resumed"}, "leak_resumed.json")
+            finally:
+                mlflow.set_tracking_uri(reg_b.tracking_uri)
+        assert reg_a.client.list_artifacts(finished_run_id) == []
+
+    @pytest.mark.parametrize(
+        "bad_filename",
+        [
+            "../sentinel.txt",
+            "../../sentinel.txt",
+            "sub/config.json",
+            "sub\\config.json",
+            "..",
+            ".",
+            "",
+        ],
+    )
+    def test_log_artifact_from_dict_rejects_path_traversal_and_absolute_filename(
+        self,
+        tmp_path: Path,
+        bad_filename: str,
+    ) -> None:
+        store_dir = tmp_path / "traversal_store"
+        sentinel = tmp_path / "sentinel.txt"
+        sentinel.write_text("do-not-truncate", encoding="utf-8")
+
+        reg = ModelRegistry(experiment_name="traversal_exp", tracking_uri=str(store_dir))
+        with mlflow.start_run() as active:
+            with pytest.raises(ValueError, match="Invalid artifact filename"):
+                reg.log_artifact_from_dict({"bad": True}, bad_filename)
+            with pytest.raises(ValueError, match="Invalid artifact filename"):
+                reg.log_artifact_from_dict({"bad": True}, str(sentinel))
+            run_id = active.info.run_id
+
+        assert sentinel.read_text(encoding="utf-8") == "do-not-truncate"
+        assert reg.client.list_artifacts(run_id) == []
+
+    def test_register_model_preserves_spaces_in_s3_object_key(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        import medusa.models.registry as registry_mod
+
+        seen_sources: list[str] = []
+
+        class _S3FakeClient:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
+                self.tracking_uri = tracking_uri
+
+            def get_experiment_by_name(self, name: str) -> SimpleNamespace:
+                return SimpleNamespace(experiment_id="1")
+
+            def get_run(self, run_id: str) -> SimpleNamespace:
+                return SimpleNamespace(
+                    info=SimpleNamespace(artifact_uri="s3://medusa-bucket/exp/run1/artifacts"),
+                    outputs=None,
+                )
+
+            def list_artifacts(self, run_id: str, path: str | None = None) -> list[SimpleNamespace]:
+                return [SimpleNamespace(path=f"{path}/MLmodel")]
+
+            def create_registered_model(self, name: str) -> None:
+                return None
+
+            def create_model_version(
+                self,
+                *,
+                name: str,
+                source: str,
+                run_id: str,
+            ) -> SimpleNamespace:
+                seen_sources.append(source)
+                return SimpleNamespace(version="1")
+
+            def transition_model_version_stage(
+                self,
+                *,
+                name: str,
+                version: str,
+                stage: str,
+            ) -> None:
+                return None
+
+        with monkeypatch.context() as mp:
+            mp.setattr(registry_mod, "MlflowClient", _S3FakeClient)
+            mp.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
+            mp.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+            s3_reg = ModelRegistry(experiment_name="s3_exp", tracking_uri="http://127.0.0.1:5000")
+            s3_reg.register_model("run1", "my model", "s3_reg_model", stage="production")
+
+        assert seen_sources == ["s3://medusa-bucket/exp/run1/artifacts/my model"]
+
+        # End-to-end SQLite store with space in model_name also round-trips cleanly.
+        local_reg = ModelRegistry(
+            experiment_name="space_model_exp",
+            tracking_uri=str(tmp_path / "space_model_store"),
+        )
+        run_id = local_reg.log_training_run(
+            model=self._constant_model(33.0),
+            params={"name": "space"},
+            metrics={"sharpe_ratio": 3.3},
+            model_name="my model",
+        )
+        probe = np.array([[0.0]])
+        assert float(
+            local_reg.get_best_model(metric="sharpe_ratio", model_name="my model").predict(probe)[0]
+        ) == pytest.approx(33.0)
+        local_reg.register_model(run_id, "my model", "space_prod", stage="production")
+        assert float(local_reg.get_production_model("space_prod").predict(probe)[0]) == (
+            pytest.approx(33.0)
+        )
+
+    def test_log_training_run_marks_failed_on_keyboard_interrupt(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        store_dir = tmp_path / "interrupt_store"
+        reg = ModelRegistry(experiment_name="interrupt_exp", tracking_uri=str(store_dir))
+
+        def _interrupt_save(*_args: object, **_kwargs: object) -> None:
+            raise KeyboardInterrupt("simulated interrupt")
+
+        monkeypatch.setattr(registry_mod.mlflow.sklearn, "save_model", _interrupt_save)
+
+        with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+            reg.log_training_run(
+                model=self._constant_model(1.0),
+                params={"lr": 0.1},
+                metrics={"sharpe_ratio": 1.0},
+                model_name="model",
+            )
+
+        runs = reg.client.search_runs(experiment_ids=[reg.experiment_id])
+        assert len(runs) == 1
+        assert runs[0].info.status == "FAILED"
+
 
 def test_registry_import_error() -> None:
     """Test that ImportError is raised when MLflow not installed."""
@@ -2345,6 +2746,62 @@ def test_registry_import_error() -> None:
 
     # This would fail at import, so we can't test it directly
     assert not HAS_MLFLOW
+
+
+class _ArtifactProxyHandler(BaseHTTPRequestHandler):
+    _prefix = "/api/2.0/mlflow-artifacts/artifacts"
+
+    def log_message(self, *_args: object) -> None:
+        return None
+
+    def _send_json(self, payload: dict[str, object]) -> None:
+        body = _json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_listing(self, req_path: str, root_dir: Path, rel_root: str) -> bool:
+        if req_path == rel_root:
+            files = [
+                {
+                    "path": entry.name,
+                    "is_dir": entry.is_dir(),
+                    "file_size": entry.stat().st_size,
+                }
+                for entry in sorted(root_dir.iterdir())
+            ]
+            self._send_json({"files": files})
+            return True
+        if req_path.startswith(f"{rel_root}/"):
+            self._send_json({"files": []})
+            return True
+        return False
+
+    def do_GET(self) -> None:
+        hits: list[str] = self.server.hits  # type: ignore[attr-defined]
+        model_dir: Path | None = self.server.model_dir  # type: ignore[attr-defined]
+        rel_root: str = self.server.rel_root  # type: ignore[attr-defined]
+        hits.append(self.path)
+        if model_dir is None:
+            self.send_error(404)
+            return
+        parsed = _urlsplit(self.path)
+        if parsed.path == self._prefix:
+            req_path = _parse_qs(parsed.query).get("path", [""])[0]
+            if self._serve_listing(req_path, model_dir, rel_root):
+                return
+        file_prefix = f"{self._prefix}/{rel_root}/"
+        if parsed.path.startswith(file_prefix):
+            target = model_dir / parsed.path.removeprefix(file_prefix)
+            if target.is_file():
+                data = target.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        self.send_error(404)
 
 
 def test_registry_imports_cleanly_when_mlflow_and_yaml_absent() -> None:
