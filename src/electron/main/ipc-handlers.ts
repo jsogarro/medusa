@@ -3,6 +3,7 @@ import { KdbClient, SAFE_TABLE } from './kdb-client'
 import { IpcRateLimiter } from './ipc-rate-limiter'
 import { isTrustedSender } from './security'
 import { fixedLong, sym } from './q-types'
+import { isConfirmedCancelReceipt, parseDefinitivePlaceError, parsePlaceResult, receiptFailureReason } from './order-receipts'
 import {
   KdbEndpoint,
   parseRiskVerdict,
@@ -147,12 +148,14 @@ export function setupIpcHandlers(): void {
   })
 
   // Named query operations — NO raw q expression passthrough
-  handle('kdb:cancelOrder', async (_event, orderId: string, exchange: string) => {
+  handle('kdb:cancelOrder', async (_event, orderId: string, exchange?: string) => {
     if (!rdbClient) throw new Error('Not connected to RDB')
     validateSymbol(orderId, 'orderId')
-    validateSymbol(exchange, 'exchange')
+    if (exchange !== undefined && exchange !== '') validateSymbol(exchange, 'exchange')
     limit('kdb:cancelOrder')
-    const result = await rdbClient.query('.exchange.coordinator.cancelOrder', [sym(exchange), sym(orderId)])
+    // Pass null symbol for exchange so coordinator resolves the venue from the stored route.
+    const result: unknown = await rdbClient.query('.exchange.coordinator.cancelOrder', [sym(''), sym(orderId)])
+    if (!isConfirmedCancelReceipt(result, orderId)) throw new Error(receiptFailureReason(result, `Cancel not confirmed for order ${orderId}`))
     return { success: true, data: result }
   })
 
@@ -238,14 +241,18 @@ export function setupIpcHandlers(): void {
         result = await rdbClient.query('.exchange.coordinator.placeOrder', args)
       } catch (error: any) {
         if (error?.name === 'KdbNotConnectedError') throw error
+        const rejectionReason = parseDefinitivePlaceError(error)
+        if (rejectionReason !== null) {
+          unknownOutcomes.delete(key)
+          return { success: false, error: rejectionReason }
+        }
         return outcomeUnknown()
       }
-      if (typeof result !== 'object' || result === null || typeof (result as any).orderId !== 'string') {
-        return outcomeUnknown()
-      }
+      const parsed = parsePlaceResult(result)
+      if (parsed.kind === 'unknown') return outcomeUnknown()
       unknownOutcomes.delete(key)
-      const { orderId, status } = result as { orderId: string; status?: string }
-      return { success: true, data: { orderId, status } }
+      if (parsed.kind === 'rejected') return { success: false, error: parsed.error }
+      return { success: true, data: { orderId: parsed.orderId, status: parsed.status } }
     } finally {
       ordersInFlight.delete(key)
     }

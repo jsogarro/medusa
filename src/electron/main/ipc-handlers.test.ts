@@ -67,6 +67,12 @@ vi.mock('./kdb-client', async () => {
 import { pathToFileURL } from 'node:url'
 import { checkIpcLimit, heldOrderCount, setupIpcHandlers } from './ipc-handlers'
 import { RENDERER_FILE } from './security'
+import type { KdbApi as PreloadKdbApi } from './preload'
+import type { KdbApi as RendererKdbApi } from '../renderer/vite-env'
+
+const cancelByIdPreload = (api: PreloadKdbApi) => api.cancelOrder('ORD_1_alpaca')
+const cancelByIdRenderer = (api: RendererKdbApi) => api.cancelOrder('ORD_1_alpaca')
+const cancelWithVenue = (api: PreloadKdbApi & RendererKdbApi) => api.cancelOrder('ORD_1_alpaca', 'alpaca')
 
 const TRUSTED = { senderFrame: { url: pathToFileURL(RENDERER_FILE).href } }
 const EVIL = { senderFrame: { url: 'https://evil.example/' } }
@@ -146,6 +152,18 @@ describe('kdb:placeOrder', () => {
     expect(r.success).toBe(false)
   })
 
+  it('fails if the coordinator returns an empty orderId or negative placement receipt', async () => {
+    h.respond = (fn) => (fn === '.risk.validateOrder' ? [true, null] : { orderId: '', status: 'open' })
+    expect(await call('kdb:placeOrder', order)).toMatchObject({ success: false })
+
+    h.respond = (fn) =>
+      fn === '.risk.validateOrder' ? [true, null] : { orderId: 'ORD_1_alpaca', status: 'rejected', error: 'insufficient funds' }
+    expect(await call('kdb:placeOrder', { ...order, quantity: 3 })).toEqual({
+      success: false,
+      error: 'insufficient funds'
+    })
+  })
+
   it('invalid orders do not consume rate-limit tokens', async () => {
     for (let i = 0; i < 50; i++) {
       expect((await call('kdb:placeOrder', { ...order, quantity: -1 })).success).toBe(false)
@@ -222,6 +240,24 @@ describe('kdb:placeOrder outcome once the request has been issued', () => {
   it.each([
     ['a reply with no orderId', () => ({ status: 'open' })],
     ['a null reply', () => null],
+    ['an error-only timeout receipt', () => ({ error: 'timed out waiting for venue acknowledgement' })],
+    ['an error-only receipt with orderId', () => ({ orderId: 'ORD_1', error: 'timed out waiting for venue acknowledgement' })],
+    ['a contradictory open status with error', () => ({ status: 'open', error: 'post-ack parse warning' })],
+    ['a contradictory open status with orderId and error', () => ({ orderId: 'ORD_1', status: 'open', error: 'post-ack parse warning' })],
+    ['a contradictory open status with ok:false', () => ({ status: 'open', ok: false })],
+    ['a contradictory open status with success:false', () => ({ status: 'open', success: false })],
+    ['a contradictory rejected status with ok:true', () => ({ status: 'rejected', ok: true })],
+    ['a contradictory ok:false with success:true', () => ({ ok: false, success: true })],
+    ['a contradictory rejected status with positive filled quantity', () => ({ orderId: 101, status: 'rejected', filled: 1 })],
+    ['a contradictory rejected status with negative filled quantity', () => ({ orderId: 101, status: 'rejected', filled: -1 })],
+    ['a contradictory rejected status with malformed string filled', () => ({ orderId: 101, status: 'rejected', filled: '1' })],
+    ['a contradictory rejected status with null filled', () => ({ orderId: 101, status: 'rejected', filled: null })],
+    ['a contradictory rejected status with NaN filled', () => ({ orderId: 101, status: 'rejected', filled: Number.NaN })],
+    ['a contradictory rejected status with undefined filled', () => ({ status: 'rejected', filled: undefined })],
+    ['a malformed non-boolean ok field', () => ({ ok: null })],
+    ['an uncertain coordinator exception', () => {
+      throw new Error('Exchange did not accept order: ORD_G1_1_alpaca')
+    }],
     ['a socket error mid-call', () => {
       throw new Error('read ECONNRESET')
     }]
@@ -235,6 +271,34 @@ describe('kdb:placeOrder outcome once the request has been issued', () => {
     expect(again.outcomeUnknown).toBeUndefined()
     expect(again.error).toMatch(/outcome unknown/i)
     expect(placeCalls()).toBe(1)
+  })
+
+  it('accepts an open receipt with error:false and a valid orderId without holding resubmit', async () => {
+    place(() => ({ orderId: 'ORD_OPEN_1', status: 'open', error: false }))
+    const r = await call('kdb:placeOrder', order)
+    expect(r).toEqual({ success: true, data: { orderId: 'ORD_OPEN_1', status: 'open' } })
+    expect(heldOrderCount()).toBe(0)
+  })
+
+  it.each([
+    ['success:false with reason', () => ({ success: false, reason: 'insufficient funds' }), 'insufficient funds'],
+    ['ok:false with reason', () => ({ ok: false, reason: 'marginExceeded' }), 'marginExceeded'],
+    ['status:rejected with error', () => ({ orderId: 'ORD_1', status: 'rejected', error: 'price out of range' }), 'price out of range'],
+    ['status:rejected without error', () => ({ orderId: 'ORD_1', status: 'rejected' }), 'Order rejected by exchange (status: rejected)'],
+    ['status:rejected with zero filled control', () => ({ orderId: 101, status: 'rejected', filled: 0 }), 'Order rejected by exchange (status: rejected)'],
+    ['a real q definitive-rejection exception', () => {
+      throw new Error('Order rejected by exchange: insufficient funds')
+    }, 'insufficient funds']
+  ])('treats explicit internally consistent venue rejection (%s) as rejected without holding resubmit', async (_name, reply, expectedError) => {
+    place(reply)
+    const r = await call('kdb:placeOrder', order)
+    expect(r).toEqual({ success: false, error: expectedError })
+    expect(r.outcomeUnknown).toBeUndefined()
+    expect(heldOrderCount()).toBe(0)
+
+    place(() => ({ orderId: 'ORD_9', status: 'open' }))
+    expect((await call('kdb:placeOrder', order)).success).toBe(true)
+    expect(placeCalls()).toBe(2)
   })
 
   it('keeps a failure that happened before the request was sent a plain failure', async () => {
@@ -315,21 +379,56 @@ describe('kdb:placeOrder in-flight dedupe', () => {
 })
 
 describe('kdb:cancelOrder', () => {
-  it('routes to the coordinator cancel with the exchange', async () => {
-    h.respond = () => ({ status: 'cancelled' })
+  it('cancels by public order id and resolves venue server-side', async () => {
+    h.respond = () => ({ orderId: 'ORD_1_alpaca', status: 'cancelled' })
     const r = await call('kdb:cancelOrder', 'ORD_1_alpaca', 'alpaca')
     expect(r.success).toBe(true)
     expect(h.queries[0].fn).toBe('.exchange.coordinator.cancelOrder')
-    expect(h.queries[0].args!.map(typed)).toEqual([
-      { type: 'symbol', value: 'alpaca' },
+    expect((h.queries[0].args ?? []).map(typed)).toEqual([
+      { type: 'symbol', value: '' },
       { type: 'symbol', value: 'ORD_1_alpaca' }
     ])
+  })
+
+  it('allows cancelling with only the public order id (no client venue required)', async () => {
+    h.respond = () => ({ orderId: 'ORD_2_binance', status: 'cancelled' })
+    expect(await call('kdb:cancelOrder', 'ORD_2_binance')).toMatchObject({ success: true })
+    expect(h.queries[0].fn).toBe('.exchange.coordinator.cancelOrder')
+    expect((h.queries[0].args ?? []).map(typed)).toEqual([
+      { type: 'symbol', value: '' },
+      { type: 'symbol', value: 'ORD_2_binance' }
+    ])
+  })
+
+  it.each([
+    ['rejected status', { orderId: 'ORD_1_alpaca', status: 'rejected' }],
+    ['still open status', { orderId: 'ORD_1_alpaca', status: 'open' }],
+    ['ok false', { ok: false, reason: 'alreadyFilled' }],
+    ['cancelled false', { cancelled: false }],
+    ['error field alongside cancelled status', { orderId: 'ORD_1_alpaca', status: 'cancelled', error: 'venue rejected' }],
+    ['missing orderId with cancelled status', { status: 'cancelled' }],
+    ['missing orderId with cancelled boolean', { cancelled: true }],
+    ['empty orderId with cancelled status', { orderId: '', status: 'cancelled' }],
+    ['mismatched orderId', { orderId: 'ORD_OTHER', status: 'cancelled' }],
+    ['null receipt', null],
+    ['boolean false', false]
+  ])('treats negative cancel receipt (%s) as failure, not cancellation', async (_label, receipt) => {
+    h.respond = () => receipt
+    const res: unknown = await call('kdb:cancelOrder', 'ORD_1_alpaca', 'alpaca')
+    expect(res).toMatchObject({ success: false })
+    expect((res as { error?: unknown }).error).toBeTypeOf('string')
   })
 
   it('rejects an invalid order id or exchange', async () => {
     expect((await call('kdb:cancelOrder', 'a;b', 'alpaca')).success).toBe(false)
     expect((await call('kdb:cancelOrder', 'ORD_1', 'a b')).success).toBe(false)
     expect(h.queries).toHaveLength(0)
+  })
+
+  it('declares exchange as optional on both preload and renderer KdbApi cancelOrder signatures', () => {
+    expect(typeof cancelByIdPreload).toBe('function')
+    expect(typeof cancelByIdRenderer).toBe('function')
+    expect(typeof cancelWithVenue).toBe('function')
   })
 })
 
@@ -347,7 +446,7 @@ describe('kdb:subscribe', () => {
 
 describe('rate limits on state-changing channels', () => {
   it('limits a burst of cancels', async () => {
-    h.respond = () => ({ status: 'cancelled' })
+    h.respond = () => ({ orderId: 'ORD_1', status: 'cancelled' })
     const ok: boolean[] = []
     for (let i = 0; i < 40; i++) ok.push((await call('kdb:cancelOrder', 'ORD_1', 'alpaca')).success)
     expect(ok.filter(Boolean).length).toBeGreaterThan(0)

@@ -123,16 +123,20 @@ placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
   impl[`placeOrder][pair;orderType;side;price;quantity]
  };
 
+/ Validate venue-native order ID (positive long or non-null symbol)
+isValidNativeOrderId:{[oid]
+  $[-7h=type oid; oid > 0j; -11h=type oid; not null oid; 0b]
+ };
+
 / Cancel order on exchange
 / @param exchangeName symbol - Exchange name
-/ @param orderId long - Order ID to cancel
+/ @param orderId long|symbol - Venue-native order ID to cancel
 / @return dict - Cancellation response
 cancelOrder:{[exchangeName;orderId]
   / Validate inputs
   if[not .qg.isValidExchange[exchangeName];
     '"Invalid exchange name"];
-  / IDs are longs on some venues and symbols (e.g. ALP_1) on others
-  if[$[-7h=type orderId;orderId <= 0;-11h=type orderId;null orderId;1b];
+  if[not isValidNativeOrderId[orderId];
     '"Invalid order ID"];
 
   / Dispatch to exchange implementation
