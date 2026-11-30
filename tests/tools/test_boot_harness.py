@@ -336,9 +336,10 @@ done
 
 q -q < /tmp/probe.q
 RC=$?
-# Check server handle counts and engine retry count after probe finishes
+# Check server handle counts and retry counts after probe finishes
 STATS=$(q -q <<'QCHK'
 h:hopen (`$":127.0.0.1:15010";2000);
+-1 "TP_CALLS:",string h "calls";
 -1 "TP_MAX_HANDLES:",string h "maxHandles";
 -1 "TP_OPEN_HANDLES:",string (h "count key .z.W") - 1;
 hclose h;
@@ -357,6 +358,9 @@ exit $RC
     lines = proc.stdout.splitlines()
     assert "COMPOSE_TP_15010_SUBS_OK:1" in lines, f"Expected exact boolean TP marker:\n{proc.stdout}"
     assert "COMPOSE_ENGINE_15013_OK:1" in lines, f"Expected exact engine marker:\n{proc.stdout}"
+    assert "TP_CALLS:3" in lines, (
+        f"Expected probe to reject error and zero TP subCount before accepting positive count:\n{proc.stdout}"
+    )
     assert "ENG_CALLS:3" in lines, f"Expected probe to reject 2 malformed engine replies and retry:\n{proc.stdout}"
     assert "TP_MAX_HANDLES:1" in lines, f"Handle leaked during retry:\n{proc.stdout}"
     assert "TP_OPEN_HANDLES:0" in lines, f"Open handle left behind:\n{proc.stdout}"
@@ -440,6 +444,7 @@ def _setup_fake_boot_env(
     tmp_path: Path,
     *,
     run_exit: int = 0,
+    up_exit: int = 0,
     exec_exit: int = 0,
     tp_marker: str = "COMPOSE_TP_5010_SUBS_OK:1",
 ) -> tuple[Path, Path, Path]:
@@ -503,7 +508,7 @@ if [ "${{1:-}}" = "compose" ]; then
       exit 0
       ;;
     *" up "*)
-      exit 0
+      exit {up_exit}
       ;;
     *" port kdb "*)
       port="${{@: -1}}"
@@ -581,6 +586,38 @@ def test_ambient_compose_project_cannot_reach_up_or_down(tmp_path: Path) -> None
         assert any(workdir_flag in line and script_arg in line for line in run_lines), (
             f"Missing entrypoint matrix run ({workdir_flag}, {script_arg}) in:\n{chr(10).join(run_lines)}"
         )
+
+
+def test_boot_script_cleans_up_partial_startup_on_compose_up_failure(tmp_path: Path) -> None:
+    """When compose up exits 42, harness must exit 42 and tear down the same internal project once."""
+    fake_bin, fake_qhome, docker_log = _setup_fake_boot_env(tmp_path, up_exit=42)
+    env = {
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "KDB_QHOME": str(fake_qhome),
+        "COMPOSE_PROJECT": "existing-prod-stack",
+        "COMPOSE_PROJECT_NAME": "existing-prod-stack",
+    }
+    proc = _run_bash(f'bash "{BOOT_SCRIPT}"', env=env)
+    assert proc.returncode == 42, (
+        f"Expected harness to exit 42 when compose up exits 42, got rc={proc.returncode}.\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+    lines = docker_log.read_text(encoding="utf-8").splitlines()
+    assert all("existing-prod-stack" not in line for line in lines), (
+        f"Ambient compose project leaked into docker call:\n{chr(10).join(lines)}"
+    )
+    up_lines = [line for line in lines if " up " in line]
+    down_lines = [line for line in lines if " down" in line]
+    assert len(up_lines) == 1, f"Expected exactly one compose up call:\n{lines}"
+    assert len(down_lines) == 1, f"Expected exactly one compose down call after partial startup:\n{lines}"
+    up_match = re.search(r"-p (medusa-boot-\S+)", up_lines[0])
+    down_match = re.search(r"-p (medusa-boot-\S+)", down_lines[0])
+    assert up_match and down_match, f"Expected internal medusa-boot-* project:\n{up_lines}\n{down_lines}"
+    assert up_match.group(1) == down_match.group(1)
+    assert not any(" exec " in line for line in lines), (
+        f"Compose exec should not run after compose up fails:\n{chr(10).join(lines)}"
+    )
 
 
 def test_sourcing_boot_script_ignores_ambient_compose_project() -> None:
