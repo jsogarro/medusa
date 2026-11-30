@@ -21,15 +21,33 @@ logError:{.qg.log[`ERROR; x]};
 // SCHEMA LOADING
 // ============================================================================
 
+/ Resolve repository root so schema loads succeed from any working directory.
+resolveRoot:{[]
+  envRoot:getenv `MEDUSA_ROOT;
+  if[(0<count envRoot) and not ()~key hsym `$envRoot,"/src/q/schema/types.q"; :envRoot];
+  cwd:first system "pwd";
+  cands:(cwd; cwd,"/.."; cwd,"/../.."; cwd,"/../../..");
+  hits:cands where {not ()~key hsym `$x,"/src/q/schema/types.q"} each cands;
+  if[0<count hits; :first hits];
+  f:string .z.f;
+  if[f like "*/src/q/*";
+    root:(first ss[f;"/src/q/"])#f;
+    if[not ()~key hsym `$root,"/src/q/schema/types.q"; :root]
+  ];
+  '"Cannot resolve Medusa repo root for schema/init.q"
+ };
+
+schemaRoot:resolveRoot[];
+
 / Load all schema files at top-level so single-colon definitions bind in .qg.
-\l src/q/schema/types.q
-\l src/q/schema/exchange.q
-\l src/q/schema/order.q
-\l src/q/schema/trade.q
-\l src/q/schema/transaction.q
-\l src/q/schema/metadata.q
-\l src/q/schema/equity.q
-\l src/q/schema/options.q
+system "l ",schemaRoot,"/src/q/schema/types.q";
+system "l ",schemaRoot,"/src/q/schema/exchange.q";
+system "l ",schemaRoot,"/src/q/schema/order.q";
+system "l ",schemaRoot,"/src/q/schema/trade.q";
+system "l ",schemaRoot,"/src/q/schema/transaction.q";
+system "l ",schemaRoot,"/src/q/schema/metadata.q";
+system "l ",schemaRoot,"/src/q/schema/equity.q";
+system "l ",schemaRoot,"/src/q/schema/options.q";
 
 // Load all schema files in correct dependency order
 loadAllSchemas:{[]
@@ -43,7 +61,7 @@ loadAllSchemas:{[]
 
 publishTable:{[tableName]
   tableSym:`$".qg.",string tableName;
-  if[tableName in system "a .qg"; set[tableName; value tableSym]];
+  if[tableName in system "a .qg"; .[`.;enlist tableName;:;value tableSym]];
  };
 
 publishTables:{[]
@@ -96,7 +114,7 @@ validateSchema:{[]
   .qg.logInfo["Available tables: ", " " sv string expectedTables];
 
   / Return table metadata
-  ([] table:expectedTables; rowCount:{count value x} each expectedTables)
+  ([] table:expectedTables; rowCount:{count (get `.) x} each expectedTables)
  };
 
 // ============================================================================
@@ -109,8 +127,8 @@ getSchemaStats:{[]
 
   stats:([]
     table:tables `.;
-    rowCount:{count value x} each tables `.;
-    columnCount:{count cols value x} each tables `.
+    rowCount:{count (get `.) x} each tables `.;
+    columnCount:{count cols (get `.) x} each tables `.
   );
 
   stats

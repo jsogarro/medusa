@@ -1,32 +1,60 @@
+x-kdb-common: &kdb-common
+  image: kdb-l64:latest
+  platform: linux/amd64
+  working_dir: /opt/medusa
+  volumes:
+    - ${QHOME:-${HOME}/q}/kc-linux.lic:/opt/kdb/kc.lic:ro
+    - ./src:/opt/medusa/src:ro
+    - ./tests:/opt/medusa/tests:ro
+    - ./configs:/opt/medusa/configs:ro
+    - ./data:/opt/medusa/data:rw
+    - ./logs:/opt/medusa/logs:rw
+  environment:
+    - QHOME=/opt/kdb
+    - QLIC=/opt/kdb
+    - MEDUSA_ROOT=/opt/medusa
+    # q accepts only these credentials (loopback-only when unset); see src/q/lib/ipc_security.q
+    - MEDUSA_KDB_USER=${MEDUSA_KDB_USER:-}
+    - MEDUSA_KDB_PASSWORD=${MEDUSA_KDB_PASSWORD:-}
+  restart: unless-stopped
+
 services:
-  # kdb+ Tickerplant + RDB (development)
+  # kdb+ Tickerplant (owns loopback port mappings shared with RDB, HDB, and trading engine)
   kdb:
-    image: kdb-l32:latest
-    platform: linux/386
-    container_name: medusa-kdb
-    working_dir: /opt/medusa/src/q
+    <<: *kdb-common
     ports:
       - "127.0.0.1:5010:5010"  # Tickerplant (loopback only: q has no auth by default)
       - "127.0.0.1:5011:5011"  # RDB (loopback only: q has no auth by default)
       - "127.0.0.1:5012:5012"  # HDB (loopback only: q has no auth by default)
-    volumes:
-      - ${QHOME:-${HOME}/q}/kc-linux.lic:/opt/kdb/kc.lic:ro
-      - ./src:/opt/medusa/src:ro
-      - ./tests:/opt/medusa/tests:ro
-      - ./configs:/opt/medusa/configs:ro
-      - ./data:/opt/medusa/data:rw
-      - ./logs:/opt/medusa/logs:rw
-    environment:
-      - QHOME=/opt/kdb
-      - QLIC=/opt/kdb
-      - MEDUSA_ROOT=/opt/medusa
-      # q accepts only these credentials (loopback-only when unset); see src/q/lib/ipc_security.q
-      - MEDUSA_KDB_USER=${MEDUSA_KDB_USER:-}
-      - MEDUSA_KDB_PASSWORD=${MEDUSA_KDB_PASSWORD:-}
-    command: ["q", "init.q", "-p", "5010"]
+      - "127.0.0.1:5013:5013"  # Trading engine (loopback only: q has no auth by default)
+    command: ["src/q/tick/tp.q", "-p", "5010"]
     networks:
       - medusa-net
-    restart: unless-stopped
+
+  # kdb+ Real-time Database (subscribes to Tickerplant over shared loopback)
+  kdb-rdb:
+    <<: *kdb-common
+    network_mode: "service:kdb"
+    depends_on:
+      - kdb
+    command: ["src/q/tick/r.q", "localhost:5010", "/opt/medusa/data/hdb", "-p", "5011"]
+
+  # kdb+ Historical Database
+  kdb-hdb:
+    <<: *kdb-common
+    network_mode: "service:kdb"
+    depends_on:
+      - kdb
+    entrypoint: ["sh", "-c"]
+    command: ["mkdir -p /opt/medusa/data/hdb && exec q /opt/medusa/data/hdb -p 5012"]
+
+  # kdb+ Trading Engine (full Medusa init.q)
+  kdb-trading:
+    <<: *kdb-common
+    network_mode: "service:kdb"
+    depends_on:
+      - kdb
+    command: ["src/q/init.q", "-p", "5013"]
 
   # Rust exchange daemon
   rust-daemon:

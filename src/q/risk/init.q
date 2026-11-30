@@ -1,42 +1,58 @@
 / Risk Management — Module Loader
-/ Loads all risk sub-modules in dependency order
-/ Paths are repo-root relative so tests and direct loads behave consistently.
+/ Loads all risk sub-modules in dependency order from the resolved repo root.
 
 -1 "Loading risk management...";
 
+.risk.resolveRoot:{[]
+  envRoot:getenv `MEDUSA_ROOT;
+  if[(0<count envRoot) and not ()~key hsym `$envRoot,"/src/q/risk/schema.q"; :envRoot];
+  cwd:first system "pwd";
+  cands:(cwd; cwd,"/.."; cwd,"/../.."; cwd,"/../../..");
+  hits:cands where {not ()~key hsym `$x,"/src/q/risk/schema.q"} each cands;
+  if[0<count hits; :first hits];
+  f:string .z.f;
+  if[f like "*/src/q/*";
+    root:(first ss[f;"/src/q/"])#f;
+    if[not ()~key hsym `$root,"/src/q/risk/schema.q"; :root]
+  ];
+  '"Cannot resolve Medusa repo root for risk/init.q"
+ };
+
+.risk.loaderRoot:.risk.resolveRoot[];
+
 / Load schema first (table definitions)
-\l src/q/risk/schema.q
-\l src/q/lib/money.q
+system "l ",.risk.loaderRoot,"/src/q/risk/schema.q";
+system "l ",.risk.loaderRoot,"/src/q/lib/money.q";
 
 / Load individual checkers
-\l src/q/risk/positionLimits.q
-\l src/q/risk/orderSizeLimits.q
-\l src/q/risk/exposureLimits.q
-\l src/q/risk/drawdownMonitor.q
-\l src/q/risk/emergencyStop.q
+system "l ",.risk.loaderRoot,"/src/q/risk/positionLimits.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/orderSizeLimits.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/exposureLimits.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/drawdownMonitor.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/emergencyStop.q";
 
 / Load advanced risk controls
-\l src/q/risk/rateLimiting.q
-\l src/q/risk/correlationLimits.q
-\l src/q/risk/concentrationLimits.q
-\l src/q/risk/marketImpact.q
-\l src/q/risk/circuitBreaker.q
-\l src/q/risk/pnlAttribution.q
-\l src/q/risk/marketHours.q
+system "l ",.risk.loaderRoot,"/src/q/risk/rateLimiting.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/correlationLimits.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/concentrationLimits.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/marketImpact.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/circuitBreaker.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/pnlAttribution.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/marketHours.q";
 
 / Load intraday risk modules
-\l src/q/risk/realtimePnL.q
-\l src/q/risk/exposureHeatmap.q
-\l src/q/risk/orderFlowRisk.q
-\l src/q/risk/alertEngine.q
-\l src/q/risk/riskSnapshot.q
+system "l ",.risk.loaderRoot,"/src/q/risk/realtimePnL.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/exposureHeatmap.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/orderFlowRisk.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/alertEngine.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/riskSnapshot.q";
 
 / Load Phase 3: Alpaca equity regulations
-\l src/q/risk/pdt.q
-\l src/q/risk/margin.q
-\l src/q/risk/settlement.q
+system "l ",.risk.loaderRoot,"/src/q/risk/pdt.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/margin.q";
+system "l ",.risk.loaderRoot,"/src/q/risk/settlement.q";
 
 / Load validation pipeline (depends on all checkers)
-\l src/q/risk/validate.q
+system "l ",.risk.loaderRoot,"/src/q/risk/validate.q";
 
 -1 "  Risk management loaded: .risk namespace";
