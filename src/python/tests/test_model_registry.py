@@ -943,7 +943,7 @@ class TestModelRegistry:
             "print(f'{time.monotonic():.6f} {reg.experiment_id}')\n"
         )
         worker_count = 3
-        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 procs = [
@@ -1920,7 +1920,7 @@ class TestModelRegistry:
         with monkeypatch.context() as spy:
             spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
             spy.setattr(registry_mod, "MlflowClient", _forbid_open)
-            with pytest.raises(ValueError, match="[Ss]ymlink"):
+            with pytest.raises(ValueError, match=r"[Ss]ymlink"):
                 ModelRegistry(experiment_name="real_sqlite_exp", tracking_uri=tracking_uri)
 
         real_uri = f"sqlite:///{quote(real_db.resolve().as_posix(), safe='/:')}"

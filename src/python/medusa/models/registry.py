@@ -154,16 +154,16 @@ def _is_legacy_entity_subdir(local_dir: Path) -> bool:
         return True
     for child in child_dirs:
         name = child.name
-        if _is_run_uuid(name):
-            return True
-        if name.startswith("version-") and name.removeprefix("version-").isdigit():
+        if _is_run_uuid(name) or (
+            name.startswith("version-") and name.removeprefix("version-").isdigit()
+        ):
             return True
         if name == "models":
             with os.scandir(child) as model_entries:
                 model_dirs = [Path(entry.path) for entry in model_entries if entry.is_dir()]
-            if local_dir.name.isdigit() and model_dirs:
-                return True
-            if any(_is_logged_model_dir(model_dir) for model_dir in model_dirs):
+            if (local_dir.name.isdigit() and model_dirs) or any(
+                _is_logged_model_dir(model_dir) for model_dir in model_dirs
+            ):
                 return True
     return False
 
@@ -343,7 +343,7 @@ def _sqlite_init_lock(db_path: Path | None) -> Iterator[None]:
             yield
             return
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 yield
