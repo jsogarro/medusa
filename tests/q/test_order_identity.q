@@ -484,4 +484,53 @@ test_oid_open_receipt_with_false_error_and_valid_native_id_is_accepted:{
   .toid.teardown[];
  };
 
+test_oid_positive_filled_rejected_receipt_stays_pending_for_emergency_stop:{
+  .toid.setup[];
+  .risk.riskEvents:0#.risk.riskEvents;
+
+  / Contradictory positive-filled rejected receipt must remain pending for reconciliation
+  .toid.placeResp[`binance]:{[p;ot;s;pr;q] `orderId`status`filled!(101j;`rejected;1j)};
+  out:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+  .test.assert["positive-filled rejected receipt does not signal definitive rejection";.toid.isErr[out] and not .toid.isErrLike[out;"Order rejected by exchange:*"]];
+  .test.assert["positive-filled rejected receipt signals Exchange did not accept order";.toid.isErrLike[out;"Exchange did not accept order:*"]];
+
+  posId:first exec orderId from .exchange.coordinator.orderRouting;
+  .test.assertEqual["positive-filled rejected receipt stays pending";`pending;.toid.status posId];
+  .test.assertEqual["positive-filled rejected receipt binds no route";0;count .exchange.coordinator.orderRoutes];
+
+  / Conservative checks: negative and malformed filled values on rejected receipts also stay pending
+  badFills:(
+    {[p;ot;s;pr;q] `orderId`status`filled!(102j;`rejected;0.5)};
+    {[p;ot;s;pr;q] `orderId`status`filled!(103j;`rejected;-1j)};
+    {[p;ot;s;pr;q] `orderId`status`filled!(104j;`rejected;0Nj)};
+    {[p;ot;s;pr;q] `orderId`status`filled!(105j;`rejected;"1")}
+  );
+  {[fn]
+    .exchange.coordinator.connections[`binance;`errorCount]:0j;
+    .exchange.coordinator.connections[`binance;`connected]:1b;
+    .toid.placeResp[`binance]:fn;
+    r:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+    .test.assert["non-zero or malformed filled rejected receipt stays uncertain";.toid.isErrLike[r;"Exchange did not accept order:*"]];
+  } each badFills;
+
+  / Zero-fill rejected control is a definitive rejection and is skipped by emergency stop
+  .exchange.coordinator.connections[`binance;`errorCount]:0j;
+  .exchange.coordinator.connections[`binance;`connected]:1b;
+  .toid.placeResp[`binance]:{[p;ot;s;pr;q] `orderId`status`filled!(106j;`rejected;0j)};
+  zeroOut:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+  .test.assertEqual["zero-fill rejected control signals definitive rejection";"Order rejected by exchange: status: rejected";$[.toid.isErr zeroOut;zeroOut`err;""]];
+  zeroId:last exec orderId from .exchange.coordinator.orderRouting;
+  .test.assertEqual["zero-fill rejected control marked rejected";`rejected;.toid.status zeroId];
+
+  pendingIds:exec orderId from .exchange.coordinator.orderRouting where status=`pending;
+  .test.assertEqual["all contradictory/malformed filled rows stay pending";1+count badFills;count pendingIds];
+
+  .risk.activateEmergencyStop[`drawdown;`system];
+  summary:last exec details from .risk.riskEvents where eventType=`emergencyStopCancelSummary;
+  .test.assertEqual["emergency stop sweeps every pending contradictory filled row";count pendingIds;summary`attempted];
+  .test.assert["emergency stop stillLive includes positive-filled rejected public ID";posId in summary`stillLive];
+  .test.assert["emergency stop stillLive excludes zero-fill rejected control";not zeroId in summary`stillLive];
+  .toid.teardown[];
+ };
+
 if[not `medusaRunAll in key `.; exit .test.run[`.]];

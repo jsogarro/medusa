@@ -233,6 +233,9 @@ coordinator.hasReceiptError:{[receipt]
 coordinator.isDefinitivePlaceRejection:{[receipt]
   if[not 99h=type receipt; :0b];
   ks:key receipt;
+  if[`filled in ks;
+    f:receipt`filled;
+    if[not $[(type f) in -5 -6 -7 -8 -9h; 0=f; 0b]; :0b]];
   hasExplicit:0b;
   if[`ok in ks;
     if[not 0b~receipt`ok; :0b];

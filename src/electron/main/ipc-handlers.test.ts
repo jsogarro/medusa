@@ -248,6 +248,11 @@ describe('kdb:placeOrder outcome once the request has been issued', () => {
     ['a contradictory open status with success:false', () => ({ status: 'open', success: false })],
     ['a contradictory rejected status with ok:true', () => ({ status: 'rejected', ok: true })],
     ['a contradictory ok:false with success:true', () => ({ ok: false, success: true })],
+    ['a contradictory rejected status with positive filled quantity', () => ({ orderId: 101, status: 'rejected', filled: 1 })],
+    ['a contradictory rejected status with negative filled quantity', () => ({ orderId: 101, status: 'rejected', filled: -1 })],
+    ['a contradictory rejected status with malformed string filled', () => ({ orderId: 101, status: 'rejected', filled: '1' })],
+    ['a contradictory rejected status with null filled', () => ({ orderId: 101, status: 'rejected', filled: null })],
+    ['a contradictory rejected status with NaN filled', () => ({ orderId: 101, status: 'rejected', filled: Number.NaN })],
     ['a malformed non-boolean ok field', () => ({ ok: null })],
     ['an uncertain coordinator exception', () => {
       throw new Error('Exchange did not accept order: ORD_G1_1_alpaca')
@@ -279,6 +284,7 @@ describe('kdb:placeOrder outcome once the request has been issued', () => {
     ['ok:false with reason', () => ({ ok: false, reason: 'marginExceeded' }), 'marginExceeded'],
     ['status:rejected with error', () => ({ orderId: 'ORD_1', status: 'rejected', error: 'price out of range' }), 'price out of range'],
     ['status:rejected without error', () => ({ orderId: 'ORD_1', status: 'rejected' }), 'Order rejected by exchange (status: rejected)'],
+    ['status:rejected with zero filled control', () => ({ orderId: 101, status: 'rejected', filled: 0 }), 'Order rejected by exchange (status: rejected)'],
     ['a real q definitive-rejection exception', () => {
       throw new Error('Order rejected by exchange: insufficient funds')
     }, 'insufficient funds']

@@ -45,6 +45,9 @@ export function isConfirmedCancelReceipt(result: unknown, expectedOrderId: strin
 }
 
 function isDefinitivePlaceRejection(rec: Record<string, unknown>): boolean {
+  if ('filled' in rec && rec.filled !== undefined && (typeof rec.filled !== 'number' || rec.filled !== 0)) {
+    return false
+  }
   let hasExplicit = false
   if ('ok' in rec) {
     if (rec.ok !== false) return false
