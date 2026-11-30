@@ -16,6 +16,11 @@ import pandas as pd
 from loguru import logger
 
 try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:
+    yaml = None  # type: ignore[assignment]
+
+try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore[assignment]
@@ -127,18 +132,50 @@ def _is_allowed_sqlite_store_entry(entry: os.DirEntry[str], db_name: str) -> boo
     )
 
 
-def _is_logged_model_dir(model_dir: Path) -> bool:
-    if model_dir.name.startswith("m-"):
-        return True
-    meta_path = model_dir / "meta.yaml"
-    if not meta_path.is_file():
-        return False
+def _read_meta_yaml(meta_path: Path) -> dict[str, Any] | None:
+    if yaml is None or not meta_path.is_file():
+        return None
     try:
-        text = meta_path.read_text(encoding="utf-8")
-    except OSError:
-        return True
-    return any(
-        line.lstrip().startswith(("model_id:", "experiment_id:")) for line in text.splitlines()
+        loaded = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _is_logged_model_dir(model_dir: Path) -> bool:
+    meta = _read_meta_yaml(model_dir / "meta.yaml")
+    return meta is not None and ("model_id" in meta or "experiment_id" in meta)
+
+
+def _is_valid_experiment_meta(exp_dir: Path, *, expected_stage: str | None = None) -> bool:
+    if not exp_dir.name.isdigit():
+        return False
+    meta = _read_meta_yaml(exp_dir / "meta.yaml")
+    if meta is None:
+        return False
+    stage = meta.get("lifecycle_stage")
+    valid_stage = (
+        stage == expected_stage if expected_stage is not None else stage in {"active", "deleted"}
+    )
+    return (
+        str(meta.get("experiment_id")) == exp_dir.name
+        and isinstance(meta.get("name"), str)
+        and bool(meta["name"])
+        and valid_stage
+    )
+
+
+def _is_valid_registered_model_meta(model_dir: Path) -> bool:
+    meta = _read_meta_yaml(model_dir / "meta.yaml")
+    if meta is None:
+        return False
+    creation_ts = meta.get("creation_timestamp")
+    return (
+        meta.get("name") == model_dir.name
+        and isinstance(creation_ts, int)
+        and not isinstance(creation_ts, bool)
+        and "model_id" not in meta
+        and "experiment_id" not in meta
     )
 
 
@@ -172,23 +209,20 @@ def _is_proven_legacy_file_store_root(local_dir: Path) -> bool:
     with os.scandir(local_dir) as entries:
         child_dirs = [Path(entry.path) for entry in entries if entry.is_dir()]
     for child in child_dirs:
-        if child.name.isdigit() and (child / "meta.yaml").is_file():
+        if _is_valid_experiment_meta(child):
             return True
         if child.name == ".trash":
             with os.scandir(child) as trashed:
                 if any(
                     entry.is_dir()
-                    and entry.name.isdigit()
-                    and (Path(entry.path) / "meta.yaml").is_file()
+                    and _is_valid_experiment_meta(Path(entry.path), expected_stage="deleted")
                     for entry in trashed
                 ):
                     return True
         if child.name == "models" and not local_dir.name.isdigit():
             with os.scandir(child) as model_entries:
                 if any(
-                    entry.is_dir()
-                    and (Path(entry.path) / "meta.yaml").is_file()
-                    and not _is_logged_model_dir(Path(entry.path))
+                    entry.is_dir() and _is_valid_registered_model_meta(Path(entry.path))
                     for entry in model_entries
                 ):
                     return True

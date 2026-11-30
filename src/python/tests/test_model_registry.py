@@ -1929,6 +1929,98 @@ class TestModelRegistry:
         assert preserved.data.params["origin"] == "real_db"
         assert preserved.data.metrics["sharpe"] == 2.6
 
+    @pytest.mark.parametrize("opt_in_value", ["true", "1"])
+    @pytest.mark.parametrize(
+        "meta_case",
+        [
+            ("2026/meta.yaml", "report: quarterly\n"),
+            (
+                "2026/meta.yaml",
+                "experiment_id: '9999'\nname: mismatched\nlifecycle_stage: active\n",
+            ),
+            (".trash/2026/meta.yaml", "report: quarterly\n"),
+            ("models/report_model/meta.yaml", "report: quarterly\n"),
+        ],
+    )
+    def test_sqlite_store_with_unrelated_meta_yaml_under_opt_in_never_switches_to_file_store(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        opt_in_value: str,
+        meta_case: tuple[str, str],
+    ) -> None:
+        from urllib.parse import quote
+
+        import medusa.models.registry as registry_mod
+
+        rel_meta_path, meta_content = meta_case
+        store_dir = tmp_path / "sqlite_unrelated_meta"
+        reg = ModelRegistry(experiment_name="persisted_report_exp", tracking_uri=str(store_dir))
+        run_id = reg.log_training_run(
+            model={"model_type": "mock"},
+            params={"source": "sqlite"},
+            metrics={"sharpe": 3.7},
+        )
+        unrelated_meta = store_dir / rel_meta_path
+        unrelated_meta.parent.mkdir(parents=True, exist_ok=True)
+        unrelated_meta.write_text(meta_content, encoding="utf-8")
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError(
+                "Must not switch SQLite store to FileStore on unrelated meta.yaml"
+            )
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(ValueError, match="Unexpected non-SQLite entries") as exc_info:
+                ModelRegistry(experiment_name="persisted_report_exp", tracking_uri=str(store_dir))
+
+        self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
+        assert not (store_dir / "0").exists()
+
+        sqlite_uri = f"sqlite:///{quote((store_dir / 'mlflow.db').resolve().as_posix(), safe='/:')}"
+        client = mlflow.tracking.MlflowClient(tracking_uri=sqlite_uri)
+        preserved = client.get_run(run_id)
+        assert preserved.data.params["source"] == "sqlite"
+        assert preserved.data.metrics["sharpe"] == 3.7
+
+    @pytest.mark.parametrize("opt_in_value", ["true", "1"])
+    def test_opt_in_legacy_root_with_m_prefixed_registered_model_reads_existing_run(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        opt_in_value: str,
+    ) -> None:
+        legacy_dir = tmp_path / "legacy_with_m_demand"
+        legacy_dir.mkdir()
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
+        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        exp_id = legacy_client.create_experiment("demand_exp")
+        run = legacy_client.create_run(exp_id)
+        legacy_client.log_param(run.info.run_id, "horizon", "5")
+        legacy_client.log_metric(run.info.run_id, "sharpe", 2.5)
+        legacy_client.create_registered_model("m-demand")
+
+        assert (legacy_dir / exp_id / "meta.yaml").is_file()
+        assert (legacy_dir / "models" / "m-demand" / "meta.yaml").is_file()
+
+        registry = ModelRegistry(
+            experiment_name="demand_exp",
+            tracking_uri=str(legacy_dir),
+        )
+
+        assert not (legacy_dir / "mlflow.db").exists()
+        runs = registry.compare_runs(metric="sharpe")
+        assert len(runs) == 1
+        assert runs.iloc[0]["params.horizon"] == "5"
+        assert runs.iloc[0]["metrics.sharpe"] == 2.5
+        registered = {m.name for m in registry.client.search_registered_models()}
+        assert "m-demand" in registered
+
 
 def test_registry_import_error() -> None:
     """Test that ImportError is raised when MLflow not installed."""
@@ -1937,3 +2029,35 @@ def test_registry_import_error() -> None:
 
     # This would fail at import, so we can't test it directly
     assert not HAS_MLFLOW
+
+
+def test_registry_imports_cleanly_when_mlflow_and_yaml_absent() -> None:
+    import subprocess
+    import sys
+
+    script = (
+        "import sys\n"
+        "class _BlockOptional:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        root = fullname.split('.', 1)[0]\n"
+        "        if root in {'mlflow', 'yaml'}:\n"
+        "            raise ModuleNotFoundError(f'No module named {fullname!r}', name=fullname)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockOptional())\n"
+        "import medusa.models.registry as reg\n"
+        "assert reg.HAS_MLFLOW is False\n"
+        "try:\n"
+        "    reg.ModelRegistry()\n"
+        "except ImportError as exc:\n"
+        "    assert 'MLflow not installed' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('Expected ImportError when MLflow is absent')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}"
