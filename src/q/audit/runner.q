@@ -67,8 +67,8 @@ runner.executeAudits:{[]
 
     / Track consecutive failures
     if[result[`status]=`FAIL;
-      prev:$[auditType in key runner.consecutiveFailures; runner.consecutiveFailures[auditType]; 0];
-      runner.consecutiveFailures[auditType]::prev+1;
+      prevCount:$[auditType in key runner.consecutiveFailures; runner.consecutiveFailures[auditType]; 0];
+      runner.consecutiveFailures[auditType]::prevCount+1;
     ];
     if[not result[`status]=`FAIL;
       runner.consecutiveFailures[auditType]::0;

@@ -140,7 +140,7 @@ timerHandler:{[]
   existingTsHandler[];
 
   / Run cleanup on the hour
-  if[0=.z.t.minute;
+  if[0=`uu$.z.t;
     .cleanup.pruneRDB[];
   ];
  };
@@ -153,7 +153,7 @@ scheduleCleanup:{[]
   / Set timer interval to 1 minute (cleanup runs hourly but timer checks every minute)
   system "t 60000";
 
-  -1 ("Cleanup scheduled: hourly RDB pruning enabled (next run at ",(string .z.d + 01:00:00 xbar .z.t),")");
+  -1 ("Cleanup scheduled: hourly RDB pruning enabled (next run at ",(string 0D01:00:00 + 0D01:00:00 xbar .z.p),")");
  };
 
 \d .

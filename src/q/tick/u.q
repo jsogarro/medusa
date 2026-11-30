@@ -41,10 +41,10 @@ L:0Ni;
 / Initialize tickerplant tables and metadata
 / @param tables symbol list - Table names to manage (empty list = all tables)
 / @return null
-init:{[tables]
+init:{[tbls]
   / Store table list - always as symbol list, never as dict
-  t::$[count tables; tables; `symbol$()];
-  if[count tables; allowedTables::tables];
+  t::$[count tbls; tbls; `symbol$()];
+  if[count tbls; allowedTables::tbls];
 
   / Initialize subscriber registry as empty
   w::()!();

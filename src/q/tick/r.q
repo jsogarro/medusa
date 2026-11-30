@@ -40,7 +40,7 @@ parseArgs:{[]
     arg0:.z.x 0;
     / Validate and parse host:port format
     / Expected formats: ":5010" (localhost) or "host:5010"
-    if[not (":"~first arg0) and not ":" in arg0;
+    if[not ":" in arg0;
       -1 "Invalid TP argument format. Expected ':port' or 'host:port', got: ",arg0;
       exit 1;
     ];
@@ -78,7 +78,7 @@ parseArgs:{[]
 
   / Arg 2: HDB directory
   if[2<=count .z.x;
-    config[`hdbDir]:hsym `$last .z.x 1
+    config[`hdbDir]:hsym `$.z.x 1
   ];
 
   -1 "Parsed args: TP=",string[config`tpHost],":",string[config`tpPort],
@@ -96,9 +96,32 @@ init:{[]
   / Parse command line
   parseArgs[];
 
-  / Load schema
+  / Load schema (prefers MEDUSA_ROOT, then launched script path, then CWD)
   -1 "Loading schema...";
-  @[system;"l tick/sym.q";{-1 "Failed to load schema: ",x; exit 1}];
+  symPath:{[]
+    envRoot:getenv `MEDUSA_ROOT;
+    if[(0<count envRoot) and not ()~key hsym `$envRoot,"/src/q/tick/sym.q"; :envRoot,"/src/q/tick/sym.q"];
+    cwd:first system "pwd";
+    f:string .z.f;
+    if[0<count f;
+      fullPath:$["/"~first f; f; cwd,"/",f];
+      if[fullPath like "*/src/q/*";
+        root:(last ss[fullPath;"/src/q/"])#fullPath;
+        cand:root,"/src/q/tick/sym.q";
+        if[not ()~key hsym `$cand; :cand]
+      ];
+      if["/" in fullPath;
+        dir:(last where "/"=fullPath)#fullPath;
+        cand:dir,"/sym.q";
+        if[not ()~key hsym `$cand; :cand]
+      ]
+    ];
+    cands:(cwd,"/src/q/tick/sym.q"; cwd,"/tick/sym.q"; cwd,"/sym.q");
+    hits:cands where {not ()~key hsym `$x} each cands;
+    if[0<count hits; :first hits];
+    "tick/sym.q"
+   }[];
+  @[system;"l ",symPath;{-1 "Failed to load schema: ",x; exit 1}];
 
   / Connect to Tickerplant
   -1 "Connecting to Tickerplant...";

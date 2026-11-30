@@ -1,4 +1,4 @@
-.PHONY: all rust python q test test-rust test-python test-q test-q-docker test-electron docker-up docker-down docker-logs clean lint lint-rust lint-python lint-q lint-electron
+.PHONY: all rust python q test test-rust test-python test-q test-q-docker test-q-boot test-electron docker-up docker-down docker-logs clean lint lint-rust lint-python lint-q lint-electron
 
 RUST_DIR := src/rust
 PYTHON_DIR := src/python
@@ -83,7 +83,14 @@ test-q-docker:
 		-e QHOME=/opt/kdb \
 		-e QLIC=/opt/kdb \
 			kdb-l64 tests/q/run_all_tests.q
+	@$(MAKE) test-q-boot
 	@echo "✓ Docker q tests passed"
+
+test-q-boot:
+	@echo "Running q boot smoke tests..."
+	@test -x tests/q/test_boot.sh || (echo "✗ Missing executable boot test: tests/q/test_boot.sh" >&2; exit 1)
+	@KDB_QHOME="$(KDB_QHOME)" bash tests/q/test_boot.sh
+	@echo "✓ q boot smoke tests passed"
 
 # ─── Lint ─────────────────────────────────────────────────────────────────────
 
