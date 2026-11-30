@@ -87,9 +87,9 @@ class TestModelRegistry:
 
         data = {"config": "value", "nested": {"key": 123}}
 
-        with mlflow.start_run():
-            registry.log_artifact_from_dict(data, "config.json")
-            run_id = mlflow.active_run().info.run_id
+        with mlflow.start_run() as active:
+            run_id = active.info.run_id
+            registry.log_artifact_from_dict(data, "config.json", run_id=run_id)
 
         # Verify artifact was logged
         client = mlflow.tracking.MlflowClient(tracking_uri=registry.tracking_uri)
@@ -212,9 +212,9 @@ class TestModelRegistry:
         )
 
         assert registry.tracking_uri == explicit_uri
-        with mlflow.start_run():
-            registry.log_artifact_from_dict({"ok": True}, "meta.json")
-            run_id = mlflow.active_run().info.run_id
+        with mlflow.start_run() as active:
+            run_id = active.info.run_id
+            registry.log_artifact_from_dict({"ok": True}, "meta.json", run_id=run_id)
 
         client = mlflow.tracking.MlflowClient(tracking_uri=explicit_uri)
         assert any(a.path == "meta.json" for a in client.list_artifacts(run_id))
@@ -1036,8 +1036,7 @@ class TestModelRegistry:
         assert (odd_dir / "mlflow.db").is_file()
         assert not (tmp_path / "odd").exists()
         run_id = reg.log_training_run(model=mock_model, params={"k": "v"}, metrics={"sharpe": 2.2})
-        with mlflow.start_run(run_id=run_id):
-            reg.log_artifact_from_dict({"ok": True}, "odd.json")
+        reg.log_artifact_from_dict({"ok": True}, "odd.json", run_id=run_id)
         assert len(reg.compare_runs(metric="sharpe")) == 1
 
         # Percent-encoded file:// URI with '?'
@@ -1547,9 +1546,9 @@ class TestModelRegistry:
         reg = ModelRegistry(experiment_name="encoded_sqlite_hash", tracking_uri=encoded_uri)
         assert reg.tracking_uri == encoded_uri
         assert db_path.is_file()
-        with mlflow.start_run():
-            reg.log_artifact_from_dict({"ok": True}, "hash_meta.json")
-            run_id = mlflow.active_run().info.run_id
+        with mlflow.start_run() as active:
+            run_id = active.info.run_id
+            reg.log_artifact_from_dict({"ok": True}, "hash_meta.json", run_id=run_id)
         client = mlflow.tracking.MlflowClient(tracking_uri=encoded_uri)
         assert any(a.path == "hash_meta.json" for a in client.list_artifacts(run_id))
 
@@ -2195,8 +2194,6 @@ class TestModelRegistry:
         self,
         tmp_path: Path,
     ) -> None:
-        import json
-
         store_a = tmp_path / "artifact_store_a"
         store_b = tmp_path / "artifact_store_b"
 
@@ -2207,53 +2204,42 @@ class TestModelRegistry:
         client_a = mlflow.tracking.MlflowClient(tracking_uri=reg_a.tracking_uri)
         client_b = mlflow.tracking.MlflowClient(tracking_uri=reg_b.tracking_uri)
 
-        # No active run fails closed without creating runs in either store.
-        with pytest.raises(ValueError, match="No active MLflow run"):
+        # Legacy 2-arg call fails closed with migration guidance (no implicit active-run fallback).
+        with pytest.raises(ValueError, match="explicit keyword argument 'run_id'"):
             reg_a.log_artifact_from_dict({"source": "no_run"}, "no_run.json")
         assert client_a.search_runs(experiment_ids=[reg_a.experiment_id]) == []
         assert client_b.search_runs(experiment_ids=[reg_b.experiment_id]) == []
 
-        # Same-store active run with matching tracking URI succeeds.
-        mlflow.set_tracking_uri(reg_a.tracking_uri)
-        mlflow.set_experiment(reg_a.experiment_name)
-        with mlflow.start_run() as active_a:
-            reg_a.log_artifact_from_dict({"source": "active_a"}, "active_a.json")
-            active_a_id = active_a.info.run_id
-            # Switching global tracking URI away from reg_a fails closed.
-            mlflow.set_tracking_uri(reg_b.tracking_uri)
-            try:
-                with pytest.raises(ValueError, match="tracking URI"):
-                    reg_a.log_artifact_from_dict({"source": "switched"}, "switched.json")
-            finally:
-                mlflow.set_tracking_uri(reg_a.tracking_uri)
-        active_file = Path(client_a.download_artifacts(active_a_id, "active_a.json"))
-        assert json.loads(active_file.read_text(encoding="utf-8")) == {"source": "active_a"}
-        assert not any(a.path == "switched.json" for a in client_a.list_artifacts(active_a_id))
-        assert client_b.search_runs(experiment_ids=[reg_b.experiment_id]) == []
+        run_a_id = reg_a.log_training_run(model={"m": 1}, params={"s": "a"}, metrics={"m": 1.0})
+        run_a2_id = reg_a_other_exp.log_training_run(
+            model={"m": 2},
+            params={"s": "a2"},
+            metrics={"m": 2.0},
+        )
+        run_b_id = reg_b.log_training_run(model={"m": 3}, params={"s": "b"}, metrics={"m": 3.0})
 
-        # Active run in the same store but a different experiment is rejected.
-        mlflow.set_tracking_uri(reg_a_other_exp.tracking_uri)
-        mlflow.set_experiment(reg_a_other_exp.experiment_name)
-        with mlflow.start_run() as active_a2:
-            with pytest.raises(ValueError, match="belongs to experiment"):
-                reg_a.log_artifact_from_dict({"source": "wrong_exp"}, "wrong_exp.json")
-            active_a2_id = active_a2.info.run_id
-        assert client_a.list_artifacts(active_a2_id) == []
-
-        # Active run belonging to foreign store_b is rejected without contaminating store_b.
+        # Explicit run_id writes only to store_a even while global tracking URI & active run
+        # belong to store_b.
         mlflow.set_tracking_uri(reg_b.tracking_uri)
         mlflow.set_experiment(reg_b.experiment_name)
         with mlflow.start_run() as active_b:
-            with pytest.raises(ValueError, match="tracking URI"):
-                reg_a.log_artifact_from_dict({"source": "wrong_store"}, "wrong_store.json")
-            mlflow.set_tracking_uri(reg_a.tracking_uri)
-            try:
-                with pytest.raises(ValueError, match="does not belong"):
-                    reg_a.log_artifact_from_dict({"source": "wrong_store"}, "wrong_store.json")
-            finally:
-                mlflow.set_tracking_uri(reg_b.tracking_uri)
+            reg_a.log_artifact_from_dict({"source": "explicit_a"}, "explicit_a.json", run_id=run_a_id)
             active_b_id = active_b.info.run_id
+
+        artifact_file = Path(client_a.download_artifacts(run_a_id, "explicit_a.json"))
+        assert _json.loads(artifact_file.read_text(encoding="utf-8")) == {"source": "explicit_a"}
         assert client_b.list_artifacts(active_b_id) == []
+        assert client_b.list_artifacts(run_b_id) == []
+
+        # Run in the same store but a different experiment is rejected.
+        with pytest.raises(ValueError, match="belongs to experiment"):
+            reg_a.log_artifact_from_dict({"source": "wrong_exp"}, "wrong_exp.json", run_id=run_a2_id)
+        assert client_a.list_artifacts(run_a2_id) == []
+
+        # Foreign-store run_id is rejected without contaminating store_b.
+        with pytest.raises(ValueError, match="does not belong"):
+            reg_a.log_artifact_from_dict({"source": "wrong_store"}, "wrong_store.json", run_id=run_b_id)
+        assert client_b.list_artifacts(run_b_id) == []
 
     def test_concurrent_two_store_init_and_logging_stay_isolated(
         self,
@@ -2582,18 +2568,29 @@ class TestModelRegistry:
         mlflow.set_tracking_uri(reg_b.tracking_uri)
         with (
             mlflow.start_run(run_id=running_run_id),
-            pytest.raises(ValueError, match="tracking URI"),
+            pytest.raises(ValueError, match="explicit keyword argument 'run_id'"),
         ):
             reg_a.log_artifact_from_dict({"leak": "running"}, "leak_running.json")
         assert reg_a.client.list_artifacts(running_run_id) == []
 
-        # Case 2: copied FINISHED UUID resumed in store_b must still fail closed on reg_a
-        # even if global tracking URI is switched back to store_a before the call.
+        # Case 2: copied RUNNING UUID active in store_b even after switching global URI to store_a
+        # must still fail closed on legacy 2-arg call without implicit active-run fallback.
+        mlflow.set_tracking_uri(reg_b.tracking_uri)
+        with mlflow.start_run(run_id=running_run_id):
+            mlflow.set_tracking_uri(reg_a.tracking_uri)
+            try:
+                with pytest.raises(ValueError, match="explicit keyword argument 'run_id'"):
+                    reg_a.log_artifact_from_dict({"leak": "switched_a"}, "leak_switched_a.json")
+            finally:
+                mlflow.set_tracking_uri(reg_b.tracking_uri)
+        assert reg_a.client.list_artifacts(running_run_id) == []
+
+        # Case 3: copied FINISHED UUID resumed in store_b also fails closed on legacy 2-arg call.
         mlflow.set_tracking_uri(reg_b.tracking_uri)
         with mlflow.start_run(run_id=finished_run_id):
             mlflow.set_tracking_uri(reg_a.tracking_uri)
             try:
-                with pytest.raises(ValueError, match="not active"):
+                with pytest.raises(ValueError, match="explicit keyword argument 'run_id'"):
                     reg_a.log_artifact_from_dict({"leak": "resumed"}, "leak_resumed.json")
             finally:
                 mlflow.set_tracking_uri(reg_b.tracking_uri)
@@ -2621,12 +2618,11 @@ class TestModelRegistry:
         sentinel.write_text("do-not-truncate", encoding="utf-8")
 
         reg = ModelRegistry(experiment_name="traversal_exp", tracking_uri=str(store_dir))
-        with mlflow.start_run() as active:
-            with pytest.raises(ValueError, match="Invalid artifact filename"):
-                reg.log_artifact_from_dict({"bad": True}, bad_filename)
-            with pytest.raises(ValueError, match="Invalid artifact filename"):
-                reg.log_artifact_from_dict({"bad": True}, str(sentinel))
-            run_id = active.info.run_id
+        run_id = reg.log_training_run(model={"m": 1}, params={"k": "v"}, metrics={"m": 1.0})
+        with pytest.raises(ValueError, match="Invalid artifact filename"):
+            reg.log_artifact_from_dict({"bad": True}, bad_filename, run_id=run_id)
+        with pytest.raises(ValueError, match="Invalid artifact filename"):
+            reg.log_artifact_from_dict({"bad": True}, str(sentinel), run_id=run_id)
 
         assert sentinel.read_text(encoding="utf-8") == "do-not-truncate"
         assert reg.client.list_artifacts(run_id) == []
@@ -2738,6 +2734,206 @@ class TestModelRegistry:
         assert len(runs) == 1
         assert runs[0].info.status == "FAILED"
 
+    @pytest.mark.parametrize("special_model_name", ["v#2", "v%20"])
+    def test_local_model_names_with_hash_and_percent_round_trip(
+        self,
+        tmp_path: Path,
+        special_model_name: str,
+    ) -> None:
+        import numpy as np
+
+        reg = ModelRegistry(
+            experiment_name="special_model_exp",
+            tracking_uri=str(tmp_path / "special_model_store"),
+        )
+        run_id = reg.log_training_run(
+            model=self._constant_model(44.0),
+            params={"label": special_model_name},
+            metrics={"sharpe_ratio": 4.4},
+            model_name=special_model_name,
+        )
+        probe = np.array([[0.0]])
+        best = reg.get_best_model(metric="sharpe_ratio", model_name=special_model_name)
+        assert float(best.predict(probe)[0]) == pytest.approx(44.0)
+
+        reg.register_model(run_id, special_model_name, "special_prod", stage="production")
+        prod = reg.get_production_model("special_prod")
+        assert float(prod.predict(probe)[0]) == pytest.approx(44.0)
+
+    def test_proxied_server_ab_isolates_log_training_run_and_get_best_model(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import threading
+        from http.server import ThreadingHTTPServer
+        from types import SimpleNamespace
+
+        import numpy as np
+        from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
+        from mlflow.tracking._tracking_service import utils as tracking_utils
+
+        import medusa.models.registry as registry_mod
+
+        storage_a = tmp_path / "proxy_storage_a"
+        storage_a.mkdir()
+        hits_a: list[str] = []
+        hits_b: list[str] = []
+        run_uuid = "a" * 32
+        rel_root = f"1/{run_uuid}/artifacts"
+
+        server_a = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
+        server_a.model_dir = storage_a  # type: ignore[attr-defined]
+        server_a.hits = hits_a  # type: ignore[attr-defined]
+        server_a.rel_root = rel_root  # type: ignore[attr-defined]
+
+        server_b = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
+        server_b.model_dir = None  # type: ignore[attr-defined]
+        server_b.hits = hits_b  # type: ignore[attr-defined]
+        server_b.rel_root = rel_root  # type: ignore[attr-defined]
+
+        threading.Thread(target=server_a.serve_forever, daemon=True).start()
+        threading.Thread(target=server_b.serve_forever, daemon=True).start()
+
+        uri_a = f"http://127.0.0.1:{server_a.server_address[1]}"
+        uri_b = f"http://127.0.0.1:{server_b.server_address[1]}"
+
+        run_obj = SimpleNamespace(
+            info=SimpleNamespace(
+                run_id=run_uuid,
+                experiment_id="1",
+                status="FINISHED",
+                start_time=0,
+                artifact_uri=f"mlflow-artifacts:/{rel_root}",
+            ),
+            data=SimpleNamespace(params={}, metrics={"sharpe_ratio": 8.8}, tags={}),
+            outputs=None,
+        )
+
+        prev_tracking = mlflow.get_tracking_uri()
+        monkeypatch.setattr(
+            registry_mod,
+            "MlflowClient",
+            lambda tracking_uri, registry_uri=None: _ProxiedRunClient(
+                tracking_uri,
+                registry_uri,
+                run_obj=run_obj,
+            ),
+        )
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+        poisoned_repo = get_artifact_repository(
+            f"{uri_b}/api/2.0/mlflow-artifacts/artifacts/{rel_root}"
+        )
+        tracking_utils._artifact_repos_cache[run_uuid] = poisoned_repo
+        try:
+            reg_a = ModelRegistry(experiment_name="proxied_a", tracking_uri=uri_a)
+            mlflow.set_tracking_uri(uri_b)
+
+            extra_file = tmp_path / "extra.txt"
+            extra_file.write_text("hello-a", encoding="utf-8")
+
+            logged_run_id = reg_a.log_training_run(
+                model=self._constant_model(88.0),
+                params={"store": "a"},
+                metrics={"sharpe_ratio": 8.8},
+                artifacts=[str(extra_file)],
+                model_name="model",
+            )
+            assert logged_run_id == run_uuid
+
+            reg_a.log_artifact_from_dict({"cfg": "a"}, "cfg.json", run_id=logged_run_id)
+            loaded = reg_a.get_best_model(metric="sharpe_ratio", model_name="model")
+            assert float(loaded.predict(np.array([[0.0]]))[0]) == pytest.approx(88.0)
+            assert (storage_a / "extra.txt").read_text(encoding="utf-8") == "hello-a"
+            assert _json.loads((storage_a / "cfg.json").read_text(encoding="utf-8")) == {"cfg": "a"}
+            assert hits_a
+            assert hits_b == []
+        finally:
+            tracking_utils._artifact_repos_cache.pop(run_uuid, None)
+            mlflow.set_tracking_uri(prev_tracking)
+            server_a.shutdown()
+            server_b.shutdown()
+            server_a.server_close()
+            server_b.server_close()
+
+    def test_artifact_proxy_handler_rejects_outside_sentinel_paths(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        outside_sentinel = tmp_path / "outside_sentinel.txt"
+        outside_sentinel.write_text("top-secret-sentinel", encoding="utf-8")
+        model_dir = tmp_path / "fixture_model"
+        model_dir.mkdir()
+        (model_dir / "allowed.txt").write_text("ok", encoding="utf-8")
+        rel_root = "1/run_a/artifacts/model"
+        hits: list[str] = []
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactProxyHandler)
+        server.model_dir = model_dir  # type: ignore[attr-defined]
+        server.hits = hits  # type: ignore[attr-defined]
+        server.rel_root = rel_root  # type: ignore[attr-defined]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        try:
+            port = server.server_address[1]
+            for bad_path in (
+                f"/api/2.0/mlflow-artifacts/artifacts/{rel_root}/../outside_sentinel.txt",
+                f"/api/2.0/mlflow-artifacts/artifacts/{rel_root}/%2e%2e/outside_sentinel.txt",
+                f"/api/2.0/mlflow-artifacts/artifacts/{rel_root}//etc/passwd",
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", bad_path)
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="replace")
+                conn.close()
+                assert resp.status == 404
+                assert "top-secret-sentinel" not in body
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_get_artifact_repository_1arg_compatibility(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import inspect
+        from types import SimpleNamespace
+
+        from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
+
+        import medusa.models.registry as registry_mod
+
+        sig = inspect.signature(get_artifact_repository)
+        bound_check = sig.bind("file:///tmp/example")
+        assert bound_check.args == ("file:///tmp/example",)
+
+        seen_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def _strict_1arg_get_repo(*args: object, **kwargs: object) -> object:
+            # Simulates MLflow 2.10's 1-arg get_artifact_repository(artifact_uri) signature.
+            assert len(args) == 1 and not kwargs
+            seen_calls.append((args, kwargs))
+            return get_artifact_repository(str(args[0]))
+
+        reg = ModelRegistry(
+            experiment_name="compat_repo_exp",
+            tracking_uri=str(tmp_path / "compat_repo_store"),
+        )
+        run = SimpleNamespace(
+            info=SimpleNamespace(artifact_uri=(tmp_path / "compat_repo_store" / "artifacts").as_uri())
+        )
+        monkeypatch.setattr(registry_mod, "get_artifact_repository", _strict_1arg_get_repo)
+
+        repo = reg._run_artifact_repo(run)
+        assert repo is not None
+        assert len(seen_calls) == 1
+        assert seen_calls[0][1] == {}
+
 
 def test_registry_import_error() -> None:
     """Test that ImportError is raised when MLflow not installed."""
@@ -2746,6 +2942,57 @@ def test_registry_import_error() -> None:
 
     # This would fail at import, so we can't test it directly
     assert not HAS_MLFLOW
+
+
+class _ProxiedRunClient:
+    def __init__(
+        self,
+        tracking_uri: str,
+        registry_uri: str | None = None,
+        *,
+        run_obj: object,
+    ) -> None:
+        self.tracking_uri = tracking_uri
+        self.registry_uri = registry_uri
+        self._run_obj = run_obj
+
+    def get_experiment_by_name(self, name: str) -> object:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(experiment_id="1", name=name)
+
+    def create_run(self, experiment_id: str) -> object:
+        assert experiment_id == "1"
+        return self._run_obj
+
+    def get_run(self, run_id: str) -> object:
+        assert run_id == self._run_obj.info.run_id  # type: ignore[attr-defined]
+        return self._run_obj
+
+    def log_batch(self, **_kwargs: object) -> None:
+        return None
+
+    def set_terminated(self, run_id: str, status: str | None = None) -> None:
+        assert run_id == self._run_obj.info.run_id  # type: ignore[attr-defined]
+        self._run_obj.info.status = status  # type: ignore[attr-defined]
+
+    def search_runs(self, **_kwargs: object) -> list[object]:
+        class _Page(list):
+            token = None
+
+        return _Page([self._run_obj])
+
+    def log_artifact(self, *_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Must use instance-bound artifact repo, not global cache")
+
+    def log_artifacts(self, *_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Must use instance-bound artifact repo, not global cache")
+
+    def list_artifacts(self, *_args: object, **_kwargs: object) -> list[object]:
+        raise AssertionError("Must use instance-bound artifact repo, not global cache")
+
+    def download_artifacts(self, *_args: object, **_kwargs: object) -> str:
+        raise AssertionError("Must use instance-bound artifact repo, not global cache")
 
 
 class _ArtifactProxyHandler(BaseHTTPRequestHandler):
@@ -2761,28 +3008,56 @@ class _ArtifactProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _safe_target(root_dir: Path, raw_rel_path: str, *, allow_root: bool = False) -> Path | None:
+        from pathlib import PurePosixPath
+        from urllib.parse import unquote
+
+        decoded = unquote(raw_rel_path)
+        if not decoded:
+            return root_dir.resolve() if allow_root else None
+        if decoded.startswith("/") or "\\" in decoded:
+            return None
+        parts = PurePosixPath(decoded).parts
+        if not parts or any(part in {"", ".", ".."} for part in parts):
+            return None
+        resolved_root = root_dir.resolve()
+        candidate = (resolved_root / Path(*parts)).resolve()
+        if not candidate.is_relative_to(resolved_root):
+            return None
+        if candidate == resolved_root and not allow_root:
+            return None
+        return candidate
+
     def _serve_listing(self, req_path: str, root_dir: Path, rel_root: str) -> bool:
         if req_path == rel_root:
-            files = [
-                {
-                    "path": entry.name,
-                    "is_dir": entry.is_dir(),
-                    "file_size": entry.stat().st_size,
-                }
-                for entry in sorted(root_dir.iterdir())
-            ]
-            self._send_json({"files": files})
-            return True
-        if req_path.startswith(f"{rel_root}/"):
+            rel_sub = ""
+        elif req_path.startswith(f"{rel_root}/"):
+            rel_sub = req_path.removeprefix(f"{rel_root}/")
+        else:
+            return False
+        target = self._safe_target(root_dir, rel_sub, allow_root=True)
+        if target is None or not target.exists():
+            return False
+        if target.is_file():
             self._send_json({"files": []})
             return True
-        return False
+        files = [
+            {
+                "path": entry.name,
+                "is_dir": entry.is_dir(),
+                "file_size": entry.stat().st_size if entry.is_file() else 0,
+            }
+            for entry in sorted(target.iterdir())
+        ]
+        self._send_json({"files": files})
+        return True
 
     def do_GET(self) -> None:
         hits: list[str] = self.server.hits  # type: ignore[attr-defined]
         model_dir: Path | None = self.server.model_dir  # type: ignore[attr-defined]
         rel_root: str = self.server.rel_root  # type: ignore[attr-defined]
-        hits.append(self.path)
+        hits.append(f"GET {self.path}")
         if model_dir is None:
             self.send_error(404)
             return
@@ -2793,8 +3068,8 @@ class _ArtifactProxyHandler(BaseHTTPRequestHandler):
                 return
         file_prefix = f"{self._prefix}/{rel_root}/"
         if parsed.path.startswith(file_prefix):
-            target = model_dir / parsed.path.removeprefix(file_prefix)
-            if target.is_file():
+            target = self._safe_target(model_dir, parsed.path.removeprefix(file_prefix))
+            if target is not None and target.is_file():
                 data = target.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
@@ -2802,6 +3077,30 @@ class _ArtifactProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 return
         self.send_error(404)
+
+    def do_PUT(self) -> None:
+        hits: list[str] = self.server.hits  # type: ignore[attr-defined]
+        model_dir: Path | None = self.server.model_dir  # type: ignore[attr-defined]
+        rel_root: str = self.server.rel_root  # type: ignore[attr-defined]
+        hits.append(f"PUT {self.path}")
+        if model_dir is None:
+            self.send_error(404)
+            return
+        parsed = _urlsplit(self.path)
+        file_prefix = f"{self._prefix}/{rel_root}/"
+        if not parsed.path.startswith(file_prefix):
+            self.send_error(404)
+            return
+        target = self._safe_target(model_dir, parsed.path.removeprefix(file_prefix))
+        if target is None:
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        self.send_response(200)
+        self.end_headers()
 
 
 def test_registry_imports_cleanly_when_mlflow_and_yaml_absent() -> None:

@@ -887,11 +887,8 @@ class TestModelRegistry:
         tracking_uri = str(tmp_path / "mlruns")
         registry = ModelRegistry(experiment_name="test", tracking_uri=tracking_uri)
 
-        # Start a run and log artifact
-        import mlflow
-
-        with mlflow.start_run():
-            registry.log_artifact_from_dict({"key": "value"}, "test.json")
+        run_id = registry.log_training_run(model={"m": 1}, params={"k": "v"}, metrics={"m": 1.0})
+        registry.log_artifact_from_dict({"key": "value"}, "test.json", run_id=run_id)
 
 
 # ============================================================================

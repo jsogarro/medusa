@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from collections.abc import Iterator
@@ -34,6 +35,7 @@ try:
     from mlflow.entities import Metric, Param, RunTag
     from mlflow.exceptions import MlflowException
     from mlflow.models import Model
+    from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
     from mlflow.tracking import MlflowClient
 
     HAS_MLFLOW = True
@@ -65,6 +67,11 @@ def _join_artifact_uri(base_uri: str, artifact_path: str) -> str:
     if not cleaned:
         return base_uri
     parsed = urlsplit(base_uri)
+    scheme = parsed.scheme.lower()
+    if scheme == "file":
+        encoded = quote(cleaned, safe="/")
+        joined_path = f"{parsed.path.rstrip('/')}/{encoded}"
+        return urlunsplit((parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment))
     if parsed.scheme:
         joined_path = f"{parsed.path.rstrip('/')}/{cleaned}"
         return urlunsplit((parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment))
@@ -543,7 +550,21 @@ class ModelRegistry:
                 break
         return runs[:max_results]
 
-    def _log_run_model(self, run_id: str, model: Any, model_name: str) -> None:
+    def _run_artifact_repo(self, run: Any) -> Any | None:
+        artifact_uri = run.info.artifact_uri
+        scheme = urlsplit(artifact_uri).scheme.lower()
+        if scheme in {"mlflow-artifacts", "file", ""}:
+            bound_root = self._bind_artifact_uri(artifact_uri)
+            return get_artifact_repository(bound_root)
+        return None
+
+    def _log_run_model(
+        self,
+        run_id: str,
+        model: Any,
+        model_name: str,
+        artifact_repo: Any | None = None,
+    ) -> None:
         with TemporaryDirectory() as tmpdir:
             pytorch_dir = Path(tmpdir) / "pytorch"
             sklearn_dir = Path(tmpdir) / "sklearn"
@@ -553,7 +574,10 @@ class ModelRegistry:
             except (MlflowException, TypeError, ValueError, RuntimeError):
                 mlflow.sklearn.save_model(model, str(sklearn_dir))
                 model_dir = sklearn_dir
-            self.client.log_artifacts(run_id, str(model_dir), artifact_path=model_name)
+            if artifact_repo is not None:
+                artifact_repo.log_artifacts(str(model_dir), artifact_path=model_name)
+            else:
+                self.client.log_artifacts(run_id, str(model_dir), artifact_path=model_name)
 
     def _find_logged_model_for_run(self, run: Any, model_name: str) -> Any | None:
         outputs = getattr(run, "outputs", None)
@@ -572,7 +596,13 @@ class ModelRegistry:
         logged_model = self._find_logged_model_for_run(run, model_name)
         if logged_model is not None:
             return logged_model.artifact_location, logged_model.model_id
-        if self.client.list_artifacts(run_id, model_name):
+        artifact_repo = self._run_artifact_repo(run)
+        artifacts = (
+            artifact_repo.list_artifacts(model_name)
+            if artifact_repo is not None
+            else self.client.list_artifacts(run_id, model_name)
+        )
+        if artifacts:
             return _join_artifact_uri(run.info.artifact_uri, model_name), None
         raise MlflowException(f"Unable to find model '{model_name}' under run '{run_id}'")
 
@@ -595,12 +625,18 @@ class ModelRegistry:
 
     def _download_uri_and_load_model(self, artifact_uri: str) -> Any:
         bound_uri = self._bind_artifact_uri(artifact_uri)
+        parsed = urlsplit(bound_uri)
         with TemporaryDirectory() as tmpdir:
-            local_model_path = mlflow.artifacts.download_artifacts(
-                artifact_uri=bound_uri,
-                dst_path=tmpdir,
-                tracking_uri=self.tracking_uri,
-            )
+            if parsed.scheme.lower() == "file":
+                src_dir = Path(url2pathname(parsed.path))
+                local_model_path = str(Path(tmpdir) / "model")
+                shutil.copytree(src_dir, local_model_path)
+            else:
+                local_model_path = mlflow.artifacts.download_artifacts(
+                    artifact_uri=bound_uri,
+                    dst_path=tmpdir,
+                    tracking_uri=self.tracking_uri,
+                )
             return self._load_model_from_local_path(local_model_path)
 
     def log_training_run(
@@ -627,6 +663,7 @@ class ModelRegistry:
         """
         run = self.client.create_run(experiment_id=self.experiment_id)
         run_id = run.info.run_id
+        artifact_repo = self._run_artifact_repo(run)
         status = "FAILED"
         try:
             timestamp_ms = int(time.time() * 1000)
@@ -646,12 +683,15 @@ class ModelRegistry:
                 )
 
             if model_name:
-                self._log_run_model(run_id, model, model_name)
+                self._log_run_model(run_id, model, model_name, artifact_repo=artifact_repo)
 
             if artifacts:
                 for artifact_path in artifacts:
                     if Path(artifact_path).exists():
-                        self.client.log_artifact(run_id, str(artifact_path))
+                        if artifact_repo is not None:
+                            artifact_repo.log_artifact(str(artifact_path))
+                        else:
+                            self.client.log_artifact(run_id, str(artifact_path))
                     else:
                         logger.warning(f"Artifact not found: {artifact_path}")
             status = "FINISHED"
@@ -738,12 +778,26 @@ class ModelRegistry:
         if logged_model is not None:
             return self._download_uri_and_load_model(logged_model.artifact_location)
 
-        if self.client.list_artifacts(best_run_id, model_name):
+        artifact_repo = self._run_artifact_repo(best_run)
+        artifacts = (
+            artifact_repo.list_artifacts(model_name)
+            if artifact_repo is not None
+            else self.client.list_artifacts(best_run_id, model_name)
+        )
+        if artifacts:
+            if urlsplit(best_run.info.artifact_uri).scheme.lower() == "file":
+                return self._download_uri_and_load_model(
+                    _join_artifact_uri(best_run.info.artifact_uri, model_name)
+                )
             with TemporaryDirectory() as tmpdir:
-                local_model_path = self.client.download_artifacts(
-                    best_run_id,
-                    model_name,
-                    dst_path=tmpdir,
+                local_model_path = (
+                    artifact_repo.download_artifacts(model_name, dst_path=tmpdir)
+                    if artifact_repo is not None
+                    else self.client.download_artifacts(
+                        best_run_id,
+                        model_name,
+                        dst_path=tmpdir,
+                    )
                 )
                 return self._load_model_from_local_path(local_model_path)
 
@@ -859,52 +913,48 @@ class ModelRegistry:
 
         return pd.DataFrame(data)
 
-    def log_artifact_from_dict(self, data: dict[str, Any], filename: str) -> None:
-        """Log a dictionary as a JSON artifact.
+    def log_artifact_from_dict(
+        self,
+        data: dict[str, Any],
+        filename: str,
+        *,
+        run_id: str | None = None,
+    ) -> None:
+        """Log a dictionary as a JSON artifact on an explicit run in this registry.
 
         Args:
             data: Dictionary to log.
-            filename: Filename for the artifact (e.g., "config.json").
+            filename: Plain basename for the artifact (e.g., "config.json").
+            run_id: Required MLflow run ID belonging to this registry's experiment.
         """
         safe_filename = _validate_artifact_filename(filename)
 
-        active_run = mlflow.active_run()
-        if active_run is None:
+        if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError(
-                "No active MLflow run; start a run in this registry before calling "
-                "log_artifact_from_dict."
+                "log_artifact_from_dict() requires an explicit keyword argument 'run_id' "
+                "belonging to this ModelRegistry instance; implicit active MLflow runs are "
+                "not supported."
             )
 
-        if mlflow.get_tracking_uri() != self.tracking_uri:
-            raise ValueError(
-                "Active MLflow tracking URI does not match this ModelRegistry store."
-            )
-
-        active_run_id = active_run.info.run_id
         try:
-            existing = self.client.get_run(active_run_id)
+            existing = self.client.get_run(run_id)
         except MlflowException as exc:
             raise ValueError(
-                f"Active MLflow run '{active_run_id}' does not belong to this ModelRegistry store."
+                f"MLflow run '{run_id}' does not belong to this ModelRegistry store."
             ) from exc
         if existing.info.experiment_id != self.experiment_id:
             raise ValueError(
-                f"Active MLflow run '{active_run_id}' belongs to experiment "
+                f"MLflow run '{run_id}' belongs to experiment "
                 f"'{existing.info.experiment_id}', not '{self.experiment_id}'."
             )
-        if existing.info.status != "RUNNING":
-            raise ValueError(
-                f"Active MLflow run '{active_run_id}' is not active in this ModelRegistry store."
-            )
-        if existing.info.artifact_uri != active_run.info.artifact_uri:
-            raise ValueError(
-                f"Active MLflow run '{active_run_id}' artifact URI does not match this "
-                "ModelRegistry store."
-            )
 
+        artifact_repo = self._run_artifact_repo(existing)
         with TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / safe_filename
             with path.open("w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
 
-            self.client.log_artifact(active_run_id, str(path))
+            if artifact_repo is not None:
+                artifact_repo.log_artifact(str(path))
+            else:
+                self.client.log_artifact(run_id, str(path))
