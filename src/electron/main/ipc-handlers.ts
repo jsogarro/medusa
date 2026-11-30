@@ -3,7 +3,7 @@ import { KdbClient, SAFE_TABLE } from './kdb-client'
 import { IpcRateLimiter } from './ipc-rate-limiter'
 import { isTrustedSender } from './security'
 import { fixedLong, sym } from './q-types'
-import { isConfirmedCancelReceipt, parsePlaceResult, receiptFailureReason } from './order-receipts'
+import { isConfirmedCancelReceipt, parseDefinitivePlaceError, parsePlaceResult, receiptFailureReason } from './order-receipts'
 import {
   KdbEndpoint,
   parseRiskVerdict,
@@ -241,6 +241,11 @@ export function setupIpcHandlers(): void {
         result = await rdbClient.query('.exchange.coordinator.placeOrder', args)
       } catch (error: any) {
         if (error?.name === 'KdbNotConnectedError') throw error
+        const rejectionReason = parseDefinitivePlaceError(error)
+        if (rejectionReason !== null) {
+          unknownOutcomes.delete(key)
+          return { success: false, error: rejectionReason }
+        }
         return outcomeUnknown()
       }
       const parsed = parsePlaceResult(result)

@@ -97,6 +97,8 @@
  };
 
 .toid.status:{[coid] first exec status from .exchange.coordinator.orderRouting where orderId=coid};
+.toid.isErr:{[x] $[99h=type x; `err in key x; 0b]};
+.toid.isErrLike:{[x;pat] $[.toid.isErr x; (x`err) like pat; 0b]};
 
 test_oid_place_returns_public_coordinator_id_for_numeric_and_symbol_adapters:{
   .toid.setup[];
@@ -217,6 +219,54 @@ test_oid_same_native_id_on_two_venues_is_isolated:{
   .toid.teardown[];
  };
 
+test_oid_same_venue_reused_native_id_is_ambiguous_until_reconciled:{
+  .toid.setup[];
+  .exchange.stub.init[()!()];
+  .exchange.stub.setBalances[`USD`BTC!(100000.0;10.0)];
+  .exchange.stub.registerStub[];
+  .exchange.coordinator.connect[`stub];
+
+  / Place first resting order on stub (native ID 1j)
+  r1:.exchange.coordinator.placeOrderAs[`strat;`stub;`BTCUSD;`limit;`buy;.qg.toPrice[40.0];.qg.toVolume[1.0]];
+  .test.assertEqual["first stub order gets native ID 1j";1j;r1`exchangeOrderId];
+
+  / Reset stub while retaining coordinator state so stub reuses native ID 1j
+  .exchange.stub.init[()!()];
+  .exchange.stub.setBalances[`USD`BTC!(100000.0;10.0)];
+
+  / Place second resting order on stub (also gets native ID 1j)
+  r2:.exchange.coordinator.placeOrderAs[`strat;`stub;`BTCUSD;`limit;`buy;.qg.toPrice[40.0];.qg.toVolume[1.0]];
+  .test.assert["two placements get distinct public IDs";not r1[`orderId]~r2`orderId];
+  .test.assertEqual["second stub order reuses native ID 1j";1j;r2`exchangeOrderId];
+
+  / Reverse lookup refuses ambiguous binding instead of returning first match
+  rev:.[.exchange.coordinator.resolvePublicOrderId;(`stub;1j);{(enlist `err)!enlist x}];
+  .test.assert["reverse lookup refuses ambiguous same-venue native ID";.toid.isErrLike[rev;"*Ambiguous*"]];
+
+  / Cancelling the older public ID must refuse dispatch and leave the newer stub order open
+  cOld:.[.exchange.coordinator.cancelOrder;(`;r1`orderId);{(enlist `err)!enlist x}];
+  .test.assert["cancelling older colliding ID refuses dispatch";.toid.isErrLike[cOld;"*Ambiguous*"]];
+  .test.assertEqual["newer stub order remains open after older ID cancel attempt";`open;first exec status from .exchange.stub.orders where orderId=1j];
+  .test.assertEqual["stub hold remains intact after refused cancel";99960.0;.exchange.stub.getAvailableBalance[`USD]];
+
+  / Cancelling the newer colliding ID also refuses dispatch until reconciled
+  cNew:.[.exchange.coordinator.cancelOrder;(`;r2`orderId);{(enlist `err)!enlist x}];
+  .test.assert["cancelling newer colliding ID refuses dispatch until reconciled";.toid.isErrLike[cNew;"*Ambiguous*"]];
+  .test.assertEqual["newer stub order still open";`open;first exec status from .exchange.stub.orders where orderId=1j];
+
+  / Also prove zero adapter cancel calls on a tracked adapter reusing a native ID on the same venue
+  .toid.cancelLog::();
+  .exchange.registry.register[`binance;.toid.mkImpl[.toid.placeBinFixed;.toid.cancelBin]];
+  b1:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  b2:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  cb1:.[.exchange.coordinator.cancelOrder;(`;b1`orderId);{(enlist `err)!enlist x}];
+  cb2:.[.exchange.coordinator.cancelOrder;(`;b2`orderId);{(enlist `err)!enlist x}];
+  .test.assert["tracked adapter older colliding ID refused";.toid.isErr cb1];
+  .test.assert["tracked adapter newer colliding ID refused";.toid.isErr cb2];
+  .test.assertEqual["zero adapter cancel calls on ambiguous bindings";0;count .toid.cancelLog];
+  .toid.teardown[];
+ };
+
 test_oid_negative_cancel_receipt_is_failure_not_cancellation:{
   .toid.setup[];
   negReceipts:(
@@ -244,11 +294,13 @@ test_oid_stub_adapter_roundtrip_and_type_checks:{
   .toid.setup[];
   .exchange.stub.init[()!()];
   .exchange.stub.setBalances[`USD`BTC!(100000.0;10.0)];
-  .exchange.registry.register[`kraken;.exchange.stub.implementation[]];
-  .exchange.coordinator.connect[`kraken];
+  reg:.exchange.stub.registerStub[];
+  .test.assertEqual["registerStub returns registered stub venue";`stub;reg];
+  .test.assert["stub is registered in exchange registry";.exchange.registry.isRegistered[`stub]];
+  .exchange.coordinator.connect[`stub];
 
   / Resting limit buy below mid so it stays open on stub
-  r:.exchange.coordinator.placeOrderAs[`strat;`kraken;`BTCUSD;`limit;`buy;.qg.toPrice[40.0];.qg.toVolume[1.0]];
+  r:.exchange.coordinator.placeOrderAs[`strat;`stub;`BTCUSD;`limit;`buy;.qg.toPrice[40.0];.qg.toVolume[1.0]];
   .test.assertEqual["stub placement returns symbol public ID";-11h;type r`orderId];
   .test.assertEqual["stub native ID is long 1j";1j;r`exchangeOrderId];
   .test.assertEqual["stub hold placed before cancel";99960.0;.exchange.stub.getAvailableBalance[`USD]];
@@ -260,7 +312,7 @@ test_oid_stub_adapter_roundtrip_and_type_checks:{
   .test.assertEqual["stub hold released after cancel";100000.0;.exchange.stub.getAvailableBalance[`USD]];
 
   / Direct stub.cancelOrder rejects wrong type and unknown ID with clear errors
-  badType:@[.exchange.stub.cancelOrder;`ORD_1_kraken;{x}];
+  badType:@[.exchange.stub.cancelOrder;`ORD_1_stub;{x}];
   .test.assert["stub.cancelOrder rejects symbol ID";10h=type badType];
   notFound:@[.exchange.stub.cancelOrder;999j;{x}];
   .test.assert["stub.cancelOrder reports Order not found for unknown ID";notFound~"Order not found"];
@@ -305,6 +357,80 @@ test_oid_negative_place_receipt_is_rejected_without_binding_route:{
     .test.assert["negative place receipt fails";`err in key out];
   } each badPlaces;
   .test.assertEqual["no route bound for rejected placements";0;count .exchange.coordinator.orderRoutes];
+  .toid.teardown[];
+ };
+
+test_oid_stale_public_id_after_init_never_cancels_new_order:{
+  .toid.setup[];
+  rOld:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  oldId:rOld`orderId;
+
+  / Reinitialize coordinator and reconnect binance in live mode
+  .exchange.coordinator.init[];
+  .exchange.coordinator.setMode[`live];
+  .exchange.coordinator.connect[`binance];
+  .toid.cancelLog::();
+
+  rNew:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+  newId:rNew`orderId;
+
+  .test.assert["public ID after init differs from pre-init ID";not oldId~newId];
+  res:.[.exchange.coordinator.cancelOrder;(`;oldId);{(enlist `err)!enlist x}];
+  .test.assert["cancelling stale pre-init ID fails with Unknown order";(`err in key res) and (res`err) like "Unknown order*"];
+  .test.assertEqual["cancelling stale pre-init ID makes zero adapter calls";0;count .toid.cancelLog];
+  .test.assertEqual["new post-init order remains open";`open;.toid.status newId];
+  .toid.teardown[];
+ };
+
+test_oid_definitive_place_rejection_marks_terminal_and_skips_emergency_stop:{
+  .toid.setup[];
+  .risk.riskEvents:0#.risk.riskEvents;
+  cases:(
+    ({[p;ot;s;pr;q] `success`reason!(0b;"insufficient funds")}; "Order rejected by exchange: insufficient funds");
+    ({[p;ot;s;pr;q] `ok`reason!(0b;`marginExceeded)}; "Order rejected by exchange: marginExceeded");
+    ({[p;ot;s;pr;q] `orderId`status`error!(101j;`rejected;"price out of range")}; "Order rejected by exchange: price out of range");
+    ({[p;ot;s;pr;q] `orderId`status!(101j;`rejected)}; "Order rejected by exchange: status: rejected")
+  );
+  {[c]
+    .toid.placeResp[`binance]:c 0;
+    out:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+    .test.assert["definitive rejection errors";.toid.isErr out];
+    .test.assertEqual["definitive rejection preserves exact reason";c 1;$[.toid.isErr out; out`err; ""]];
+  } each cases;
+
+  .test.assertEqual["all definitive rejections marked terminal rejected";4;count select from .exchange.coordinator.orderRouting where status=`rejected];
+  .test.assertEqual["no definitive rejection left pending";0;count select from .exchange.coordinator.orderRouting where status=`pending];
+  .test.assertEqual["no routes bound for definitive rejections";0;count .exchange.coordinator.orderRoutes];
+
+  / Emergency stop must not treat definitively rejected rows as potentially live
+  .risk.activateEmergencyStop[`drawdown;`system];
+  summary:last exec details from .risk.riskEvents where eventType=`emergencyStopCancelSummary;
+  .test.assertEqual["emergency stop attempts zero rejected orders";0;summary`attempted];
+  .test.assertEqual["emergency stop records zero failures";0;summary`failed];
+  .test.assertEqual["emergency stop reports nothing still live";`symbol$();summary`stillLive];
+  .toid.teardown[];
+ };
+
+test_oid_uncertain_place_reply_stays_pending_for_emergency_stop:{
+  .toid.setup[];
+  .risk.riskEvents:0#.risk.riskEvents;
+  .toid.placeResp[`binance]:{[p;ot;s;pr;q] (enlist `status)!enlist `open};
+  out1:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+  .test.assert["uncertain reply does not signal definitive rejection";.toid.isErr[out1] and not .toid.isErrLike[out1;"Order rejected by exchange:*"]];
+  .test.assert["uncertain reply signals Exchange did not accept order";.toid.isErrLike[out1;"Exchange did not accept order:*"]];
+
+  / Adapter-thrown error stays pending and cannot spoof definitive rejection prefix
+  .toid.placeResp[`binance]:{[p;ot;s;pr;q] '"Order rejected by exchange: spoofed"};
+  out2:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+  .test.assert["adapter throw does not spoof definitive rejection prefix";.toid.isErr[out2] and not .toid.isErrLike[out2;"Order rejected by exchange:*"]];
+
+  .test.assertEqual["both uncertain outcomes stay pending";2;count select from .exchange.coordinator.orderRouting where status=`pending];
+  .test.assertEqual["no routes bound for uncertain placements";0;count .exchange.coordinator.orderRoutes];
+
+  .risk.activateEmergencyStop[`drawdown;`system];
+  summary:last exec details from .risk.riskEvents where eventType=`emergencyStopCancelSummary;
+  .test.assertEqual["emergency stop sweeps both pending uncertain rows";2;summary`attempted];
+  .test.assertEqual["emergency stop reports both pending rows still live";2;count summary`stillLive];
   .toid.teardown[];
  };
 

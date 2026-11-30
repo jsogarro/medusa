@@ -1,5 +1,15 @@
 const NEGATIVE_ORDER_STATUSES = new Set(['rejected', 'failed', 'error'])
 const CONFIRMED_CANCEL_STATUSES = new Set(['cancelled', 'canceled'])
+const DEFINITIVE_PLACE_REJECTION_PREFIX = 'Order rejected by exchange:'
+
+export function parseDefinitivePlaceError(error: unknown): string | null {
+  let message: string | null = null
+  if (error instanceof Error) message = error.message
+  else if (typeof error === 'string') message = error
+  if (message === null || !message.startsWith(DEFINITIVE_PLACE_REJECTION_PREFIX)) return null
+  const reason = message.slice(DEFINITIVE_PLACE_REJECTION_PREFIX.length).trim()
+  return reason.length > 0 ? reason : 'Order rejected by exchange'
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -28,7 +38,7 @@ export function isConfirmedCancelReceipt(result: unknown, expectedOrderId: strin
   if ('ok' in rec && rec.ok !== true) return false
   if ('success' in rec && rec.success !== true) return false
   if ('cancelled' in rec && rec.cancelled !== true) return false
-  if ('orderId' in rec && rec.orderId !== expectedOrderId) return false
+  if (rec.orderId !== expectedOrderId) return false
   if (typeof rec.status === 'string') return CONFIRMED_CANCEL_STATUSES.has(rec.status)
   return rec.cancelled === true
 }

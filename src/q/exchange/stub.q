@@ -510,7 +510,8 @@ stub.implementation:{[]
 
 / Register stub exchange implementation
 stub.registerStub:{[]
-  .exchange.registry.register[`stub;stub.implementation[]];
+  if[not .qg.isValidExchange[`stub]; .qg.EXCHANGES::distinct .qg.EXCHANGES,`stub];
+  .exchange.registry.register[`stub;stub.implementation[]]
  };
 
 \d .

@@ -80,7 +80,8 @@ coordinator.orderRoutes:([orderId:`symbol$()]
   exchange:`symbol$();
   nativeOrderId:();
   nativeOrderIdType:`short$();
-  mode:`symbol$()
+  mode:`symbol$();
+  ambiguous:`boolean$()
  );
 
 / The exchange's own order ID for each coordinator order ID (what cancelOrder must send).
@@ -90,7 +91,15 @@ coordinator.exchangeOrderIds:()!();
 / Coordinator mode (dryrun or live)
 coordinator.coordinatorMode:`dryrun;
 
-/ Atomic order ID counter
+/ Monotonic generation sequence (never reset by init) so stale public IDs cannot collide after init
+if[()~key `.exchange.coordinator.generationSeq; coordinator.generationSeq:0j];
+coordinator.nextGeneration:{[]
+  coordinator.generationSeq+:1j;
+  "G",string[coordinator.generationSeq],"_",string[`long$.z.p],"_",string[.z.i]
+ };
+coordinator.generation:coordinator.nextGeneration[];
+
+/ Atomic order ID counter (scoped to current generation)
 coordinator.orderIdCounter:0;
 
 // ============================================================================
@@ -125,6 +134,7 @@ coordinator.init:{[]
   coordinator.bookedFills::()!();
   coordinator.exchangeOrderIds::()!();
   coordinator.coordinatorMode::`dryrun;
+  coordinator.generation::coordinator.nextGeneration[];
   coordinator.orderIdCounter::0;
 
   / Log initialization
@@ -207,16 +217,46 @@ coordinator.isConnected:{[exchangeName]
 / ORDER ROUTING
 // ============================================================================
 
+/ Format a receipt text value (string or symbol) as a string; returns "" when null/empty
+coordinator.receiptText:{[v]
+  $[10h=type v; v; -11h=type v; $[null v; ""; string v]; ()~v; ""; -3!v]
+ };
+
+/ True when an adapter receipt carries a non-empty error field
+coordinator.hasReceiptError:{[receipt]
+  if[not `error in key receipt; :0b];
+  err:receipt`error;
+  $[10h=type err; 0<count err; -11h=type err; not null err; not ()~err]
+ };
+
+/ True when an adapter placement receipt is a definitive venue rejection (not malformed/uncertain)
+coordinator.isDefinitivePlaceRejection:{[receipt]
+  if[not 99h=type receipt; :0b];
+  ks:key receipt;
+  if[coordinator.hasReceiptError[receipt]; :1b];
+  if[`ok in ks; if[0b~receipt`ok; :1b]];
+  if[`success in ks; if[0b~receipt`success; :1b]];
+  if[`status in ks; if[receipt[`status] in `rejected`failed`error; :1b]];
+  0b
+ };
+
+/ Extract a human-readable rejection reason from a definitive placement rejection receipt
+coordinator.placeRejectionReason:{[receipt]
+  ks:key receipt;
+  if[`error in ks; if[0<count s:coordinator.receiptText[receipt`error]; :s]];
+  if[`reason in ks; if[0<count s:coordinator.receiptText[receipt`reason]; :s]];
+  if[`message in ks; if[0<count s:coordinator.receiptText[receipt`message]; :s]];
+  if[`status in ks; if[0<count s:coordinator.receiptText[receipt`status]; :"status: ",s]];
+  "rejected by exchange"
+ };
+
 / True when an adapter placement receipt is a valid acceptance with a typed native ID
 coordinator.isAcceptedPlaceReceipt:{[receipt]
   if[not 99h=type receipt; :0b];
   ks:key receipt;
   if[not `orderId in ks; :0b];
   if[not .exchange.isValidNativeOrderId[receipt`orderId]; :0b];
-  if[`error in ks;
-    err:receipt`error;
-    if[$[10h=type err; 0<count err; -11h=type err; not null err; not ()~err]; :0b]
-  ];
+  if[coordinator.hasReceiptError[receipt]; :0b];
   if[`ok in ks; if[not 1b~receipt`ok; :0b]];
   if[`success in ks; if[not 1b~receipt`success; :0b]];
   if[`status in ks; if[receipt[`status] in `rejected`failed`error; :0b]];
@@ -227,10 +267,7 @@ coordinator.isAcceptedPlaceReceipt:{[receipt]
 coordinator.isConfirmedCancelReceipt:{[receipt;expectedNativeId]
   if[not 99h=type receipt; :0b];
   ks:key receipt;
-  if[`error in ks;
-    err:receipt`error;
-    if[$[10h=type err; 0<count err; -11h=type err; not null err; not ()~err]; :0b]
-  ];
+  if[coordinator.hasReceiptError[receipt]; :0b];
   if[`ok in ks; if[not 1b~receipt`ok; :0b]];
   if[`success in ks; if[not 1b~receipt`success; :0b]];
   if[`cancelled in ks; if[not 1b~receipt`cancelled; :0b]];
@@ -240,15 +277,23 @@ coordinator.isConfirmedCancelReceipt:{[receipt;expectedNativeId]
   0b
  };
 
-/ Resolve a live (exchange, nativeOrderId) pair back to its public coordinator order ID.
-/ Returns null symbol if not found. Matches exact native ID value and type within the venue.
-coordinator.resolvePublicOrderId:{[ex;nativeId]
+/ Return all live public order IDs bound to (ex; nativeId) with exact value and type
+coordinator.routesForNativeId:{[ex;nativeId]
   t:type nativeId;
   target:enlist nativeId;
   r:select orderId, nativeOrderId from coordinator.orderRoutes where exchange=ex, mode=`live, nativeOrderIdType=t;
-  if[0=count r; :`];
-  matches:exec orderId from r where {x~y}[;target] each nativeOrderId;
-  $[count matches; first matches; `]
+  if[0=count r; :`symbol$()];
+  exec orderId from r where {x~y}[;target] each nativeOrderId
+ };
+
+/ Resolve a live (exchange, nativeOrderId) pair back to its unique public coordinator order ID.
+/ Returns null symbol if not found; refuses ambiguous bindings until reconciled.
+coordinator.resolvePublicOrderId:{[ex;nativeId]
+  matches:coordinator.routesForNativeId[ex;nativeId];
+  if[0=count matches; :`];
+  if[(1<count matches) or any exec ambiguous from coordinator.orderRoutes where orderId in matches;
+    '"Ambiguous native order ID binding on ",string[ex],": ",(-3!nativeId)];
+  first matches
  };
 
 / Place order with routing, checked by pre-trade risk as strategy `direct
@@ -291,9 +336,9 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
     ::
   ];
 
-  / Generate coid using atomic counter
+  / Generate coid scoped to current generation and atomic counter
   coordinator.orderIdCounter+:1;
-  coid:`$"ORD_",string[coordinator.orderIdCounter],"_",string[exchangeName];
+  coid:`$"ORD_",coordinator.generation,"_",string[coordinator.orderIdCounter],"_",string[exchangeName];
 
   / Check for duplicate order (race condition prevention)
   if[coid in key coordinator.orderRouting;
@@ -319,27 +364,33 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
       / Live mode: delegate to exchange implementation
       .log.event[`INFO;`exchange;`orderPlacedLive;`orderId`exchange!(coid;exchangeName)];
       / an exchange failure counts against the exchange's health, then reaches the caller
-      .[.exchange.placeOrder;(exchangeName;pair;orderType;side;price;quantity);{[ex;err] coordinator.updateHealth[ex;0b]; 'err}[exchangeName]]
+      .[.exchange.placeOrder;(exchangeName;pair;orderType;side;price;quantity);{[ex;err] coordinator.updateHealth[ex;0b]; '"Exchange placement error: ",err}[exchangeName]]
     ]
   ];
 
   / Persist route and normalize the response so callers always receive the public coordinator ID
   publicResult:$[isDryRun;
     [
-      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist (); nativeOrderIdType:enlist 0h; mode:enlist `dryrun);
+      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist (); nativeOrderIdType:enlist 0h; mode:enlist `dryrun; ambiguous:enlist 0b);
       update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
       result
     ];
     [
       if[not coordinator.isAcceptedPlaceReceipt[result];
         coordinator.updateHealth[exchangeName;0b];
-        if[(99h=type result) and `status in key result;
-          if[result[`status] in `rejected`failed`error;
-            update status:`rejected from `.exchange.coordinator.orderRouting where orderId=coid]];
+        if[coordinator.isDefinitivePlaceRejection[result];
+          update status:`rejected from `.exchange.coordinator.orderRouting where orderId=coid;
+          '"Order rejected by exchange: ",coordinator.placeRejectionReason[result]];
         '"Exchange did not accept order: ",string coid];
       nativeId:result`orderId;
+      existing:coordinator.routesForNativeId[exchangeName;nativeId];
+      isAmbiguous:0<count existing;
       coordinator.exchangeOrderIds[coid]:enlist nativeId;
-      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist enlist nativeId; nativeOrderIdType:enlist type nativeId; mode:enlist `live);
+      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist enlist nativeId; nativeOrderIdType:enlist type nativeId; mode:enlist `live; ambiguous:enlist isAmbiguous);
+      if[isAmbiguous;
+        update ambiguous:1b from `.exchange.coordinator.orderRoutes where orderId in existing;
+        if[not ()~key `.log.event;
+          .log.event[`WARN;`exchange;`ambiguousNativeOrderId;`orderId`exchange`nativeOrderId`conflictingOrderIds!(coid;exchangeName;nativeId;existing)]]];
       update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
       rest:(`orderId`exchangeOrderId`exchange`mode) _ result;
       (`orderId`exchangeOrderId`exchange`mode!(coid;nativeId;exchangeName;`live)),rest
@@ -440,6 +491,9 @@ coordinator.cancelOrder:{[exchangeName;coid]
   nativeId:first nativeCell;
   if[(not (type nativeId)=route`nativeOrderIdType) or not .exchange.isValidNativeOrderId[nativeId];
     '"Invalid stored native order ID for order: ",string coid];
+  matches:coordinator.routesForNativeId[targetExchange;nativeId];
+  if[(route`ambiguous) or (1<count matches);
+    '"Ambiguous native order ID binding for order: ",string coid];
 
   result:.[.exchange.cancelOrder;(targetExchange;nativeId);
     {[ex;err] coordinator.updateHealth[ex;0b]; 'err}[targetExchange]];
