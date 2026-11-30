@@ -38,14 +38,8 @@ try:
     from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
     from mlflow.tracking import MlflowClient
 
-    try:
-        from mlflow.utils.uri import add_databricks_profile_info_to_artifact_uri
-    except ImportError:
-        add_databricks_profile_info_to_artifact_uri = None  # type: ignore[assignment]
-
     HAS_MLFLOW = True
 except ImportError:
-    add_databricks_profile_info_to_artifact_uri = None  # type: ignore[assignment]
     HAS_MLFLOW = False
 
 _INIT_THREAD_LOCKS_GUARD = threading.Lock()
@@ -607,33 +601,18 @@ class ModelRegistry:
         return mlflow.sklearn.load_model(local_model_path)
 
     def _bind_artifact_uri(self, artifact_uri: str) -> str:
-        parsed = urlsplit(artifact_uri)
-        scheme = parsed.scheme.lower()
+        scheme = urlsplit(artifact_uri).scheme.lower()
         if scheme == "mlflow-artifacts":
             return _resolve_mlflow_artifacts_uri(artifact_uri, self.tracking_uri)
         if scheme in {"runs", "models"}:
             raise ValueError(
                 f"Refusing to download unresolved MLflow URI '{artifact_uri}' via global state."
             )
-        if scheme == "dbfs" and not parsed.netloc:
-            if add_databricks_profile_info_to_artifact_uri is None:
-                raise ValueError(
-                    "Cannot qualify DBFS artifact URI with Databricks profile because "
-                    "add_databricks_profile_info_to_artifact_uri is unavailable."
-                )
-            qualified = add_databricks_profile_info_to_artifact_uri(
-                artifact_uri,
-                self.tracking_uri,
+        if scheme == "dbfs":
+            raise ValueError(
+                "DBFS artifact I/O is refused because MLflow's Databricks artifact repository "
+                "cannot bind SDK transport to this ModelRegistry's instance profile."
             )
-            is_databricks_tracking = (
-                self.tracking_uri == "databricks"
-                or urlsplit(self.tracking_uri).scheme.lower() == "databricks"
-            )
-            if is_databricks_tracking and not urlsplit(qualified).netloc:
-                raise ValueError(
-                    f"Failed to qualify DBFS artifact URI '{artifact_uri}' for Databricks tracking."
-                )
-            return qualified
         return artifact_uri
 
     def _download_uri_and_load_model(self, artifact_uri: str) -> Any:
