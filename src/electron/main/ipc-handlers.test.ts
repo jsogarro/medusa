@@ -240,6 +240,15 @@ describe('kdb:placeOrder outcome once the request has been issued', () => {
   it.each([
     ['a reply with no orderId', () => ({ status: 'open' })],
     ['a null reply', () => null],
+    ['an error-only timeout receipt', () => ({ error: 'timed out waiting for venue acknowledgement' })],
+    ['an error-only receipt with orderId', () => ({ orderId: 'ORD_1', error: 'timed out waiting for venue acknowledgement' })],
+    ['a contradictory open status with error', () => ({ status: 'open', error: 'post-ack parse warning' })],
+    ['a contradictory open status with orderId and error', () => ({ orderId: 'ORD_1', status: 'open', error: 'post-ack parse warning' })],
+    ['a contradictory open status with ok:false', () => ({ status: 'open', ok: false })],
+    ['a contradictory open status with success:false', () => ({ status: 'open', success: false })],
+    ['a contradictory rejected status with ok:true', () => ({ status: 'rejected', ok: true })],
+    ['a contradictory ok:false with success:true', () => ({ ok: false, success: true })],
+    ['a malformed non-boolean ok field', () => ({ ok: null })],
     ['an uncertain coordinator exception', () => {
       throw new Error('Exchange did not accept order: ORD_G1_1_alpaca')
     }],
@@ -258,12 +267,25 @@ describe('kdb:placeOrder outcome once the request has been issued', () => {
     expect(placeCalls()).toBe(1)
   })
 
-  it('treats a real q definitive-rejection exception as a plain rejection, preserves reason, and does not hold resubmit', async () => {
-    place(() => {
-      throw new Error('Order rejected by exchange: insufficient funds')
-    })
+  it('accepts an open receipt with error:false and a valid orderId without holding resubmit', async () => {
+    place(() => ({ orderId: 'ORD_OPEN_1', status: 'open', error: false }))
     const r = await call('kdb:placeOrder', order)
-    expect(r).toEqual({ success: false, error: 'insufficient funds' })
+    expect(r).toEqual({ success: true, data: { orderId: 'ORD_OPEN_1', status: 'open' } })
+    expect(heldOrderCount()).toBe(0)
+  })
+
+  it.each([
+    ['success:false with reason', () => ({ success: false, reason: 'insufficient funds' }), 'insufficient funds'],
+    ['ok:false with reason', () => ({ ok: false, reason: 'marginExceeded' }), 'marginExceeded'],
+    ['status:rejected with error', () => ({ orderId: 'ORD_1', status: 'rejected', error: 'price out of range' }), 'price out of range'],
+    ['status:rejected without error', () => ({ orderId: 'ORD_1', status: 'rejected' }), 'Order rejected by exchange (status: rejected)'],
+    ['a real q definitive-rejection exception', () => {
+      throw new Error('Order rejected by exchange: insufficient funds')
+    }, 'insufficient funds']
+  ])('treats explicit internally consistent venue rejection (%s) as rejected without holding resubmit', async (_name, reply, expectedError) => {
+    place(reply)
+    const r = await call('kdb:placeOrder', order)
+    expect(r).toEqual({ success: false, error: expectedError })
     expect(r.outcomeUnknown).toBeUndefined()
     expect(heldOrderCount()).toBe(0)
 

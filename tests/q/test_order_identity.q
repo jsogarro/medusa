@@ -434,4 +434,54 @@ test_oid_uncertain_place_reply_stays_pending_for_emergency_stop:{
   .toid.teardown[];
  };
 
+test_oid_error_only_and_contradictory_receipts_stay_pending_for_emergency_stop:{
+  .toid.setup[];
+  .risk.riskEvents:0#.risk.riskEvents;
+  uncertain:(
+    {[p;ot;s;pr;q] (enlist `error)!enlist "timed out waiting for venue acknowledgement"};
+    {[p;ot;s;pr;q] `orderId`error!(101j;"timed out waiting for venue acknowledgement")};
+    {[p;ot;s;pr;q] `status`error!(`open;"post-ack parse warning")};
+    {[p;ot;s;pr;q] `orderId`status`error!(101j;`open;"post-ack parse warning")};
+    {[p;ot;s;pr;q] `status`ok!(`open;0b)};
+    {[p;ot;s;pr;q] `status`success!(`open;0b)};
+    {[p;ot;s;pr;q] `status`ok!(`rejected;1b)};
+    {[p;ot;s;pr;q] `ok`success!(0b;1b)}
+  );
+  {[fn]
+    .exchange.coordinator.connections[`binance;`errorCount]:0j;
+    .exchange.coordinator.connections[`binance;`connected]:1b;
+    .toid.placeResp[`binance]:fn;
+    out:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
+    .test.assert["error-only or contradictory receipt does not signal definitive rejection";.toid.isErr[out] and not .toid.isErrLike[out;"Order rejected by exchange:*"]];
+    .test.assert["error-only or contradictory receipt signals Exchange did not accept order";.toid.isErrLike[out;"Exchange did not accept order:*"]];
+  } each uncertain;
+
+  n:count uncertain;
+  .test.assertEqual["all error-only and contradictory replies stay pending";n;count select from .exchange.coordinator.orderRouting where status=`pending];
+  .test.assertEqual["none of error-only or contradictory replies marked rejected";0;count select from .exchange.coordinator.orderRouting where status=`rejected];
+  .test.assertEqual["no routes bound for error-only or contradictory replies";0;count .exchange.coordinator.orderRoutes];
+
+  .risk.activateEmergencyStop[`drawdown;`system];
+  summary:last exec details from .risk.riskEvents where eventType=`emergencyStopCancelSummary;
+  .test.assertEqual["emergency stop sweeps every pending uncertain row";n;summary`attempted];
+  .test.assertEqual["emergency stop reports every pending uncertain row still live";n;count summary`stillLive];
+  .toid.teardown[];
+ };
+
+test_oid_open_receipt_with_false_error_and_valid_native_id_is_accepted:{
+  .toid.setup[];
+  .toid.placeResp[`binance]:{[p;ot;s;pr;q] `orderId`status`error`filled`price!(101j;`open;0b;0j;pr)};
+  r:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
+
+  .test.assertEqual["accepted open receipt with error:0b returns symbol public ID";-11h;type r`orderId];
+  .test.assertEqual["accepted open receipt with error:0b preserves native ID";101j;r`exchangeOrderId];
+  .test.assertEqual["accepted open receipt with error:0b marks order open";`open;.toid.status r`orderId];
+  .test.assert["accepted open receipt with error:0b binds route";r[`orderId] in key .exchange.coordinator.orderRoutes];
+
+  c:.exchange.coordinator.cancelOrder[`;r`orderId];
+  .test.assertEqual["accepted order with error:0b cancels cleanly via public ID";`cancelled;c`status];
+  .test.assertEqual["cancel routed native ID 101j to binance";enlist (`binance;101j;-7h);.toid.cancelLog];
+  .toid.teardown[];
+ };
+
 if[not `medusaRunAll in key `.; exit .test.run[`.]];

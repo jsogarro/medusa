@@ -1,3 +1,4 @@
+const DEFINITIVE_REJECTION_STATUSES = new Set(['rejected', 'failed'])
 const NEGATIVE_ORDER_STATUSES = new Set(['rejected', 'failed', 'error'])
 const CONFIRMED_CANCEL_STATUSES = new Set(['cancelled', 'canceled'])
 const DEFINITIVE_PLACE_REJECTION_PREFIX = 'Order rejected by exchange:'
@@ -43,11 +44,23 @@ export function isConfirmedCancelReceipt(result: unknown, expectedOrderId: strin
   return rec.cancelled === true
 }
 
-function isNegativePlaceReceipt(rec: Record<string, unknown>): boolean {
-  if (hasReceiptError(rec)) return true
-  if ('ok' in rec && rec.ok !== true) return true
-  if ('success' in rec && rec.success !== true) return true
-  return typeof rec.status === 'string' && NEGATIVE_ORDER_STATUSES.has(rec.status)
+function isDefinitivePlaceRejection(rec: Record<string, unknown>): boolean {
+  let hasExplicit = false
+  if ('ok' in rec) {
+    if (rec.ok !== false) return false
+    hasExplicit = true
+  }
+  if ('success' in rec) {
+    if (rec.success !== false) return false
+    hasExplicit = true
+  }
+  if ('status' in rec && rec.status !== undefined) {
+    if (typeof rec.status !== 'string' || !DEFINITIVE_REJECTION_STATUSES.has(rec.status)) {
+      return false
+    }
+    hasExplicit = true
+  }
+  return hasExplicit
 }
 
 export type PlaceResultOutcome =
@@ -58,8 +71,18 @@ export type PlaceResultOutcome =
 export function parsePlaceResult(result: unknown): PlaceResultOutcome {
   const rec = asRecord(result)
   if (!rec) return { kind: 'unknown' }
-  if (isNegativePlaceReceipt(rec)) {
+  if (isDefinitivePlaceRejection(rec)) {
     return { kind: 'rejected', error: receiptFailureReason(rec, 'Order rejected by exchange') }
+  }
+  if (hasReceiptError(rec)) return { kind: 'unknown' }
+  if ('ok' in rec && rec.ok !== true) return { kind: 'unknown' }
+  if ('success' in rec && rec.success !== true) return { kind: 'unknown' }
+  if (
+    'status' in rec &&
+    rec.status !== undefined &&
+    (typeof rec.status !== 'string' || NEGATIVE_ORDER_STATUSES.has(rec.status))
+  ) {
+    return { kind: 'unknown' }
   }
   if (typeof rec.orderId !== 'string' || rec.orderId.length === 0) {
     return { kind: 'unknown' }

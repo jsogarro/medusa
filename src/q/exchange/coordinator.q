@@ -219,31 +219,38 @@ coordinator.isConnected:{[exchangeName]
 
 / Format a receipt text value (string or symbol) as a string; returns "" when null/empty
 coordinator.receiptText:{[v]
-  $[10h=type v; v; -11h=type v; $[null v; ""; string v]; ()~v; ""; -3!v]
+  $[10h=type v; trim v; -11h=type v; $[null v; ""; string v]; ()~v; ""; (::)~v; ""; -1h=type v; ""; -3!v]
  };
 
 / True when an adapter receipt carries a non-empty error field
 coordinator.hasReceiptError:{[receipt]
   if[not `error in key receipt; :0b];
   err:receipt`error;
-  $[10h=type err; 0<count err; -11h=type err; not null err; not ()~err]
+  $[-1h=type err; err; 10h=type err; 0<count trim err; -11h=type err; not null err; (::)~err; 0b; not ()~err]
  };
 
-/ True when an adapter placement receipt is a definitive venue rejection (not malformed/uncertain)
+/ True when an adapter placement receipt is an explicit, internally consistent venue rejection
 coordinator.isDefinitivePlaceRejection:{[receipt]
   if[not 99h=type receipt; :0b];
   ks:key receipt;
-  if[coordinator.hasReceiptError[receipt]; :1b];
-  if[`ok in ks; if[0b~receipt`ok; :1b]];
-  if[`success in ks; if[0b~receipt`success; :1b]];
-  if[`status in ks; if[receipt[`status] in `rejected`failed`error; :1b]];
-  0b
+  hasExplicit:0b;
+  if[`ok in ks;
+    if[not 0b~receipt`ok; :0b];
+    hasExplicit:1b];
+  if[`success in ks;
+    if[not 0b~receipt`success; :0b];
+    hasExplicit:1b];
+  if[`status in ks;
+    st:receipt`status;
+    if[not $[-11h=type st; st in `rejected`failed; 0b]; :0b];
+    hasExplicit:1b];
+  hasExplicit
  };
 
 / Extract a human-readable rejection reason from a definitive placement rejection receipt
 coordinator.placeRejectionReason:{[receipt]
   ks:key receipt;
-  if[`error in ks; if[0<count s:coordinator.receiptText[receipt`error]; :s]];
+  if[coordinator.hasReceiptError[receipt]; if[0<count s:coordinator.receiptText[receipt`error]; :s]];
   if[`reason in ks; if[0<count s:coordinator.receiptText[receipt`reason]; :s]];
   if[`message in ks; if[0<count s:coordinator.receiptText[receipt`message]; :s]];
   if[`status in ks; if[0<count s:coordinator.receiptText[receipt`status]; :"status: ",s]];
@@ -259,7 +266,9 @@ coordinator.isAcceptedPlaceReceipt:{[receipt]
   if[coordinator.hasReceiptError[receipt]; :0b];
   if[`ok in ks; if[not 1b~receipt`ok; :0b]];
   if[`success in ks; if[not 1b~receipt`success; :0b]];
-  if[`status in ks; if[receipt[`status] in `rejected`failed`error; :0b]];
+  if[`status in ks;
+    st:receipt`status;
+    if[not $[-11h=type st; not st in `rejected`failed`error; 0b]; :0b]];
   1b
  };
 
