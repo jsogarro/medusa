@@ -32,7 +32,8 @@
 / CORE PRICING FUNCTIONS
 / ============================================================================
 
-/ Present Value (clean price)
+/ Present Value (full cash-flow PV, equivalent to Python dirty_price)
+/ Whole periods imply settlement on a coupon date, so clean and dirty prices coincide.
 / Calculates PV of future cash flows discounted at given yield
 / @param couponRate float - Annual coupon rate (e.g., 0.05 for 5%)
 / @param faceValue float - Par value (typically 100)
