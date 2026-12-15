@@ -333,3 +333,38 @@ class TestAccruedInterest:
         settlement = date(2030, 1, 1)  # After maturity
         accrued = BondPricer.accrued_interest(sample_bond, settlement)
         assert accrued == 0.0
+
+
+class TestSettlement:
+    def test_mid_period_without_issue_date(self):
+        bond = Bond("123456789", 0.05, date(2030, 8, 15))
+        settlement = date(2027, 5, 15)
+        dirty = 100 * 1.025**0.5
+        clean = dirty - 1.25
+
+        assert BondPricer.accrued_interest(bond, settlement) == pytest.approx(1.25)
+        assert BondPricer.present_value(bond, 0.05, settlement) == pytest.approx(clean)
+        assert BondPricer.clean_price(bond, 0.05, settlement) == pytest.approx(clean)
+        assert BondPricer.dirty_price(bond, 0.05, settlement) == pytest.approx(dirty)
+        assert BondPricer.yield_to_maturity(bond, clean, settlement) == pytest.approx(0.05)
+
+        # DV01 uses the full cash-flow value even when the market quote is clean.
+        down = BondPricer.clean_price(bond, 0.0499, settlement)
+        up = BondPricer.clean_price(bond, 0.0501, settlement)
+        assert BondPricer.dv01(bond, 0.05, settlement) == pytest.approx((down - up) / 2)
+
+    def test_month_end_does_not_drift_after_february(self):
+        bond = Bond("123456789", 0.05, date(2030, 8, 31))
+        settlement = date(2027, 8, 31)
+        assert BondPricer._coupon_dates(bond, settlement) == [
+            date(2028, 2, 29),
+            date(2028, 8, 31),
+            date(2029, 2, 28),
+            date(2029, 8, 31),
+            date(2030, 2, 28),
+            date(2030, 8, 31),
+        ]
+        assert BondPricer.accrued_interest(bond, settlement) == 0
+        assert BondPricer.accrued_interest(bond, date(2028, 5, 15)) > 0
+        clean = BondPricer.present_value(bond, 0.05, settlement)
+        assert clean == BondPricer.dirty_price(bond, 0.05, settlement)

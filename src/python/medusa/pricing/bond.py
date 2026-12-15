@@ -6,6 +6,7 @@ calculations for fixed-rate bonds with multiple day count conventions.
 
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
@@ -155,34 +156,43 @@ class BondPricer:
         Returns:
             List of future coupon dates from settlement to maturity.
         """
+        return BondPricer._coupon_schedule(bond, settlement_date)[1]
+
+    @staticmethod
+    def _coupon_schedule(bond: Bond, settlement_date: date) -> tuple[date, list[date]]:
+        """Return the most recent coupon and the ordered future payments."""
         months_per_period = 12 // bond.coupon_frequency
         dates = []
         current = bond.maturity_date
-
-        # Work backwards from maturity
         while current > settlement_date:
             dates.append(current)
-            year_offset = months_per_period // 12
-            month_offset = months_per_period % 12
+            offset, month = divmod(current.month - 1 - months_per_period, 12)
+            year = current.year + offset
+            # Anchor to maturity so February never shifts later payments.
+            day = min(bond.maturity_date.day, monthrange(year, month + 1)[1])
+            current = date(year, month + 1, day)
 
-            if current.month <= month_offset:
-                new_month = 12 + current.month - month_offset
-                new_year = current.year - year_offset - 1
-            else:
-                new_month = current.month - month_offset
-                new_year = current.year - year_offset
-
-            current = current.replace(year=new_year, month=new_month)
-
-        return sorted(dates)
+        dates.reverse()
+        return current, dates
 
     @staticmethod
-    def present_value(
+    def present_value(bond: Bond, ytm: float, settlement_date: date) -> float:
+        """Return the clean price, excluding accrued interest."""
+        return BondPricer.clean_price(bond, ytm, settlement_date)
+
+    @staticmethod
+    def clean_price(bond: Bond, ytm: float, settlement_date: date) -> float:
+        """Return the market quote used by yield_to_maturity."""
+        dirty = BondPricer.dirty_price(bond, ytm, settlement_date)
+        return dirty - BondPricer.accrued_interest(bond, settlement_date)
+
+    @staticmethod
+    def dirty_price(
         bond: Bond,
         ytm: float,
         settlement_date: date,
     ) -> float:
-        r"""Calculate bond present value (clean price).
+        r"""Calculate the full present value of future cash flows.
 
         Uses standard bond pricing formula:
 
@@ -203,7 +213,7 @@ class BondPricer:
             settlement_date: Settlement date.
 
         Returns:
-            Present value (clean price).
+            Present value (dirty price).
         """
         coupon_dates = BondPricer._coupon_dates(bond, settlement_date)
         if not coupon_dates:
@@ -214,7 +224,7 @@ class BondPricer:
         discount_rate = 1 + ytm / bond.coupon_frequency
 
         pv = 0.0
-        for i, coupon_date in enumerate(coupon_dates, start=1):
+        for coupon_date in coupon_dates:
             # Time to coupon in periods
             time_fraction = BondPricer._day_count_fraction(
                 settlement_date, coupon_date, bond.day_count
@@ -244,7 +254,7 @@ class BondPricer:
     ) -> float:
         """Calculate yield to maturity using Newton-Raphson.
 
-        Solves for y in: price = PV(y)
+        Solves for y such that clean_price(y) equals the supplied price.
 
         Args:
             bond: Bond specification.
@@ -262,9 +272,10 @@ class BondPricer:
         # Initial guess: current yield = coupon / price
         ytm_guess = (bond.coupon_rate * bond.face_value) / price
 
+        dirty_target = price + BondPricer.accrued_interest(bond, settlement_date)
         for iteration in range(max_iter):
-            pv = BondPricer.present_value(bond, ytm_guess, settlement_date)
-            diff = pv - price
+            pv = BondPricer.dirty_price(bond, ytm_guess, settlement_date)
+            diff = pv - dirty_target
 
             if abs(diff) < tol:
                 logger.debug(
@@ -313,7 +324,7 @@ class BondPricer:
         if not coupon_dates:
             return 0.0
 
-        pv = BondPricer.present_value(bond, ytm, settlement_date)
+        pv = BondPricer.dirty_price(bond, ytm, settlement_date)
         if pv == 0:
             return 0.0
 
@@ -388,7 +399,7 @@ class BondPricer:
         if not coupon_dates:
             return 0.0
 
-        pv = BondPricer.present_value(bond, ytm, settlement_date)
+        pv = BondPricer.dirty_price(bond, ytm, settlement_date)
         if pv == 0:
             return 0.0
 
@@ -435,7 +446,7 @@ class BondPricer:
             DV01 (positive value).
         """
         mod_dur = BondPricer.modified_duration(bond, ytm, settlement_date)
-        pv = BondPricer.present_value(bond, ytm, settlement_date)
+        pv = BondPricer.dirty_price(bond, ytm, settlement_date)
         # 1 bp = 0.0001
         return mod_dur * pv * 0.0001
 
@@ -456,40 +467,10 @@ class BondPricer:
         if settlement_date >= bond.maturity_date:
             return 0.0
 
-        # Generate all coupon dates from issue/start to maturity
-        months_per_period = 12 // bond.coupon_frequency
-        all_dates = []
-        current = bond.maturity_date
-
-        # Work backwards from maturity to generate all coupon dates
-        while current >= (bond.issue_date if bond.issue_date else settlement_date):
-            all_dates.append(current)
-            year_offset = months_per_period // 12
-            month_offset = months_per_period % 12
-
-            if current.month <= month_offset:
-                new_month = 12 + current.month - month_offset
-                new_year = current.year - year_offset - 1
-            else:
-                new_month = current.month - month_offset
-                new_year = current.year - year_offset
-
-            current = current.replace(year=new_year, month=new_month)
-
-        all_dates = sorted(all_dates)
-
-        # Find last and next coupon dates
-        last_coupon = None
-        next_coupon = None
-        for d in all_dates:
-            if d <= settlement_date:
-                last_coupon = d
-            elif d > settlement_date and next_coupon is None:
-                next_coupon = d
-                break
-
-        if last_coupon is None or next_coupon is None:
+        last_coupon, future = BondPricer._coupon_schedule(bond, settlement_date)
+        if bond.issue_date is not None and last_coupon < bond.issue_date:
             return 0.0
+        next_coupon = future[0]
 
         # Fraction of period elapsed
         days_since_last = BondPricer._day_count_fraction(
