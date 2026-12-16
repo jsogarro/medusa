@@ -285,7 +285,8 @@ def all_extended_indicators(df: pd.DataFrame) -> pd.DataFrame:
     result["obv"] = obv(result)
 
     # Ichimoku Cloud
-    ichimoku_df = ichimoku(result)
+    # Chikou plots a future close at an earlier bar. Keep it out of model inputs.
+    ichimoku_df = ichimoku(result)[["tenkan", "kijun", "senkou_a", "senkou_b"]]
     result = pd.concat([result, ichimoku_df], axis=1)
 
     return result
