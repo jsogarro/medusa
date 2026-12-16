@@ -48,7 +48,8 @@ class RiskAnalytics:
     def max_drawdown(returns: pd.Series) -> float:
         """Maximum drawdown from peak to trough."""
         cumulative = (1 + returns).cumprod()
-        peak = cumulative.cummax()
+        # The portfolio starts at one before the first return.
+        peak = cumulative.cummax().clip(lower=1.0)
         drawdown = (cumulative - peak) / peak
         return float(drawdown.min())
 
