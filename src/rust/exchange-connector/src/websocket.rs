@@ -157,7 +157,10 @@ impl WebSocketClient {
     /// silent when the socket is re-established.
     pub async fn subscribe_text(&self, text: &str) -> Result<(), ExchangeError> {
         {
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut subs = self
+                .subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let msg = Message::Text(text.to_string());
             if !subs.contains(&msg) {
                 subs.push(msg);
@@ -291,7 +294,10 @@ where
     W::Error: std::fmt::Display,
 {
     let lost = |e: W::Error| ExchangeError::Other(format!("failed to replay: {e}"));
-    let replayed = subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let replayed = subs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     for msg in &replayed {
         write.send(msg.clone()).await.map_err(lost)?;
     }
@@ -300,7 +306,13 @@ where
             continue;
         }
         let closing = matches!(msg, Message::Close(_));
-        write.send(msg).await.map_err(lost)?;
+        if let Err(e) = write.send(msg).await {
+            if closing {
+                debug!("Failed to send close frame during shutdown: {e}");
+                return Ok(true);
+            }
+            return Err(lost(e));
+        }
         if closing {
             return Ok(true);
         }
@@ -413,6 +425,10 @@ where
                         trace!("Sending message: {:?}", msg);
                         let closing = matches!(msg, Message::Close(_));
                         if let Err(e) = write.send(msg).await {
+                            if closing {
+                                debug!("Failed to send close frame during shutdown: {e}");
+                                return Ok(());
+                            }
                             return lost(format!("failed to send message: {e}"));
                         }
                         if closing {
@@ -858,6 +874,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poisoned_subscriptions_lock_recovers_on_subscribe_and_replay() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let subs: Subscriptions = Arc::new(Mutex::new(vec![Message::Text("existing".into())]));
+        let poison_target = Arc::clone(&subs);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(subs.lock().is_err());
+
+        let client = WebSocketClient {
+            config: fast_config(),
+            tx: cmd_tx,
+            subs: Arc::clone(&subs),
+        };
+        client.subscribe_text("added").await.unwrap();
+
+        let mut sink = Recorder::default();
+        let closed = replay_subscriptions(&mut sink, &subs, &mut cmd_rx)
+            .await
+            .unwrap();
+        assert!(!closed);
+        assert_eq!(sink.texts(), ["existing", "added"]);
+    }
+
+    #[tokio::test]
     async fn a_session_that_stays_up_resets_the_attempt_count() {
         use std::sync::atomic::{AtomicU32, Ordering};
         let calls = Arc::new(AtomicU32::new(0));
@@ -874,5 +917,181 @@ mod tests {
             }),
         );
         eventually("several reconnects", || calls.load(Ordering::SeqCst) >= 4).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum FailOn {
+        All,
+        Close,
+        Text,
+    }
+
+    struct FailingSink {
+        fail_on: FailOn,
+    }
+
+    impl Sink<Message> for FailingSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, m: Message) -> Result<(), Self::Error> {
+            let should_fail = match self.fail_on {
+                FailOn::All => true,
+                FailOn::Close => matches!(m, Message::Close(_)),
+                FailOn::Text => matches!(m, Message::Text(_)),
+            };
+            if should_fail {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ));
+            }
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn session_failed_close_write_is_still_a_clean_end() {
+        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        cmd_tx.send(Message::Close(None)).unwrap();
+        let r = run_session(
+            &cfg(Duration::from_secs(30)),
+            FailingSink {
+                fail_on: FailOn::Close,
+            },
+            futures_util::stream::pending::<Result<Message, std::io::Error>>(),
+            &mut cmd_rx,
+            &msg_tx,
+        )
+        .await;
+        assert!(
+            r.is_ok(),
+            "failed close write must not look like a drop: {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_failed_close_write_is_still_a_clean_end() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let subs: Subscriptions = Arc::default();
+        cmd_tx.send(Message::Close(None)).unwrap();
+        let mut sink = FailingSink {
+            fail_on: FailOn::All,
+        };
+        let closed = replay_subscriptions(&mut sink, &subs, &mut cmd_rx)
+            .await
+            .expect("failed close write during replay must still end cleanly");
+        assert!(closed);
+    }
+
+    #[tokio::test]
+    async fn intentional_close_with_failed_close_write_does_not_reconnect() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_open = Arc::clone(&calls);
+        let (client, _rx) = WebSocketClient::spawn_with(fast_config(), move || {
+            calls_open.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok((
+                FailingSink {
+                    fail_on: FailOn::Close,
+                },
+                Box::pin(futures_util::stream::pending()) as FakeRead,
+            )))
+        });
+        eventually("initial connect", || calls.load(Ordering::SeqCst) == 1).await;
+        client.close().await.unwrap();
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "reconnected after intentional close with failed close write"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_close_write_failure_still_triggers_reconnect() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_open = Arc::clone(&calls);
+        let (client, _rx) = WebSocketClient::spawn_with(fast_config(), move || {
+            calls_open.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok((
+                FailingSink {
+                    fail_on: FailOn::Text,
+                },
+                Box::pin(futures_util::stream::pending()) as FakeRead,
+            )))
+        });
+        eventually("initial connect", || calls.load(Ordering::SeqCst) == 1).await;
+        client.send_text("hello").await.unwrap();
+        eventually("reconnect on non-close write error", || {
+            calls.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn replay_non_close_write_failure_returns_error() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let subs: Subscriptions = Arc::default();
+        cmd_tx.send(Message::Text("queued".into())).unwrap();
+        let mut sink = FailingSink {
+            fail_on: FailOn::Text,
+        };
+        let err = replay_subscriptions(&mut sink, &subs, &mut cmd_rx).await;
+        assert!(
+            err.is_err(),
+            "non-close write error during replay must error"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_failed_close_write_does_not_reconnect() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_open = Arc::clone(&calls);
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate_rx = Arc::new(Mutex::new(Some(gate_rx)));
+        let (client, _rx) = WebSocketClient::spawn_with(fast_config(), move || {
+            calls_open.fetch_add(1, Ordering::SeqCst);
+            let rx = gate_rx.lock().unwrap().take();
+            async move {
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok((
+                    FailingSink {
+                        fail_on: FailOn::Close,
+                    },
+                    Box::pin(futures_util::stream::pending()) as FakeRead,
+                ))
+            }
+        });
+        eventually("initial open started", || calls.load(Ordering::SeqCst) == 1).await;
+        client.close().await.unwrap();
+        gate_tx.send(()).unwrap();
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "reconnected after failed close write during replay"
+        );
     }
 }
