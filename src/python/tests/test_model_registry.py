@@ -3,27 +3,38 @@
 from __future__ import annotations
 
 import json as _json
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs as _parse_qs
 from urllib.parse import urlsplit as _urlsplit
 
 import pandas as pd
 import pytest
 
-try:
+from medusa.models.registry import ModelRegistry
+
+if TYPE_CHECKING:
     import mlflow
+    import mlflow.sklearn as mlflow_sklearn
+    from mlflow.tracking import MlflowClient
 
-    from medusa.models.registry import ModelRegistry
+    HAS_MLFLOW: bool = True
+else:
+    try:
+        import mlflow
+        import mlflow.sklearn as mlflow_sklearn
+        from mlflow.tracking import MlflowClient
 
-    HAS_MLFLOW = True
-except ImportError:
-    HAS_MLFLOW = False
+        HAS_MLFLOW = True
+    except ImportError:
+        HAS_MLFLOW = False
 
 
 @pytest.fixture
-def temp_mlruns() -> str:
+def temp_mlruns() -> Iterator[str]:
     """Create temporary MLflow tracking directory."""
     with TemporaryDirectory() as tmpdir:
         yield tmpdir
@@ -92,7 +103,7 @@ class TestModelRegistry:
             registry.log_artifact_from_dict(data, "config.json", run_id=run_id)
 
         # Verify artifact was logged
-        client = mlflow.tracking.MlflowClient(tracking_uri=registry.tracking_uri)
+        client = MlflowClient(tracking_uri=registry.tracking_uri)
         artifacts = client.list_artifacts(run_id)
         assert len(artifacts) > 0
         assert any(a.path == "config.json" for a in artifacts)
@@ -160,7 +171,7 @@ class TestModelRegistry:
         registry.delete_experiment(exp_id)
 
         # Verify experiment was deleted
-        client = mlflow.tracking.MlflowClient(tracking_uri=registry.tracking_uri)
+        client = MlflowClient(tracking_uri=registry.tracking_uri)
         exp = client.get_experiment(exp_id)
         assert exp.lifecycle_stage == "deleted"
 
@@ -216,7 +227,7 @@ class TestModelRegistry:
             run_id = active.info.run_id
             registry.log_artifact_from_dict({"ok": True}, "meta.json", run_id=run_id)
 
-        client = mlflow.tracking.MlflowClient(tracking_uri=explicit_uri)
+        client = MlflowClient(tracking_uri=explicit_uri)
         assert any(a.path == "meta.json" for a in client.list_artifacts(run_id))
         assert not (cwd_dir / "mlruns").exists()
 
@@ -281,7 +292,7 @@ class TestModelRegistry:
         legacy_dir = tmp_path / "legacy_mlruns"
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("legacy_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "alpha", "0.5")
@@ -302,7 +313,7 @@ class TestModelRegistry:
         legacy_dir = tmp_path / "legacy_mlruns_opt_in"
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("legacy_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "alpha", "0.5")
@@ -383,7 +394,9 @@ class TestModelRegistry:
                 return SimpleNamespace(experiment_id="winning-42")
 
             def create_experiment(self, name: str, artifact_location: str | None = None) -> str:
-                raise MlflowException("Experiment already exists", error_code=RESOURCE_ALREADY_EXISTS)
+                raise MlflowException(
+                    "Experiment already exists", error_code=RESOURCE_ALREADY_EXISTS
+                )
 
         monkeypatch.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
         monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
@@ -430,7 +443,9 @@ class TestModelRegistry:
             tracking_uri=store_dir.as_uri(),
         )
 
-        expected_uri = f"sqlite:///{quote((store_dir.resolve() / 'mlflow.db').as_posix(), safe='/:')}"
+        expected_uri = (
+            f"sqlite:///{quote((store_dir.resolve() / 'mlflow.db').as_posix(), safe='/:')}"
+        )
         assert registry.tracking_uri == expected_uri
         assert (store_dir / "mlflow.db").exists()
         assert not (tmp_path / "literal dir").exists()
@@ -502,7 +517,7 @@ class TestModelRegistry:
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("default_legacy_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "beta", "0.25")
@@ -539,7 +554,7 @@ class TestModelRegistry:
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("default_opt_in_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "gamma", "0.75")
@@ -562,7 +577,7 @@ class TestModelRegistry:
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("space_legacy_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "window", "20")
@@ -611,7 +626,7 @@ class TestModelRegistry:
 
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("broken_migration_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(run.info.run_id, "sharpe", 1.5)
@@ -661,7 +676,7 @@ class TestModelRegistry:
 
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("schema_only_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "alpha", "0.5")
@@ -705,7 +720,7 @@ class TestModelRegistry:
 
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("stale_staging_exp")
         legacy_run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(legacy_run.info.run_id, "sharpe", 1.2)
@@ -733,7 +748,7 @@ class TestModelRegistry:
         assert "overwrite" in msg.lower()
         assert staging_db.read_bytes() == b"stale-staging-artifact"
 
-        client = mlflow.tracking.MlflowClient(tracking_uri=migrated.tracking_uri)
+        client = MlflowClient(tracking_uri=migrated.tracking_uri)
         preserved = client.get_run(sqlite_only_run_id)
         assert preserved.data.params["source"] == "sqlite_only"
         assert preserved.data.metrics["sharpe"] == 2.9
@@ -760,7 +775,7 @@ class TestModelRegistry:
 
         self._assert_no_unsafe_shell_migration_command(str(exc_info.value))
         assert staging_db.read_bytes() == b"leftover"
-        client = mlflow.tracking.MlflowClient(tracking_uri=reg.tracking_uri)
+        client = MlflowClient(tracking_uri=reg.tracking_uri)
         assert client.get_run(run_id).data.metrics["sharpe"] == 3.1
 
     @pytest.mark.parametrize("use_default", [True, False])
@@ -784,7 +799,7 @@ class TestModelRegistry:
 
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("equal_count_exp")
         legacy_run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(legacy_run.info.run_id, "sharpe", 1.6)
@@ -846,7 +861,7 @@ class TestModelRegistry:
 
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         active_exp_id = legacy_client.create_experiment("active_exp")
         active_run = legacy_client.create_run(active_exp_id)
         legacy_client.log_metric(active_run.info.run_id, "sharpe", 1.4)
@@ -893,7 +908,7 @@ class TestModelRegistry:
         assert len(runs) == 1
         assert runs.iloc[0]["metrics.sharpe"] == 1.4
 
-        client = mlflow.tracking.MlflowClient(tracking_uri=migrated.tracking_uri)
+        client = MlflowClient(tracking_uri=migrated.tracking_uri)
         deleted_exp = client.get_experiment(deleted_exp_id)
         assert deleted_exp.lifecycle_stage == "deleted"
         if deleted_run_id is not None:
@@ -909,7 +924,7 @@ class TestModelRegistry:
         legacy_dir = tmp_path / "models_legacy"
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("models_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(run.info.run_id, "sharpe", 1.5)
@@ -999,7 +1014,7 @@ class TestModelRegistry:
         legacy_dir = tmp_path / "concurrent_legacy"
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=str(legacy_dir))
+        legacy_client = MlflowClient(tracking_uri=str(legacy_dir))
         exp_id = legacy_client.create_experiment("concurrent_legacy_exp")
         legacy_client.create_run(exp_id)
         monkeypatch.delenv("MLFLOW_ALLOW_FILE_STORE", raising=False)
@@ -1040,7 +1055,9 @@ class TestModelRegistry:
         assert len(reg.compare_runs(metric="sharpe")) == 1
 
         # Percent-encoded file:// URI with '?'
-        reg_file_uri = ModelRegistry(experiment_name="odd_file_uri_exp", tracking_uri=odd_dir.as_uri())
+        reg_file_uri = ModelRegistry(
+            experiment_name="odd_file_uri_exp", tracking_uri=odd_dir.as_uri()
+        )
         assert reg_file_uri.tracking_uri == reg.tracking_uri
         assert not (tmp_path / "odd").exists()
 
@@ -1070,7 +1087,7 @@ class TestModelRegistry:
         odd_legacy.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=odd_legacy.as_uri())
+        legacy_client = MlflowClient(tracking_uri=odd_legacy.as_uri())
         exp_id = legacy_client.create_experiment("odd_legacy_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(run.info.run_id, "sharpe", 2.7)
@@ -1144,7 +1161,7 @@ class TestModelRegistry:
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        legacy_client = MlflowClient(tracking_uri=legacy_dir.as_uri())
         exp_id = legacy_client.create_experiment("mixed_store_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "alpha", "0.3")
@@ -1192,7 +1209,7 @@ class TestModelRegistry:
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        legacy_client = MlflowClient(tracking_uri=legacy_dir.as_uri())
         exp_id = legacy_client.create_experiment("deleted_only_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(run.info.run_id, "sharpe", 0.9)
@@ -1284,7 +1301,7 @@ class TestModelRegistry:
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        legacy_client = MlflowClient(tracking_uri=legacy_dir.as_uri())
         exp_id = legacy_client.create_experiment("legacy_and_staging_exp")
         legacy_run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(legacy_run.info.run_id, "sharpe", 1.3)
@@ -1402,13 +1419,11 @@ class TestModelRegistry:
     ) -> None:
         from urllib.parse import quote
 
-        legacy_dir, _final_db, tracking_uri = self._setup_legacy_target(
-            tmp_path, monkeypatch, mode
-        )
+        legacy_dir, _final_db, tracking_uri = self._setup_legacy_target(tmp_path, monkeypatch, mode)
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        legacy_client = MlflowClient(tracking_uri=legacy_dir.as_uri())
         exp_id = legacy_client.create_experiment("artifact_migration_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "window", "15")
@@ -1445,7 +1460,7 @@ class TestModelRegistry:
         assert runs.iloc[0]["params.window"] == "15"
         assert runs.iloc[0]["metrics.sharpe"] == 2.3
 
-        client = mlflow.tracking.MlflowClient(tracking_uri=migrated.tracking_uri)
+        client = MlflowClient(tracking_uri=migrated.tracking_uri)
         artifacts = client.list_artifacts(run.info.run_id)
         assert any(a.path == "report.txt" for a in artifacts)
         downloaded = Path(client.download_artifacts(run.info.run_id, "report.txt"))
@@ -1471,9 +1486,7 @@ class TestModelRegistry:
     ) -> None:
         import medusa.models.registry as registry_mod
 
-        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(
-            tmp_path, monkeypatch, mode
-        )
+        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(tmp_path, monkeypatch, mode)
         if layout == "trashed_run_missing_exp_meta":
             target = legacy_dir / ".trash" / "12" / "run_abc"
             target.mkdir(parents=True)
@@ -1549,13 +1562,66 @@ class TestModelRegistry:
         with mlflow.start_run() as active:
             run_id = active.info.run_id
             reg.log_artifact_from_dict({"ok": True}, "hash_meta.json", run_id=run_id)
-        client = mlflow.tracking.MlflowClient(tracking_uri=encoded_uri)
+        client = MlflowClient(tracking_uri=encoded_uri)
         assert any(a.path == "hash_meta.json" for a in client.list_artifacts(run_id))
 
         staging = db_path.with_name(f"{db_path.name}.migrating")
         staging.write_bytes(b"stale")
         with pytest.raises(ValueError, match="migrating"):
             ModelRegistry(experiment_name="encoded_sqlite_hash", tracking_uri=encoded_uri)
+
+    @pytest.mark.parametrize("tracking_uri", ["sqlite:///~/store.db", "sqlite:///%7E/store.db"])
+    def test_sqlite_uri_tilde_path_checks_and_opens_literal_cwd_target(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        tracking_uri: str,
+    ) -> None:
+        import medusa.models.registry as registry_mod
+
+        fake_home = tmp_path / "home"
+        work_dir = tmp_path / "cwd"
+        fake_home.mkdir()
+        work_dir.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.chdir(work_dir)
+
+        literal_tilde_dir = work_dir / "~"
+        literal_tilde_dir.mkdir()
+        actual_db = literal_tilde_dir / "store.db"
+        actual_staging = literal_tilde_dir / "store.db.migrating"
+        actual_staging.write_bytes(b"stale-at-target")
+
+        def _forbid_open(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("SQLite must not open while stale staging exists at actual target")
+
+        with monkeypatch.context() as spy:
+            spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
+            spy.setattr(registry_mod, "MlflowClient", _forbid_open)
+            with pytest.raises(ValueError, match="migrating"):
+                ModelRegistry(experiment_name="tilde_staging", tracking_uri=tracking_uri)
+
+        assert actual_staging.read_bytes() == b"stale-at-target"
+        assert not actual_db.exists()
+        assert not (fake_home / "store.db").exists()
+
+        # Removing the target staging marker while leaving an unrelated marker in HOME
+        # proves SQLite URI checks target cwd/~/store.db rather than HOME/store.db.
+        actual_staging.unlink()
+        (fake_home / "store.db.migrating").write_bytes(b"unrelated-home-marker")
+
+        reg = ModelRegistry(experiment_name="tilde_live", tracking_uri=tracking_uri)
+        assert reg.tracking_uri == tracking_uri
+        assert actual_db.is_file()
+        assert not (fake_home / "store.db").exists()
+        assert not (fake_home / "artifacts").exists()
+
+        with mlflow.start_run() as active:
+            run_id = active.info.run_id
+            reg.log_artifact_from_dict({"ok": True}, "tilde_meta.json", run_id=run_id)
+        client = MlflowClient(tracking_uri=tracking_uri)
+        assert any(a.path == "tilde_meta.json" for a in client.list_artifacts(run_id))
+        assert (literal_tilde_dir / "artifacts").is_dir()
 
     @pytest.mark.parametrize("opt_in_value", ["true", "1"])
     def test_opt_in_rejects_experiment_and_entity_subdirectories(
@@ -1569,7 +1635,7 @@ class TestModelRegistry:
         legacy_dir = tmp_path / "legacy_root"
         legacy_dir.mkdir()
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        legacy_client = MlflowClient(tracking_uri=legacy_dir.as_uri())
         exp_id = legacy_client.create_experiment("parent_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_metric(run.info.run_id, "sharpe", 1.8)
@@ -1628,9 +1694,7 @@ class TestModelRegistry:
     ) -> None:
         import medusa.models.registry as registry_mod
 
-        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(
-            tmp_path, monkeypatch, mode
-        )
+        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(tmp_path, monkeypatch, mode)
         data_dir = legacy_dir / rel_dir
         data_dir.mkdir(parents=True)
         (data_dir / filename).write_text("0.42\n", encoding="utf-8")
@@ -1713,9 +1777,7 @@ class TestModelRegistry:
     ) -> None:
         import medusa.models.registry as registry_mod
 
-        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(
-            tmp_path, monkeypatch, mode
-        )
+        legacy_dir, final_db, tracking_uri = self._setup_legacy_target(tmp_path, monkeypatch, mode)
         legacy_dir.mkdir()
 
         def _failing_scandir(_path: object) -> object:
@@ -1757,7 +1819,9 @@ class TestModelRegistry:
                 spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
                 spy.setattr(registry_mod, "MlflowClient", _forbid_open)
                 with pytest.raises(PermissionError):
-                    ModelRegistry(experiment_name="chmod_root_exp", tracking_uri=str(unreadable_root))
+                    ModelRegistry(
+                        experiment_name="chmod_root_exp", tracking_uri=str(unreadable_root)
+                    )
         finally:
             unreadable_root.chmod(0o700)
         assert not (unreadable_root / "mlflow.db").exists()
@@ -1817,7 +1881,7 @@ class TestModelRegistry:
         assert not (store_dir / ".trash").exists()
 
         sqlite_uri = f"sqlite:///{quote((store_dir / 'mlflow.db').resolve().as_posix(), safe='/:')}"
-        client = mlflow.tracking.MlflowClient(tracking_uri=sqlite_uri)
+        client = MlflowClient(tracking_uri=sqlite_uri)
         preserved = client.get_run(run_id)
         assert preserved.data.params["source"] == "sqlite"
         assert preserved.data.metrics["sharpe"] == 3.4
@@ -1910,9 +1974,7 @@ class TestModelRegistry:
             tracking_uri = f"sqlite:///{quote(alias_db.as_posix(), safe='/:')}"
 
         def _forbid_open(*_args: object, **_kwargs: object) -> None:
-            raise AssertionError(
-                "Must not open SQLite when symlinked DB target has stale staging"
-            )
+            raise AssertionError("Must not open SQLite when symlinked DB target has stale staging")
 
         with monkeypatch.context() as spy:
             spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
@@ -1932,7 +1994,7 @@ class TestModelRegistry:
                 ModelRegistry(experiment_name="real_sqlite_exp", tracking_uri=tracking_uri)
 
         real_uri = f"sqlite:///{quote(real_db.resolve().as_posix(), safe='/:')}"
-        client = mlflow.tracking.MlflowClient(tracking_uri=real_uri)
+        client = MlflowClient(tracking_uri=real_uri)
         preserved = client.get_run(run_id)
         assert preserved.data.params["origin"] == "real_db"
         assert preserved.data.metrics["sharpe"] == 2.6
@@ -1976,9 +2038,7 @@ class TestModelRegistry:
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
 
         def _forbid_open(*_args: object, **_kwargs: object) -> None:
-            raise AssertionError(
-                "Must not switch SQLite store to FileStore on unrelated meta.yaml"
-            )
+            raise AssertionError("Must not switch SQLite store to FileStore on unrelated meta.yaml")
 
         with monkeypatch.context() as spy:
             spy.setattr(registry_mod.mlflow, "set_tracking_uri", _forbid_open)
@@ -1990,7 +2050,7 @@ class TestModelRegistry:
         assert not (store_dir / "0").exists()
 
         sqlite_uri = f"sqlite:///{quote((store_dir / 'mlflow.db').resolve().as_posix(), safe='/:')}"
-        client = mlflow.tracking.MlflowClient(tracking_uri=sqlite_uri)
+        client = MlflowClient(tracking_uri=sqlite_uri)
         preserved = client.get_run(run_id)
         assert preserved.data.params["source"] == "sqlite"
         assert preserved.data.metrics["sharpe"] == 3.7
@@ -2006,7 +2066,7 @@ class TestModelRegistry:
         legacy_dir.mkdir()
 
         monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", opt_in_value)
-        legacy_client = mlflow.tracking.MlflowClient(tracking_uri=legacy_dir.as_uri())
+        legacy_client = MlflowClient(tracking_uri=legacy_dir.as_uri())
         exp_id = legacy_client.create_experiment("demand_exp")
         run = legacy_client.create_run(exp_id)
         legacy_client.log_param(run.info.run_id, "horizon", "5")
@@ -2085,7 +2145,7 @@ class TestModelRegistry:
 
         store_c.mkdir()
         distractor_uri = f"sqlite:///{(store_c / 'mlflow.db').resolve().as_posix()}"
-        distractor_client = mlflow.tracking.MlflowClient(tracking_uri=distractor_uri)
+        distractor_client = MlflowClient(tracking_uri=distractor_uri)
         distractor_client.create_experiment(
             "distractor_exp",
             artifact_location=(store_c / "artifacts").resolve().as_uri(),
@@ -2129,9 +2189,9 @@ class TestModelRegistry:
             model_name="strategy_model",
         )
 
-        client_a = mlflow.tracking.MlflowClient(tracking_uri=reg_a.tracking_uri)
-        client_b = mlflow.tracking.MlflowClient(tracking_uri=reg_b.tracking_uri)
-        client_c = mlflow.tracking.MlflowClient(tracking_uri=distractor_uri)
+        client_a = MlflowClient(tracking_uri=reg_a.tracking_uri)
+        client_b = MlflowClient(tracking_uri=reg_b.tracking_uri)
+        client_c = MlflowClient(tracking_uri=distractor_uri)
 
         runs_a = client_a.search_runs(experiment_ids=[reg_a.experiment_id])
         runs_b = client_b.search_runs(experiment_ids=[reg_b.experiment_id])
@@ -2201,7 +2261,7 @@ class TestModelRegistry:
         reg_a = ModelRegistry(experiment_name="lm_exp_a", tracking_uri=str(store_a))
         with mlflow.start_run() as run_a:
             mlflow.log_metric("sharpe_ratio", 4.2)
-            mlflow.sklearn.log_model(self._constant_model(42.0), name="legacy_lm")
+            mlflow_sklearn.log_model(self._constant_model(42.0), name="legacy_lm")
             run_a_id = run_a.info.run_id
 
         reg_b = ModelRegistry(experiment_name="lm_exp_b", tracking_uri=str(store_b))
@@ -2233,8 +2293,8 @@ class TestModelRegistry:
         reg_a_other_exp = ModelRegistry(experiment_name="art_exp_a2", tracking_uri=str(store_a))
         reg_b = ModelRegistry(experiment_name="art_exp_b", tracking_uri=str(store_b))
 
-        client_a = mlflow.tracking.MlflowClient(tracking_uri=reg_a.tracking_uri)
-        client_b = mlflow.tracking.MlflowClient(tracking_uri=reg_b.tracking_uri)
+        client_a = MlflowClient(tracking_uri=reg_a.tracking_uri)
+        client_b = MlflowClient(tracking_uri=reg_b.tracking_uri)
 
         # Legacy 2-arg call fails closed with migration guidance (no implicit active-run fallback).
         with pytest.raises(ValueError, match="explicit keyword argument 'run_id'"):
@@ -2255,7 +2315,9 @@ class TestModelRegistry:
         mlflow.set_tracking_uri(reg_b.tracking_uri)
         mlflow.set_experiment(reg_b.experiment_name)
         with mlflow.start_run() as active_b:
-            reg_a.log_artifact_from_dict({"source": "explicit_a"}, "explicit_a.json", run_id=run_a_id)
+            reg_a.log_artifact_from_dict(
+                {"source": "explicit_a"}, "explicit_a.json", run_id=run_a_id
+            )
             active_b_id = active_b.info.run_id
 
         artifact_file = Path(client_a.download_artifacts(run_a_id, "explicit_a.json"))
@@ -2265,12 +2327,16 @@ class TestModelRegistry:
 
         # Run in the same store but a different experiment is rejected.
         with pytest.raises(ValueError, match="belongs to experiment"):
-            reg_a.log_artifact_from_dict({"source": "wrong_exp"}, "wrong_exp.json", run_id=run_a2_id)
+            reg_a.log_artifact_from_dict(
+                {"source": "wrong_exp"}, "wrong_exp.json", run_id=run_a2_id
+            )
         assert client_a.list_artifacts(run_a2_id) == []
 
         # Foreign-store run_id is rejected without contaminating store_b.
         with pytest.raises(ValueError, match="does not belong"):
-            reg_a.log_artifact_from_dict({"source": "wrong_store"}, "wrong_store.json", run_id=run_b_id)
+            reg_a.log_artifact_from_dict(
+                {"source": "wrong_store"}, "wrong_store.json", run_id=run_b_id
+            )
         assert client_b.list_artifacts(run_b_id) == []
 
     def test_concurrent_two_store_init_and_logging_stay_isolated(
@@ -2321,8 +2387,8 @@ class TestModelRegistry:
         assert pred_a == pytest.approx(12.0)
         assert pred_b == pytest.approx(102.0)
 
-        client_a = mlflow.tracking.MlflowClient(tracking_uri=reg_a.tracking_uri)
-        client_b = mlflow.tracking.MlflowClient(tracking_uri=reg_b.tracking_uri)
+        client_a = MlflowClient(tracking_uri=reg_a.tracking_uri)
+        client_b = MlflowClient(tracking_uri=reg_b.tracking_uri)
         assert client_a.get_experiment_by_name("exp_b") is None
         assert client_b.get_experiment_by_name("exp_a") is None
         assert set(reg_a.compare_runs(metric="sharpe_ratio")["run_id"]) == set(run_ids_a)
@@ -2411,7 +2477,7 @@ class TestModelRegistry:
             reg_a.register_model(run_a, "model", "shared_prod", stage="production")
             reg_b.register_model(run_b, "model", "shared_prod", stage="production")
 
-            client_c = mlflow.tracking.MlflowClient(tracking_uri=uri_c, registry_uri=uri_c)
+            client_c = MlflowClient(tracking_uri=uri_c, registry_uri=uri_c)
             assert client_c.search_registered_models() == []
             assert list(reg_a.list_registered_models()["run_id"]) == [run_a]
             assert list(reg_b.list_registered_models()["run_id"]) == [run_b]
@@ -2439,7 +2505,7 @@ class TestModelRegistry:
         import medusa.models.registry as registry_mod
 
         saved_model_dir = tmp_path / "saved_sk"
-        mlflow.sklearn.save_model(self._constant_model(77.0), str(saved_model_dir))
+        mlflow_sklearn.save_model(self._constant_model(77.0), str(saved_model_dir))
         downloaded_uris: list[str] = []
 
         class _RemoteClient:
@@ -2481,7 +2547,7 @@ class TestModelRegistry:
         monkeypatch.setattr(registry_mod, "MlflowClient", _RemoteClient)
         monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
         monkeypatch.setattr(
-            registry_mod.mlflow.artifacts,
+            registry_mod.mlflow_artifacts,
             "download_artifacts",
             _mlflow_210_download_artifacts,
         )
@@ -2517,7 +2583,7 @@ class TestModelRegistry:
         import medusa.models.registry as registry_mod
 
         model_dir_a = tmp_path / "server_a_model"
-        mlflow.sklearn.save_model(self._constant_model(55.0), str(model_dir_a))
+        mlflow_sklearn.save_model(self._constant_model(55.0), str(model_dir_a))
         rel_root = "1/run_a/artifacts/model"
         hits_a: list[str] = []
         hits_b: list[str] = []
@@ -2765,7 +2831,7 @@ class TestModelRegistry:
         def _interrupt_save(*_args: object, **_kwargs: object) -> None:
             raise KeyboardInterrupt("simulated interrupt")
 
-        monkeypatch.setattr(registry_mod.mlflow.sklearn, "save_model", _interrupt_save)
+        monkeypatch.setattr(registry_mod.mlflow_sklearn, "save_model", _interrupt_save)
 
         with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
             reg.log_training_run(
@@ -3003,7 +3069,9 @@ class TestModelRegistry:
             tracking_uri=str(tmp_path / "compat_repo_store"),
         )
         run = SimpleNamespace(
-            info=SimpleNamespace(artifact_uri=(tmp_path / "compat_repo_store" / "artifacts").as_uri())
+            info=SimpleNamespace(
+                artifact_uri=(tmp_path / "compat_repo_store" / "artifacts").as_uri()
+            )
         )
         monkeypatch.setattr(registry_mod, "get_artifact_repository", _strict_1arg_get_repo)
 
@@ -3127,7 +3195,7 @@ class TestModelRegistry:
         monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
         assert self._install_dbfs_transport_spies(monkeypatch, _forbid_sdk_repo) > 0
         monkeypatch.setattr(
-            registry_mod.mlflow.artifacts,
+            registry_mod.mlflow_artifacts,
             "download_artifacts",
             _forbid_download,
         )
@@ -3243,7 +3311,7 @@ class TestModelRegistry:
         monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
         assert self._install_dbfs_transport_spies(monkeypatch, _forbid_sdk_repo) > 0
         monkeypatch.setattr(
-            registry_mod.mlflow.artifacts,
+            registry_mod.mlflow_artifacts,
             "download_artifacts",
             _forbid_download,
         )
@@ -3304,6 +3372,91 @@ class TestModelRegistry:
 
         assert elapsed < 2.0
         assert events == ["server_close"]
+
+    def test_register_model_raises_mlflow_exception_when_run_artifact_uri_missing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mlflow.exceptions import MlflowException
+
+        import medusa.models.registry as registry_mod
+
+        run_uuid = "d" * 32
+        run_obj = SimpleNamespace(
+            info=SimpleNamespace(
+                run_id=run_uuid,
+                experiment_id="1",
+                status="FINISHED",
+                start_time=0,
+                artifact_uri=None,
+            ),
+            data=SimpleNamespace(params={}, metrics={}, tags={}),
+            outputs=None,
+        )
+
+        monkeypatch.setattr(
+            registry_mod,
+            "MlflowClient",
+            lambda tracking_uri, registry_uri=None: _ProxiedRunClient(
+                tracking_uri,
+                registry_uri,
+                run_obj=run_obj,
+            ),
+        )
+        monkeypatch.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+
+        reg = ModelRegistry(experiment_name="missing_uri_exp", tracking_uri="http://127.0.0.1:5000")
+
+        with pytest.raises(MlflowException, match="Unable to find model 'model'"):
+            reg.register_model(run_uuid, "model", "prod_model", stage="production")
+
+    def test_list_registered_models_handles_none_latest_versions(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import medusa.models.registry as registry_mod
+
+        class _RegisteredModelsClient:
+            def __init__(self, tracking_uri: str, registry_uri: str | None = None) -> None:
+                self.tracking_uri = tracking_uri
+                self.registry_uri = registry_uri
+
+            def get_experiment_by_name(self, name: str) -> SimpleNamespace:
+                return SimpleNamespace(experiment_id="1", name=name)
+
+            def search_registered_models(self) -> list[SimpleNamespace]:
+                return [
+                    SimpleNamespace(name="empty_model", latest_versions=None),
+                    SimpleNamespace(
+                        name="active_model",
+                        latest_versions=[
+                            SimpleNamespace(
+                                version="2",
+                                current_stage="Production",
+                                run_id="run-2",
+                            )
+                        ],
+                    ),
+                ]
+
+        monkeypatch.setattr(registry_mod, "MlflowClient", _RegisteredModelsClient)
+        monkeypatch.setattr(registry_mod.mlflow, "set_tracking_uri", lambda _uri: None)
+        monkeypatch.setattr(registry_mod.mlflow, "set_experiment", lambda _name: None)
+
+        reg = ModelRegistry(experiment_name="reg_models_exp", tracking_uri="http://127.0.0.1:5000")
+
+        df = reg.list_registered_models()
+
+        assert len(df) == 1
+        assert df.iloc[0]["name"] == "active_model"
+        assert df.iloc[0]["version"] == "2"
+        assert df.iloc[0]["stage"] == "Production"
+        assert df.iloc[0]["run_id"] == "run-2"
 
 
 def test_registry_import_error() -> None:
@@ -3369,7 +3522,7 @@ class _ProxiedRunClient:
 class _ArtifactProxyHandler(BaseHTTPRequestHandler):
     _prefix = "/api/2.0/mlflow-artifacts/artifacts"
 
-    def log_message(self, *_args: object) -> None:
+    def log_message(self, *_args: object, **_kwargs: object) -> None:
         return None
 
     def _send_json(self, payload: dict[str, object]) -> None:

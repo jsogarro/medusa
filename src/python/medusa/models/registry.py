@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
 from urllib.request import url2pathname
 
@@ -29,18 +29,33 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
-try:
+if TYPE_CHECKING:
     import mlflow
-    import mlflow.pytorch
+    import mlflow.artifacts as mlflow_artifacts
+    import mlflow.pytorch as mlflow_pytorch
+    import mlflow.sklearn as mlflow_sklearn
     from mlflow.entities import Metric, Param, RunTag
     from mlflow.exceptions import MlflowException
     from mlflow.models import Model
     from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
     from mlflow.tracking import MlflowClient
 
-    HAS_MLFLOW = True
-except ImportError:
-    HAS_MLFLOW = False
+    HAS_MLFLOW: bool = True
+else:
+    try:
+        import mlflow
+        import mlflow.artifacts as mlflow_artifacts
+        import mlflow.pytorch as mlflow_pytorch
+        import mlflow.sklearn as mlflow_sklearn
+        from mlflow.entities import Metric, Param, RunTag
+        from mlflow.exceptions import MlflowException
+        from mlflow.models import Model
+        from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
+        from mlflow.tracking import MlflowClient
+
+        HAS_MLFLOW = True
+    except ImportError:
+        HAS_MLFLOW = False
 
 _INIT_THREAD_LOCKS_GUARD = threading.Lock()
 _INIT_THREAD_LOCKS: dict[Path, threading.Lock] = {}
@@ -71,10 +86,14 @@ def _join_artifact_uri(base_uri: str, artifact_path: str) -> str:
     if scheme == "file":
         encoded = quote(cleaned, safe="/")
         joined_path = f"{parsed.path.rstrip('/')}/{encoded}"
-        return urlunsplit((parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment))
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment)
+        )
     if parsed.scheme:
         joined_path = f"{parsed.path.rstrip('/')}/{cleaned}"
-        return urlunsplit((parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment))
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment)
+        )
     return f"{base_uri.rstrip('/')}/{cleaned}"
 
 
@@ -128,7 +147,8 @@ def _raw_local_sqlite_db_path(tracking_uri: str) -> Path | None:
     raw_path = tracking_uri[10:].split("?", 1)[0]
     if not raw_path or raw_path == ":memory:":
         return None
-    return Path(unquote(raw_path)).expanduser()
+    # SQLAlchemy opens SQLite URI paths literally without shell '~' expansion.
+    return Path(unquote(raw_path))
 
 
 def _local_sqlite_db_path(tracking_uri: str) -> Path | None:
@@ -188,16 +208,12 @@ def _is_allowed_sqlite_store_entry(entry: os.DirEntry[str], db_name: str) -> boo
         return True
     if entry.is_symlink():
         return False
-    return (
-        name
-        in {
-            f"{db_name}-wal",
-            f"{db_name}-shm",
-            f"{db_name}-journal",
-            f".{db_name}.init.lock",
-        }
-        or name.startswith(f"{db_name}.migrating")
-    )
+    return name in {
+        f"{db_name}-wal",
+        f"{db_name}-shm",
+        f"{db_name}-journal",
+        f".{db_name}.init.lock",
+    } or name.startswith(f"{db_name}.migrating")
 
 
 def _read_meta_yaml(meta_path: Path) -> dict[str, Any] | None:
@@ -564,10 +580,10 @@ class ModelRegistry:
             pytorch_dir = Path(tmpdir) / "pytorch"
             sklearn_dir = Path(tmpdir) / "sklearn"
             try:
-                mlflow.pytorch.save_model(model, str(pytorch_dir))
+                mlflow_pytorch.save_model(model, str(pytorch_dir))
                 model_dir = pytorch_dir
             except (MlflowException, TypeError, ValueError, RuntimeError):
-                mlflow.sklearn.save_model(model, str(sklearn_dir))
+                mlflow_sklearn.save_model(model, str(sklearn_dir))
                 model_dir = sklearn_dir
             artifact_repo.log_artifacts(str(model_dir), artifact_path=model_name)
 
@@ -589,17 +605,20 @@ class ModelRegistry:
         if logged_model is not None:
             self._bind_artifact_uri(logged_model.artifact_location)
             return logged_model.artifact_location, logged_model.model_id
+        artifact_uri = run.info.artifact_uri
+        if not artifact_uri:
+            raise MlflowException(f"Unable to find model '{model_name}' under run '{run_id}'")
         artifact_repo = self._run_artifact_repo(run)
         if artifact_repo.list_artifacts(model_name):
-            return _join_artifact_uri(run.info.artifact_uri, model_name), None
+            return _join_artifact_uri(artifact_uri, model_name), None
         raise MlflowException(f"Unable to find model '{model_name}' under run '{run_id}'")
 
     @staticmethod
     def _load_model_from_local_path(local_model_path: str) -> Any:
         flavors = Model.load(local_model_path).flavors
         if "pytorch" in flavors:
-            return mlflow.pytorch.load_model(local_model_path)
-        return mlflow.sklearn.load_model(local_model_path)
+            return mlflow_pytorch.load_model(local_model_path)
+        return mlflow_sklearn.load_model(local_model_path)
 
     def _bind_artifact_uri(self, artifact_uri: str) -> str:
         scheme = urlsplit(artifact_uri).scheme.lower()
@@ -625,7 +644,7 @@ class ModelRegistry:
                 local_model_path = str(Path(tmpdir) / "model")
                 shutil.copytree(src_dir, local_model_path)
             else:
-                local_model_path = mlflow.artifacts.download_artifacts(
+                local_model_path = mlflow_artifacts.download_artifacts(
                     artifact_uri=bound_uri,
                     dst_path=tmpdir,
                     tracking_uri=self.tracking_uri,
@@ -663,9 +682,7 @@ class ModelRegistry:
             metric_entities = [
                 Metric(key, float(value), timestamp_ms, 0) for key, value in metrics.items()
             ]
-            tag_entities = (
-                [RunTag(key, str(value)) for key, value in tags.items()] if tags else []
-            )
+            tag_entities = [RunTag(key, str(value)) for key, value in tags.items()] if tags else []
             if param_entities or metric_entities or tag_entities:
                 self.client.log_batch(
                     run_id=run_id,
@@ -886,7 +903,7 @@ class ModelRegistry:
 
         data = []
         for model in models:
-            for version in model.latest_versions:
+            for version in model.latest_versions or []:
                 data.append(
                     {
                         "name": model.name,
