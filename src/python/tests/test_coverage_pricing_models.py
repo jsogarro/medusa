@@ -441,13 +441,20 @@ class TestCovarianceEstimator:
 
         corr = CovarianceEstimator.correlation_from_covariance(cov)
 
+        corr_aa = corr.loc["A", "A"]
+        corr_bb = corr.loc["B", "B"]
+        corr_ab = corr.loc["A", "B"]
+        assert isinstance(corr_aa, (float, np.floating))
+        assert isinstance(corr_bb, (float, np.floating))
+        assert isinstance(corr_ab, (float, np.floating))
+
         # Diagonal should be 1.0
-        assert abs(corr.loc["A", "A"] - 1.0) < 1e-10
-        assert abs(corr.loc["B", "B"] - 1.0) < 1e-10
+        assert abs(float(corr_aa) - 1.0) < 1e-10
+        assert abs(float(corr_bb) - 1.0) < 1e-10
 
         # Off-diagonal correlation = cov / (std_a * std_b)
         expected_corr = 0.02 / (0.2 * 0.3)
-        assert abs(corr.loc["A", "B"] - expected_corr) < 1e-6
+        assert abs(float(corr_ab) - expected_corr) < 1e-6
 
 
 class TestRiskDecomposition:
@@ -793,8 +800,9 @@ class TestModelRegistry:
         tracking_uri = str(tmp_path / "mlruns")
         registry = ModelRegistry(experiment_name="test_exp", tracking_uri=tracking_uri)
 
+        expected_uri = f"sqlite:///{(tmp_path / 'mlruns' / 'mlflow.db').resolve().as_posix()}"
         assert registry.experiment_name == "test_exp"
-        assert registry.tracking_uri == tracking_uri
+        assert registry.tracking_uri == expected_uri
         assert registry.experiment_id is not None
 
     def test_log_training_run(self, tmp_path) -> None:
@@ -886,11 +894,8 @@ class TestModelRegistry:
         tracking_uri = str(tmp_path / "mlruns")
         registry = ModelRegistry(experiment_name="test", tracking_uri=tracking_uri)
 
-        # Start a run and log artifact
-        import mlflow
-
-        with mlflow.start_run():
-            registry.log_artifact_from_dict({"key": "value"}, "test.json")
+        run_id = registry.log_training_run(model={"m": 1}, params={"k": "v"}, metrics={"m": 1.0})
+        registry.log_artifact_from_dict({"key": "value"}, "test.json", run_id=run_id)
 
 
 # ============================================================================

@@ -330,9 +330,11 @@ stub.submitOrder:{[pair;orderType;side;price;quantity]
 / @param baseCurrency symbol - Base currency
 / @param quoteCurrency symbol - Quote currency
 / @return dict - Match result
-stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
-  ord:first select from stub.orders where orderId=orderId;
-  if[0 = count ord; '"Order not found"];
+stub.matchOrder:{[oid;baseCurrency;quoteCurrency]
+  if[not -7h=type oid; '"Invalid order ID: expected long"];
+  rows:select from stub.orders where orderId=oid;
+  if[0 = count rows; '"Order not found"];
+  ord:first rows;
   if[not ord[`status] in `open`partially_filled; :()];
 
   / Get current orderbook
@@ -374,7 +376,7 @@ stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
 
       fee:fillQty * fillPrice * (stub.config`feeRate);
       stub.fills::stub.fills,enlist `fillId`orderId`price`quantity`fee`timestamp!(
-        fillId;orderId;fillPrice;fillQty;fee;.z.p
+        fillId;oid;fillPrice;fillQty;fee;.z.p
       );
 
       / Update stub.balances
@@ -407,7 +409,7 @@ stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
     `open
   ];
 
-  stub.orders::update filled:newFilled, status:newStatus from stub.orders where orderId=orderId;
+  stub.orders::update filled:newFilled, status:newStatus from stub.orders where orderId=oid;
 
   `filled`remaining!(newFilled;.qg.toVolume[remaining])
  };
@@ -415,9 +417,11 @@ stub.matchOrder:{[orderId;baseCurrency;quoteCurrency]
 / Cancel order
 / @param orderId long - Order ID
 / @return dict - Cancelled order
-stub.cancelOrder:{[orderId]
-  ord:first select from stub.orders where orderId=orderId;
-  if[0 = count ord; '"Order not found"];
+stub.cancelOrder:{[oid]
+  if[not -7h=type oid; '"Invalid order ID: expected long"];
+  rows:select from stub.orders where orderId=oid;
+  if[0 = count rows; '"Order not found"];
+  ord:first rows;
   if[not ord[`status] in `open`partially_filled;
     '"Cannot stub.cancel order in status: ",string ord`status
   ];
@@ -445,9 +449,9 @@ stub.cancelOrder:{[orderId]
   ];
 
   / Update status
-  stub.orders::update status:`cancelled from stub.orders where orderId=orderId;
+  stub.orders::update status:`cancelled from stub.orders where orderId=oid;
 
-  `orderId`status!(orderId;`cancelled)
+  `orderId`status!(oid;`cancelled)
  };
 
 // ============================================================================
@@ -492,20 +496,22 @@ stub.getPosition:{[pair]
 // REGISTRATION
 // ============================================================================
 
-/ Register stub exchange implementation
-stub.registerStub:{[]
-  / Create implementation dict
-  impl:`stub.placeOrder`stub.cancelOrder`stub.getBalance`stub.getOrderbook`stub.getOpenOrders`stub.getPosition!(
+/ Build stub exchange implementation dictionary
+stub.implementation:{[]
+  `placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition!(
     stub.placeOrder;
     stub.cancel;
     stub.getBalance;
     stub.getOrderbook;
     stub.getOpenOrders;
     stub.getPosition
-  );
+  )
+ };
 
-  / Register with registry
-  .exchange.registry.register[`stub;impl];
+/ Register stub exchange implementation
+stub.registerStub:{[]
+  if[not .qg.isValidExchange[`stub]; .qg.EXCHANGES::distinct .qg.EXCHANGES,`stub];
+  .exchange.registry.register[`stub;stub.implementation[]]
  };
 
 \d .

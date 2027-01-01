@@ -85,9 +85,9 @@ initRealtimePnL:{[]
 
 / Calculate realized P&L for a fill using FIFO accounting
 / Returns: realized P&L (float)
-calculateRealizedPnL:{[strategy;sym;side;qty;price]
+calculateRealizedPnL:{[strat;sy;side;qty;price]
   / Get current position
-  pos:first select from .schema.position where strategy=strategy, sym=sym;
+  pos:first select from .schema.position where strategy=strat, sym=sy;
 
   / If no position exists, this is an opening trade (realized P&L = 0)
   if[()~pos; :0.0];
@@ -96,11 +96,11 @@ calculateRealizedPnL:{[strategy;sym;side;qty;price]
   avgEntry:pos`avgEntryPrice;
 
   / If opening position (same sign as side), no realized P&L
-  if[currentQty * $[side=`buy;1;-1] >= 0; :0.0];
+  if[(currentQty * $[side=`buy;1;-1]) >= 0; :0.0];
 
   / Closing or reducing position — calculate realized P&L
   / FIFO: realized on the quantity being closed
-  closedQty:min[qty; abs currentQty];
+  closedQty:qty & abs currentQty;
   exitPrice:price;
   entryPrice:avgEntry;
 

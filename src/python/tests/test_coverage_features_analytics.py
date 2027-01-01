@@ -622,8 +622,95 @@ class TestPortfolioOptimizer:
             # Should have same length as assets
             assert len(weights) == better_returns.shape[1]
 
-        except (ImportError, TypeError, AttributeError) as e:
+        except ImportError as e:
             pytest.skip(f"Portfolio optimization not available: {e}")
+
+    def test_mean_variance_methods_and_annual_risk_free_rate(self, sample_returns):
+        """Mean-variance supports Classic objectives, annual rf scaling, and infeasible errors."""
+        try:
+            import riskfolio
+        except ImportError:
+            pytest.skip("riskfolio library not available")
+
+        from unittest.mock import patch
+
+        from medusa.analytics.portfolio import PortfolioOptimizer
+
+        np.random.seed(42)
+        n = 252
+        returns = pd.DataFrame(
+            np.column_stack([np.random.randn(n) * 0.01 + 0.0005 * (i + 1) for i in range(5)]),
+            index=sample_returns.index,
+            columns=sample_returns.columns,
+        )
+
+        recorded_calls: list[dict[str, object]] = []
+        original_optimization = riskfolio.Portfolio.optimization
+
+        def spy_optimization(port, *args, **kwargs):
+            recorded_calls.append(dict(kwargs))
+            return original_optimization(port, *args, **kwargs)
+
+        expected_objectives = {
+            "MV": "Sharpe",
+            "Sharpe": "Sharpe",
+            "MinRisk": "MinRisk",
+            "MaxRet": "MaxRet",
+        }
+
+        with patch.object(riskfolio.Portfolio, "optimization", spy_optimization):
+            for method, expected_obj in expected_objectives.items():
+                weights = PortfolioOptimizer.mean_variance(
+                    returns,
+                    method=method,
+                    risk_measure="MV",
+                    risk_free_rate=0.02,
+                )
+                assert isinstance(weights, pd.Series)
+                assert list(weights.index) == list(returns.columns)
+                assert abs(weights.sum() - 1.0) < 1e-4
+                assert (weights >= -1e-6).all()
+                assert recorded_calls[-1]["model"] == "Classic"
+                assert recorded_calls[-1]["obj"] == expected_obj
+                assert recorded_calls[-1]["rf"] == pytest.approx(0.02 / 252, rel=1e-12)
+
+            min_risk = PortfolioOptimizer.mean_variance(returns, method="MinRisk")
+            max_ret = PortfolioOptimizer.mean_variance(returns, method="MaxRet")
+            cov = returns.cov().to_numpy()
+            min_var = float(min_risk.to_numpy() @ cov @ min_risk.to_numpy())
+            max_ret_var = float(max_ret.to_numpy() @ cov @ max_ret.to_numpy())
+            assert min_var <= max_ret_var + 1e-12
+
+            crypto_weights = PortfolioOptimizer.mean_variance(
+                returns,
+                method="MV",
+                risk_free_rate=0.02,
+                periods=365,
+            )
+            assert abs(crypto_weights.sum() - 1.0) < 1e-4
+            assert recorded_calls[-1]["model"] == "Classic"
+            assert recorded_calls[-1]["obj"] == "Sharpe"
+            assert recorded_calls[-1]["rf"] == pytest.approx(0.02 / 365, rel=1e-12)
+
+        with pytest.raises(ValueError, match="feasible"):
+            PortfolioOptimizer.mean_variance(returns, method="MV", risk_free_rate=50.0)
+
+        with pytest.raises(ValueError):
+            PortfolioOptimizer.mean_variance(returns, method="INVALID")
+
+    @pytest.mark.parametrize(
+        "bad_periods", [0, -1, -252, float("nan"), float("inf"), float("-inf"), False, True]
+    )
+    def test_mean_variance_rejects_invalid_periods(self, sample_returns, bad_periods):
+        """periods must be finite and strictly positive before scaling risk_free_rate."""
+        from medusa.analytics.portfolio import PortfolioOptimizer
+
+        with pytest.raises(ValueError, match="periods"):
+            PortfolioOptimizer.mean_variance(
+                sample_returns,
+                risk_free_rate=0.02,
+                periods=bad_periods,
+            )
 
     def test_risk_parity(self, sample_returns):
         """Test risk parity optimization."""
@@ -638,6 +725,38 @@ class TestPortfolioOptimizer:
 
         except ImportError:
             pytest.skip("riskfolio library not available")
+
+    def test_risk_parity_single_asset_returns_series(self, sample_returns):
+        """Single-asset risk parity preserves a Series instead of collapsing to a scalar."""
+        try:
+            import riskfolio  # noqa: F401
+        except ImportError:
+            pytest.skip("riskfolio library not available")
+
+        from medusa.analytics.portfolio import PortfolioOptimizer
+
+        weights = PortfolioOptimizer.risk_parity(sample_returns[["asset_0"]], risk_measure="MV")
+
+        assert isinstance(weights, pd.Series)
+        assert list(weights.index) == ["asset_0"]
+        assert weights.iloc[0] == pytest.approx(1.0, abs=1e-4)
+
+    def test_risk_parity_infeasible_raises_value_error(self, sample_returns):
+        """Infeasible risk parity optimization raises ValueError instead of AttributeError."""
+        try:
+            import riskfolio
+        except ImportError:
+            pytest.skip("riskfolio library not available")
+
+        from unittest.mock import patch
+
+        from medusa.analytics.portfolio import PortfolioOptimizer
+
+        with (
+            patch.object(riskfolio.Portfolio, "rp_optimization", return_value=None),
+            pytest.raises(ValueError, match="feasible"),
+        ):
+            PortfolioOptimizer.risk_parity(sample_returns, risk_measure="MV")
 
     def test_hierarchical_risk_parity(self, sample_returns):
         """Test HRP optimization."""

@@ -1,0 +1,77 @@
+# Baseline of known q_lint findings on src/q (format: path:rule:text).
+# Multiset-checked: adding a duplicate or leaving a stale entry fails.
+# Later waves remove entries as defects are fixed; Wave 6 empties this file.
+src/q/algo/engine.q:unary-protected-apply:@[.exchange.coordinator.cancelOrder; (childOrd`exchange; childOrd`childOrderId); {
+src/q/audit/fiat_balance.q:unary-protected-apply:a1:@[.money.round;(amount1;currency);{[a;c;e] a}[amount1;currency]];
+src/q/audit/fiat_balance.q:unary-protected-apply:a2:@[.money.round;(amount2;currency);{[a;c;e] a}[amount2;currency]];
+src/q/audit/fiat_balance.q:where-self-compare:credits:exec sum amount from txns where currency=currency, transaction_type in `deposit`credit`sell_fill;
+src/q/audit/fiat_balance.q:where-self-compare:debits:exec sum amount from txns where currency=currency, transaction_type in `withdrawal`debit`buy_fill;
+src/q/audit/position_cache.q:unary-protected-apply:calculated:@[.engine.position.queryDB;(exchange;asset;strategyId);{`quantity`avgPrice!(0f;0f)}];
+src/q/audit/volume_balance.q:where-self-compare:credits:exec sum amount from txns where currency=currency, transaction_type in `deposit`credit`buy_fill;
+src/q/audit/volume_balance.q:where-self-compare:debits:exec sum amount from txns where currency=currency, transaction_type in `withdrawal`debit`sell_fill;
+src/q/book/aggregator.q:where-self-compare:delete from `.book.aggregatedBook where pair=pair;
+src/q/book/aggregator.q:where-self-compare:delete from `.book.aggregatedBook where pair=pair;
+src/q/book/aggregator.q:where-self-compare:bestBidRow:select from .book.aggregatedBook where pair=pair, side=`bid, level=0;
+src/q/book/aggregator.q:where-self-compare:bestAskRow:select from .book.aggregatedBook where pair=pair, side=`ask, level=0;
+src/q/book/aggregator.q:where-self-compare:delete from `.book.gbbo where pair=pair;
+src/q/book/router.q:where-self-compare:book:0!select from .book.aggregatedBook where pair=pair, side=bookSide;
+src/q/book/router.q:where-self-compare:book:`level xasc select from .book.aggregatedBook where pair=pair, side=bookSide;
+src/q/engine/loop.q:unary-protected-apply:result:@[{(1b;.engine.strategy.preTick[x;y])};(state;ctx);{(0b;x)}];
+src/q/engine/loop.q:unary-protected-apply:result:@[{(1b;.engine.strategy.tick[x;y])};(state;ctx);{(0b;x)}];
+src/q/engine/loop.q:unary-protected-apply:result:@[{(1b;.engine.strategy.postTick[x;y])};(state;ctx);{(0b;x)}];
+src/q/gds/alert_manager.q:unary-protected-apply:@[{[tbl;row] tbl insert row}; (`.gds.auditLog;(timestamp;auditor;severity;message;details));
+src/q/gds/alert_manager.q:where-self-compare:exec first channels from alertConfig where severity=severity;
+src/q/gds/alert_manager.q:where-self-compare:exec first enabled from alertConfig where severity=severity;
+src/q/gds/alert_manager.q:unary-protected-apply:@[{[lp;ent]
+src/q/gds/alert_manager.q:where-self-compare:select from auditLog where severity=severity
+src/q/gds/alert_manager.q:where-self-compare:select from auditLog where auditor=auditor
+src/q/gds/alert_manager.q:where-self-compare:update enabled:enabled from `.gds.alertConfig where severity=severity;
+src/q/gds/alert_manager.q:where-self-compare:currentChannels:exec first channels from alertConfig where severity=severity;
+src/q/gds/alert_manager.q:where-self-compare:update channels:enlist newChannels from `.gds.alertConfig where severity=severity;
+src/q/gds/alert_manager.q:where-self-compare:currentChannels:exec first channels from alertConfig where severity=severity;
+src/q/gds/alert_manager.q:where-self-compare:update channels:enlist newChannels from `.gds.alertConfig where severity=severity;
+src/q/gds/audit_dashboard.q:where-self-compare:alerts:select from .gds.auditLog where auditor=auditor;
+src/q/gds/audit_dashboard.q:where-self-compare:measurements:select from .gds.perf.metrics where metric=metric;
+src/q/gds/gds_init.q:where-self-compare:update enabled:enabled from `.gds.auditors where name=name;
+src/q/gds/heartbeat_auditor.q:where-self-compare:result:exec last time from orderbook where exchange=exchange, sym=sym;
+src/q/gds/heartbeat_auditor.q:where-self-compare:result:exec last time from trade where exchange=exchange, sym=sym;
+src/q/gds/heartbeat_auditor.q:where-self-compare:threshold:$[count select from heartbeat.config where exchange=exchange, sym=sym;
+src/q/gds/heartbeat_auditor.q:where-self-compare:exec first maxStaleSec from heartbeat.config where exchange=exchange, sym=sym;
+src/q/gds/perf_auditor.q:where-self-compare:measurements:exec latencyMs from perf.metrics where metric=metric;
+src/q/gds/trade_auditor.q:where-self-compare:trades:select from trade where exchange=exchange, sym=sym;
+src/q/gds/trade_auditor.q:where-self-compare:trades:select from trade where exchange=exchange, sym=sym;
+src/q/gds/trade_auditor.q:where-self-compare:trades:select time, exchange, sym from trade where exchange=exchange, sym=sym;
+src/q/risk/optionsMargin.q:two-arg-minmax:otmAmount:max[0; strike - underlyingPrice];
+src/q/risk/optionsMargin.q:two-arg-minmax:marginPerShare:max[
+src/q/risk/optionsMargin.q:two-arg-minmax:otmAmount:max[0; underlyingPrice - strike];
+src/q/risk/optionsMargin.q:two-arg-minmax:marginPerShare:max[
+src/q/schema/metadata.q:where-self-compare:from `flag where name=name;
+src/q/schema/metadata.q:where-self-compare:from `flag where name=name;
+src/q/schema/metadata.q:where-self-compare:currentState:first exec enabled from flag where name=name;
+src/q/schema/metadata.q:where-self-compare:from `flag where name=name;
+src/q/schema/metadata.q:where-self-compare:res:first select enabled from flag where name=name;
+src/q/schema/metadata.q:where-self-compare:first select from flag where name=name
+src/q/schema/metadata.q:where-self-compare:select from flag where category=category
+src/q/schema/metadata.q:where-self-compare:from `flag where name=name;
+src/q/schema/metadata.q:where-self-compare:delete from `flag where name=name;
+src/q/schema/order.q:where-self-compare:select from order where status=status
+src/q/schema/order.q:where-self-compare:select from order where actor=actor
+src/q/schema/order.q:where-self-compare:from order where actor=actor;
+src/q/schema/transaction.q:where-self-compare:select from transaction where status=status
+src/q/schema/transaction.q:where-self-compare:currency=currency,
+src/q/schema/transaction.q:where-self-compare:where currency=currency, status=`completed
+src/q/strategy/coveredCall.q:where-self-compare:underlying=underlying,
+src/q/strategy/ironCondor.q:where-self-compare:underlying=underlying,
+src/q/strategy/ironCondor.q:where-self-compare:expiry=expiry,
+src/q/strategy/optionsCommon.q:where-self-compare:latestQuote:first select from .schema.optionQuote where contractId=contractId;
+src/q/strategy/straddle.q:where-self-compare:underlying=underlying,
+src/q/strategy/straddle.q:where-self-compare:expiry=expiry,
+src/q/strategy/verticalSpread.q:where-self-compare:underlying=underlying,
+src/q/strategy/verticalSpread.q:where-self-compare:expiry=expiry,
+src/q/tca/benchmark.q:where-self-compare:where exchange=exchange, pair=pair, interval=intervalSym, time <= targetTime;
+src/q/tca/benchmark.q:where-self-compare:where exchange=exchange, pair=pair, interval=intervalSym,
+src/q/tca/posttrade.q:where-self-compare:pair=pair,
+src/q/tca/posttrade.q:where-self-compare:first select from .tca.tcaReport where reportId=reportId
+src/q/tca/posttrade.q:where-self-compare:select from .tca.tcaReport where orderId=orderId
+src/q/tca/pretrade.q:where-self-compare:book:select from .risk.orderbook where exchange=exchange, sym=pair;
+src/q/tick/r.q:unary-protected-apply:@[{x set y};(savePath;.Q.en[hdb]tbl);{-1 "Failed to save ",string[y],": ",x}[;tn]];

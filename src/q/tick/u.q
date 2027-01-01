@@ -1,14 +1,14 @@
 / ============================================================================
 / u.q - Tickerplant Utility Functions
 / ============================================================================
-/
+//
 / Standard kdb+tick infrastructure providing:
 /   - .u.init   : Initialize tables from schema
 /   - .u.sub    : Subscribe to updates (by table and symbol)
 /   - .u.upd    : Receive data from publishers, distribute to subscribers
 /   - .u.pub    : Publish updates to all subscribers for a table
 /   - .u.end    : End-of-day processing
-/
+//
 / Usage:
 /   Load after sym.q in the tickerplant process
 / ============================================================================
@@ -23,6 +23,13 @@ w:()!();
 / Set during .u.init from global namespace
 t:();
 
+/ Tables publishers may write to and subscribers may read. .u.upd and .u.sub refuse any
+/ other name, so a client cannot insert into or read arbitrary variables of the process.
+allowedTables:`orderbook`trade`gds_alert`equityTrade`equityQuote`equityBar;
+
+/ Is tn a tickerplant table that exists?
+isAllowedTable:{[tn] (not null tn) and (tn in allowedTables) and tn in tables `.};
+
 / Log handle for journaling (if enabled)
 / Set to 0Ni for no journaling, or file handle for persistence
 L:0Ni;
@@ -34,9 +41,10 @@ L:0Ni;
 / Initialize tickerplant tables and metadata
 / @param tables symbol list - Table names to manage (empty list = all tables)
 / @return null
-init:{[tables]
+init:{[tbls]
   / Store table list - always as symbol list, never as dict
-  t::$[count tables; tables; `symbol$()];
+  t::$[count tbls; tbls; `symbol$()];
+  if[count tbls; allowedTables::tbls];
 
   / Initialize subscriber registry as empty
   w::()!();
@@ -49,6 +57,17 @@ init:{[tables]
 / SUBSCRIPTION MANAGEMENT
 / ============================================================================
 
+/ Register a subscription: w[h] is (table names; one symbol list per table, empty = all)
+addSub:{[h;tn;syms]
+  if[not h in key w; w[h]:(`symbol$();())];
+  if[not tn in first w h;
+    w[h]:(w[h][0],tn; w[h][1],enlist distinct ((),syms) except `)
+  ];
+ };
+
+/ Async send to a subscriber handle (a seam so tests can capture deliveries)
+send:{[h;m] (neg h) m};
+
 / Subscribe caller to updates
 / @param tableName symbol - Table to subscribe to (` = all tables)
 / @param symList symbol list - Symbols to subscribe (` or () = all symbols)
@@ -56,13 +75,13 @@ init:{[tables]
 sub:{[tableName;symList]
   handle:.z.w;  / Caller's handle
 
-  / Register subscription
-  if[not handle in key w; w[handle]:(`symbol$();`symbol$())];
-
-  / Add table to subscriber's table list (prevent duplicates)
-  if[not tableName in first w[handle];
-    w[handle]:(w[handle][0],tableName; w[handle][1],symList)
+  / Only tickerplant tables can be subscribed to (` = all of them)
+  if[not (tableName~`) or isAllowedTable[tableName];
+    -1 "[SECURITY] .u.sub refused for table: ",string tableName;
+    '"access"
   ];
+
+  addSub[handle;tableName;symList];
 
   / Return table data for recovery (full snapshot)
   / If specific table requested, return that table; otherwise return all
@@ -95,47 +114,68 @@ unsub:{[tableName]
 / DATA DISTRIBUTION
 / ============================================================================
 
+/ Payload -> table with the schema of tn. Accepts a table carrying exactly the schema's
+/ column names (any order; a one-row or multi-row table), or a row / column list.
+/ Signals on missing, extra or renamed columns, mistyped columns or a wrong shape.
+norm:{[tn;d]
+  s:0#get tn;
+  if[98h=type d;
+    if[not (asc cols d)~asc cols s; 'mismatch];
+    d:(cols s)#d
+  ];
+  s upsert d
+ };
+
 / Receive data from publisher and distribute to subscribers
 / @param tableName symbol - Table receiving data
 / @param data table - Data rows to insert and publish
 / @return null
 upd:{[tableName;data]
-  / Insert into local table with protected evaluation
-  result:@[{[tn;d] tn insert d; 1b}; (tableName;data); {[tn;err]
+  / Only tickerplant tables accept rows: never insert into a caller-chosen variable
+  if[not isAllowedTable[tableName];
+    -1 "[SECURITY] .u.upd refused for table: ",string tableName;
+    :(::)
+  ];
+
+  / Normalise the payload to a table in schema column order, insert it and keep it
+  / for publishing; any wrong shape or type signals and is logged below.
+  / (.[f;args;h] applies f to both arguments; @[f;(a;b);h] would pass one and never insert)
+  result:.[{[tn;d] t:norm[tn;d]; tn insert t; t}; (tableName;data); {[tn;d;err]
     -1 "[ERROR] Failed to insert into ",string[tn],": ",err;
-    .gds.alert.raise[`CRITICAL;`tickerplant;"Insert failed for ",string[tn];`error`count!(err;count d)];
+    if[not ()~key `.gds.alert.raise;
+      .gds.alert.raise[`CRITICAL;`tickerplant;"Insert failed for ",string[tn];`error`count!(err;count d)]];
     0b
-  }[tableName]];
+  }[tableName;data]];
 
   / Only publish if insert succeeded
-  if[result;
-    pub[tableName;data];
+  if[98h=type result;
+    pub[tableName;result];
   ];
+ };
+
+/ Rows of d that subscriber h wants for table tn (empty if it is not subscribed).
+/ No lambda here refers to an outer local: q lambdas have no closures.
+feed:{[tn;d;h]
+  e:w h;
+  i:where (e 0) in (tn;`);
+  if[0=count i; :0#d];
+  sl:e[1] i;
+  if[(any 0=count each sl) or not `sym in cols d; :d];
+  d where (d`sym) in raze sl
+ };
+
+/ Deliver to one subscriber; a failing subscriber is logged and never stops the rest
+deliver:{[tn;d;h]
+  r:feed[tn;d;h];
+  if[count r; send[h;(`.u.upd;tn;r)]];
  };
 
 / Publish data to all subscribers of a table
 / @param tableName symbol - Table name
-/ @param data table - Data to publish
+/ @param data table - Data to publish (one-row or multi-row table)
 / @return null
 pub:{[tableName;data]
-  / Get all subscriber handles subscribed to this table
-  handles:key[w] where {tableName in x[0]} each value w;
-
-  / For each subscriber, filter data by their symbol subscription
-  / and send via async IPC
-  {[h;tn;d]
-    / Get subscriber's symbol list for this table
-    idx:where tn = first w[h];
-    symList:w[h][1][first idx];
-
-    / Filter data if subscriber wants specific symbols
-    filteredData:$[count symList;
-      ?[d;enlist(in;`sym;enlist symList);0b;()];
-      d];
-
-    / Send update via IPC (negative handle = async)
-    if[count filteredData; (neg h)(`.u.upd;tn;filteredData)];
-  }[;tableName;data] each handles;
+  {[tn;d;h] @[deliver[tn;d];h;{[h;e] -1 "[ERROR] publish to handle ",string[h]," failed: ",e;}[h]]}[tableName;data] each key w;
  };
 
 / ============================================================================

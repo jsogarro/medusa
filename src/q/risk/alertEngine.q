@@ -76,16 +76,16 @@ registerAlertRule:{[ruleName;metric;condition;threshold;severity]
  };
 
 / Enable/disable alert rule
-setAlertRuleEnabled:{[ruleId;isEnabled]
+setAlertRuleEnabled:{[rid;isEnabled]
   rows:0!.risk.alertRules;
-  rows:update enabled:isEnabled from rows where ruleId=ruleId;
+  rows:update enabled:isEnabled from rows where ruleId=rid;
   `.risk.alertRules set `ruleId xkey rows;
  };
 
 / Update alert rule threshold
-updateAlertThreshold:{[ruleId;newThreshold]
+updateAlertThreshold:{[rid;newThreshold]
   rows:0!.risk.alertRules;
-  rows:update threshold:newThreshold from rows where ruleId=ruleId;
+  rows:update threshold:newThreshold from rows where ruleId=rid;
   `.risk.alertRules set `ruleId xkey rows;
  };
 

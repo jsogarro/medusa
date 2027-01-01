@@ -9,8 +9,14 @@
 / @param n float - Raw notional value
 / @return float - Rounded to 6 decimals
 roundNotional:{[n]
-  `float$floor 0.5 + n * 1000000 % 1000000
+  scaled:n * 1000000f;
+  / beyond ~9e18 the scaled value overflows a long (and a double carries no 6th decimal there anyway)
+  $[(abs scaled) < 9e18;(`float$floor 0.5 + scaled) % 1000000f;`float$n]
  };
+
+/ A price a notional can be computed from: not null and positive.
+/ A null price makes the notional null, and every limit comparison against null is false.
+isInvalidPrice:{[p] (null p) or p<=0};
 
 / Set exposure limit for an exchange
 setExposureLimit:{[exchange;maxNotional]
@@ -26,19 +32,19 @@ setGlobalExposureLimit:{[maxNotional]
  };
 
 / Update exposure (called on position change)
-updateExposure:{[exchange;sym;qty;price]
+updateExposure:{[ex;sym;qty;price]
   notional:roundNotional[abs[qty]*price];  / HIGH-1 fix: precision guarantee
 
   / SAFETY CHECK: Ensure exchange entry exists (fail-safe)
-  if[not exchange in key .risk.exposureLimits;
+  if[not ex in key .risk.exposureLimits;
     / CRITICAL: Log error and reject fill (limits must be set before trading)
-    .risk.logRiskEvent[.z.p;`unconfiguredExchangeExposure;`;sym;exchange;`qty`price`notional!(qty;price;notional);`reject;`critical];
-    -1 "CRITICAL: Attempted to update exposure for unconfigured exchange: ",string[exchange];
+    .risk.logRiskEvent[.z.p;`unconfiguredExchangeExposure;`;sym;ex;`qty`price`notional!(qty;price;notional);`reject;`critical];
+    -1 "CRITICAL: Attempted to update exposure for unconfigured exchange: ",string[ex];
     :(::)
   ];
   / ATOMIC: Update both exchange and global exposure in one operation
   / Update exchange-level exposure
-  update currentNotional:currentNotional+notional from `.risk.exposureLimits where exchange=exchange;
+  update currentNotional:currentNotional+notional from `.risk.exposureLimits where exchange=ex;
 
   / Update global exposure (single-row table — use indexed assignment)
   / SAFETY: Validate table has exactly 1 row
@@ -53,6 +59,7 @@ updateExposure:{[exchange;sym;qty;price]
 / Returns: (pass:boolean; reason:symbol)
 / HOT PATH: Optimized to use keyed table indexing (O(1)) instead of select (O(n))
 checkExposureLimit:{[exchange;qty;price]
+  if[isInvalidPrice[price]; :(0b;`invalidPrice)];
   if[0=count .risk.exposureLimits; :(1b;`)];
 
   notional:roundNotional[abs[qty]*price];  / HIGH-1 fix: precision guarantee

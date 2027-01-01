@@ -316,31 +316,29 @@ engine.nextChildOrderId:{[algoOrderId]
 / @return symbol - childOrderId
 engine.submitChildOrder:{[aoid;orderType;price;quantity]
   / Get parent order
-  parentOrd:first select from `.algo.algoOrder where algoOrderId=aoid;
-  if[0=count parentOrd; '"Parent algo order not found"];
+  parentRows:select from `.algo.algoOrder where algoOrderId=aoid;
+  if[0=count parentRows; '"Parent algo order not found"];
+  parentOrd:first parentRows;
 
-  / Generate childOrderId
-  childOrderId:engine.nextChildOrderId[aoid];
-
-  / Risk check via .risk.validateOrder
-  riskResult:.risk.validateOrder[`algo; parentOrd`pair; parentOrd`exchange; parentOrd`side; quantity; price];
-  if[not riskResult 0;
+  / Submit order via coordinator as strategy `algo. The coordinator runs the pre-trade risk
+  / pipeline (.risk.validateOrder) and books fills against `algo, so there is one check, not two.
+  / A risk rejection comes back as the error text "Risk check failed: <reason>".
+  result:.[.exchange.coordinator.placeOrderAs;
+    (`algo; parentOrd`exchange; parentOrd`pair; orderType; parentOrd`side; price; quantity);
+    {[err] $[err like "Risk check failed*"; err; 'err]}];
+  if[10h=type result;
     / Risk check failed - log and skip this slice
-    -1 "  [ALGO] Risk check failed for child order ",string[childOrderId],": ",string riskResult 1;
+    -1 "  [ALGO] ",result," for algo order ",string aoid;
     :`;  / Return null symbol
   ];
 
-  / Submit order via coordinator
-  result:.exchange.coordinator.placeOrder[
-    parentOrd`exchange;
-    parentOrd`pair;
-    orderType;
-    parentOrd`side;
-    price;
-    quantity
-  ];
+  if[not (99h=type result) and `orderId in key result;
+    '"Coordinator did not return a public order ID"];
+  childOrderId:result`orderId;
+  if[(not -11h=type childOrderId) or null childOrderId;
+    '"Coordinator returned invalid public order ID"];
 
-  / Insert into childOrder table
+  / Insert into childOrder table keyed by the coordinator's public order ID
   `.algo.childOrder upsert (
     childOrderId;
     aoid;

@@ -99,9 +99,11 @@ test_risk_setOrderSizeLimit:{
   / Set strategy limit
   .risk.setOrderSizeLimit[`strat6; 100000j; 50000000j];
 
+  / setOrderSizeLimit[strategy; maxOrderQty; maxDailyVolume]
   entry:.risk.orderSizeLimits[`strat6];
-  .test.assertEqual["Min order size set"; 100000j; entry`minOrderQty];
-  .test.assertEqual["Max order size set"; 50000000j; entry`maxOrderQty];
+  .test.assertEqual["Max order size set"; 100000j; entry`maxOrderQty];
+  .test.assertEqual["Max daily volume set"; 50000000j; entry`maxDailyVolume];
+  .test.assertEqual["Min order size defaults to zero"; 0j; entry`minOrderQty];
  }
 
 test_risk_setGlobalOrderSizeLimit:{
@@ -115,10 +117,10 @@ test_risk_setGlobalOrderSizeLimit:{
 
 test_risk_checkOrderSizeLimit_pass:{
   / Set limits
-  .risk.setOrderSizeLimit[`strat7; 100000j; 10000000j];
+  .risk.setOrderSizeLimit[`strat7; 1000000j; 10000000j];
   .risk.setGlobalOrderSizeLimit[50000j; 50000000j];
 
-  / Check valid order size
+  / Check valid order size (500000 is within the 1000000 per-order max)
   result:.risk.checkOrderSizeLimit[`strat7; 500000j];
   .test.assert["Valid size passes"; result 0];
  }
@@ -207,6 +209,8 @@ test_risk_updatePnL_no_breach:{
  }
 
 test_risk_updatePnL_drawdown:{
+  / Drawdown is the loss from the peak P&L over portfolio value
+  .risk.updatePortfolioValue[1000000.0];
   / Set peak P&L
   update currentPnL:1000000j,peakPnL:1000000j,currentDrawdown:0.0,maxDrawdown:0.0,breached:0b from `.risk.drawdownState;
   update maxDrawdownPct:0.2 from `.risk.drawdownState;
@@ -218,9 +222,11 @@ test_risk_updatePnL_drawdown:{
 
   state:first .risk.drawdownState;
   .test.assertNear["Drawdown calculated"; 0.1; state`currentDrawdown; 0.01];
+  .risk.updatePortfolioValue[0.0];
  }
 
 test_risk_updatePnL_breach:{
+  .risk.updatePortfolioValue[1000000.0];
   / Set peak P&L and threshold
   update currentPnL:1000000j,peakPnL:1000000j,currentDrawdown:0.0,maxDrawdown:0.0,breached:0b from `.risk.drawdownState;
   update maxDrawdownPct:0.1 from `.risk.drawdownState;
@@ -243,6 +249,7 @@ test_risk_updatePnL_breach:{
   / Cleanup
   .risk.deactivateEmergencyStop[`cleanup];
   update breached:0b from `.risk.drawdownState;
+  .risk.updatePortfolioValue[0.0];
  }
 
 / ========================================
@@ -253,13 +260,23 @@ test_risk_validateOrder_pass:{
   / Set up all limits
   .risk.setPositionLimit[`stratTest; `BTCUSD; 10000000j; 5000000j];
   .risk.setGlobalPositionLimit[`BTCUSD; 100000000j; 50000000j];
-  .risk.setOrderSizeLimit[`stratTest; 100000j; 10000000j];
+  .risk.setOrderSizeLimit[`stratTest; 1000000j; 10000000j];
   .risk.setGlobalOrderSizeLimit[50000j; 50000000j];
   .risk.deactivateEmergencyStop[`cleanup];
   update breached:0b from `.risk.drawdownState;
 
+  / Concentration and exposure checks fail closed without limits and a portfolio value
+  .risk.initConcentrationLimits[];
+  .risk.setExposureLimit[`coinbase; 1e18];
+  .risk.setGlobalExposureLimit[1e18];
+  .risk.updatePortfolioValue[1e18];
+
+  `.risk.orderbook insert (2#.z.p;2#`coinbase;2#`BTCUSD;`ask`bid;50000.0 49999.0;100 100f;0 0i);
+
   / Validate order
   result:.risk.validateOrder[`stratTest; `BTCUSD; `coinbase; `buy; 500000j; 50000000000j];
+  delete from `.risk.orderbook;
+  .risk.updatePortfolioValue[0.0];
 
   .test.assert["Validation passes"; result 0];
   .test.assertEqual["Reason is null"; `; result 1];

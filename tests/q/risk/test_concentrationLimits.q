@@ -116,9 +116,10 @@ test_concentrationLimits_zeroPortfolio:{[]
   / Portfolio value is zero (startup case)
   .test.assertEqual["Portfolio value zero"; 0.0; first .risk.portfolioValue`totalValue];
 
-  / Check should pass (no concentration enforcement at startup)
+  / With no portfolio value to measure against the check fails closed
   result:.risk.checkExchangeConcentration[`binance;1.0;10000.0];
-  .test.assert["Check passes with zero portfolio"; result 0];
+  .test.assert["Check rejects with zero portfolio"; not result 0];
+  .test.assertEqual["Reason is portfolioValueUnknown"; `portfolioValueUnknown; result 1];
  };
 
 / Test 9: Recalculate concentration

@@ -12,8 +12,8 @@ resetDailyVolume:{[]
 
 / Set order size limits for a strategy
 setOrderSizeLimit:{[strategy;maxOrderQty;maxDailyVolume]
-  `.risk.orderSizeLimits upsert ([] strategy:enlist strategy; minOrderQty:enlist maxOrderQty; maxOrderQty:enlist maxDailyVolume; maxDailyVolume:enlist 0Wj; dailyVolume:enlist 0j; lastResetDate:enlist .z.d);
-  -1 "Order size limit set: ",string[strategy]," [min:",string[maxOrderQty],", max:",string[maxDailyVolume],"]";
+  `.risk.orderSizeLimits upsert ([] strategy:enlist strategy; minOrderQty:enlist 0j; maxOrderQty:enlist maxOrderQty; maxDailyVolume:enlist maxDailyVolume; dailyVolume:enlist 0j; lastResetDate:enlist .z.d);
+  -1 "Order size limit set: ",string[strategy]," [max:",string[maxOrderQty],", daily:",string[maxDailyVolume],"]";
  };
 
 / Set global order size limits
@@ -23,7 +23,7 @@ setGlobalOrderSizeLimit:{[minQty;maxQty]
  };
 
 / Update daily volume (called on fill)
-updateDailyVolume:{[strategy;qty]
+updateDailyVolume:{[strat;qty]
   / ATOMIC auto-reset if new day (consolidated to prevent race condition)
   if[.z.d>first .risk.globalOrderSizeLimits`lastResetDate;
     / Lock: perform atomic reset once
@@ -31,14 +31,14 @@ updateDailyVolume:{[strategy;qty]
   ];
 
   / SAFETY CHECK: Ensure strategy entry exists (fail-safe)
-  if[not strategy in key .risk.orderSizeLimits;
+  if[not strat in key .risk.orderSizeLimits;
     / CRITICAL: Log error and reject fill (limits must be set before trading)
-    .risk.logRiskEvent[.z.p;`unconfiguredStrategyOrderLimit;strategy;`;`;`qty!qty;`reject;`critical];
-    -1 "CRITICAL: Attempted to update volume for unconfigured strategy: ",string[strategy];
+    .risk.logRiskEvent[.z.p;`unconfiguredStrategyOrderLimit;strat;`;`;(enlist `qty)!enlist qty;`reject;`critical];
+    -1 "CRITICAL: Attempted to update volume for unconfigured strategy: ",string[strat];
     :(::)
   ];
   / ATOMIC update strategy-level volume using upsert
-  `.risk.orderSizeLimits upsert update dailyVolume:dailyVolume+qty from .risk.orderSizeLimits where strategy=strategy;
+  `.risk.orderSizeLimits upsert update dailyVolume:dailyVolume+qty from .risk.orderSizeLimits where strategy=strat;
 
   / Update global volume (single-row table — use indexed assignment)
   .risk.globalOrderSizeLimits[`dailyVolume]:first[.risk.globalOrderSizeLimits`dailyVolume]+qty;

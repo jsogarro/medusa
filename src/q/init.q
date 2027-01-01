@@ -1,5 +1,5 @@
 / Medusa — Main initialization script
-/ Loads all modules in correct dependency order
+/ Loads all modules in correct dependency order from the resolved repo root.
 
 \d .medusa
 
@@ -7,69 +7,102 @@
 version:"0.1.0";
 name:`medusa;
 
+/ Resolve repository root so init.q boots identically from any working directory.
+resolveRoot:{[]
+  envRoot:getenv `MEDUSA_ROOT;
+  if[(0<count envRoot) and not ()~key hsym `$envRoot,"/src/q/init.q"; :envRoot];
+  cwd:first system "pwd";
+  f:string .z.f;
+  if[0<count f;
+    fullPath:$["/"~first f; f; cwd,"/",f];
+    if[fullPath like "*/src/q/*";
+      root:(last ss[fullPath;"/src/q/"])#fullPath;
+      if[not ()~key hsym `$root,"/src/q/init.q"; :root]
+    ]
+  ];
+  cands:(cwd; cwd,"/.."; cwd,"/../.."; cwd,"/../../..");
+  hits:cands where {not ()~key hsym `$x,"/src/q/init.q"} each cands;
+  if[0<count hits; :first hits];
+  '"Cannot resolve Medusa repo root for src/q/init.q"
+ };
+
+origCwd:first system "pwd";
+root:resolveRoot[];
+
+\d .
+
+/ Anchor working directory at repo root so nested repo-relative loaders succeed.
+system "cd ",.medusa.root;
+
 / Display banner
 -1 "========================================";
 -1 "  Medusa — Algorithmic Trading System";
--1 "  Version: ",version;
+-1 "  Version: ",.medusa.version;
 -1 "========================================";
 -1 "";
 
 / Load schema (table definitions)
 -1 "Loading schema...";
-\l schema/init.q
+system "l ",.medusa.root,"/src/q/schema/init.q";
 .qg.loadAllSchemas[];
 .qg.initAllTables[];
 .qg.validateSchema[];
 
-/ Load libraries (uncomment as implemented)
+/ Load libraries
 -1 "Loading libraries...";
-\l lib/money.q
-\l lib/logger.q
-\l lib/cleanup.q
-\l config/config.q
-\l config/riskLimits.q
+system "l ",.medusa.root,"/src/q/lib/money.q";
+system "l ",.medusa.root,"/src/q/lib/logger.q";
+system "l ",.medusa.root,"/src/q/lib/cleanup.q";
+system "l ",.medusa.root,"/src/q/config/config.q";
+system "l ",.medusa.root,"/src/q/config/riskLimits.q";
 
 / Load pricing modules
 -1 "Loading pricing modules...";
-\l pricing/init.q
+system "l ",.medusa.root,"/src/q/pricing/init.q";
 
 / Load exchange wrappers
 -1 "Loading exchange wrappers...";
-\l exchange/base.q
-\l exchange/registry.q
-\l exchange/calendar.q
-\l exchange/stub.q
-\l exchange/alpaca.q
-\l exchange/coordinator.q
+system "l ",.medusa.root,"/src/q/exchange/base.q";
+system "l ",.medusa.root,"/src/q/exchange/registry.q";
+system "l ",.medusa.root,"/src/q/exchange/calendar.q";
+system "l ",.medusa.root,"/src/q/exchange/stub.q";
+system "l ",.medusa.root,"/src/q/exchange/alpaca.q";
+system "l ",.medusa.root,"/src/q/exchange/coordinator.q";
 
 / Load strategy libraries
 -1 "Loading strategy libraries...";
-\l strategy/arb.q
+system "l ",.medusa.root,"/src/q/strategy/arb.q";
 
 / Load engine
 / -1 "Loading strategy engine...";
-/ \l engine/harness.q
+/ system "l ",.medusa.root,"/src/q/engine/harness.q";
 
 / Load audit system
 -1 "Loading audit system...";
-\l audit/audit.q
-\l audit/order.q
-\l audit/volume_balance.q
-\l audit/fiat_balance.q
-\l audit/ledger.q
-\l audit/position_cache.q
-\l audit/runner.q
+system "l ",.medusa.root,"/src/q/audit/audit.q";
+system "l ",.medusa.root,"/src/q/audit/order.q";
+system "l ",.medusa.root,"/src/q/audit/volume_balance.q";
+system "l ",.medusa.root,"/src/q/audit/fiat_balance.q";
+system "l ",.medusa.root,"/src/q/audit/ledger.q";
+system "l ",.medusa.root,"/src/q/audit/position_cache.q";
+system "l ",.medusa.root,"/src/q/audit/runner.q";
 
 / Load risk management
-\l risk/init.q
+system "l ",.medusa.root,"/src/q/risk/init.q";
 
 / Load TCA (Transaction Cost Analysis)
 -1 "Loading TCA module...";
-\l tca/init.q
+system "l ",.medusa.root,"/src/q/tca/init.q";
 
 / Load risk limits from config
 -1 "Loading risk limits configuration...";
-.config.risk.loadLimits[`$":configs/risk-limits.json"];
+.config.risk.loadLimits[`$":",.medusa.root,"/configs/risk-limits.json"];
+
+/ Restrict who can connect and what a message may call (must be loaded last)
+-1 "Locking down IPC...";
+system "cd ",.medusa.root,"/src/q";
+\l lib/ipc_security.q
+system "cd ",.medusa.origCwd;
 
 / Schedule cleanup (run hourly)
 -1 "Scheduling event log cleanup...";
@@ -89,5 +122,3 @@ name:`medusa;
 -1 "Cleanup: hourly event log pruning (24h retention, 1h for snapshots)";
 -1 "Config: risk limits loaded from configs/risk-limits.json";
 -1 "";
-
-\d .

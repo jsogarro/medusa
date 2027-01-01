@@ -1,5 +1,5 @@
 / Risk Management — Drawdown Monitor
-/ Tracks peak-to-trough PnL drawdown and halts trading on breach
+/ Tracks drawdown from peak P&L, as a fraction of portfolio value, and halts trading on breach
 
 \d .risk
 
@@ -19,6 +19,7 @@ updatePnL:{[cp]
   ];
 
   state:first select from .risk.drawdownState;
+  wasBreached:state`breached;
 
   pk:state`peakPnL;
   maxDDPct:state`maxDrawdownPct;
@@ -26,8 +27,20 @@ updatePnL:{[cp]
   / Update peak if new high
   if[cp>pk;pk:cp];
 
-  / Calculate drawdown as a fraction: 0.1 = 10%
-  dd:$[pk<=0.0;0.0;(pk-cp)%pk];
+  / Drawdown as a fraction (0.1 = 10%, the unit maxDrawdownPct is held in): the loss from
+  / the peak P&L over portfolio value (current equity). The P&L peak is no base: a fall
+  / from 100 to 80 on a 1,000,000 portfolio is 0.002% of equity. Conservative when the
+  / portfolio value already reflects the loss (the true peak equity is a little larger).
+  / With no portfolio value the drawdown cannot be measured: report it and record none,
+  / rather than call a one-cent loss a 100% drawdown and halt. Orders already fail
+  / closed in that state (the concentration checks refuse without a portfolio value).
+  pv:first .risk.portfolioValue`totalValue;
+  loss:pk-cp;
+  known:(not null pv) and pv>0.0;
+  if[(loss>0.0) and not known;
+    .risk.logRiskEvent[.z.p;`drawdownUnmeasurable;`;`;`;
+      `peakPnL`currentPnL!(pk;cp);`warn;`warning]];
+  dd:$[(loss>0.0) and known;loss%pv;0.0];
 
   / Check if breach
   breach:dd>maxDDPct;
@@ -35,8 +48,8 @@ updatePnL:{[cp]
   / Update state
   drawdownState::update peakPnL:pk, currentPnL:cp, currentDrawdown:dd, maxDrawdown:dd | maxDrawdown, drawdownPct:dd, maxDrawdownPct:maxDDPct, breached:breach, lastUpdate:.z.p from drawdownState;
 
-  / Log event if breach
-  if[breach;
+  / Halt on the transition into breach; later updates while breached change nothing
+  if[breach and not wasBreached;
     .risk.logRiskEvent[.z.p;`drawdownHalt;`;`;`;
       `peakPnL`currentPnL`drawdownPct`maxDrawdownPct!(pk;cp;dd;maxDDPct);
       `halt;`critical];
@@ -61,15 +74,15 @@ checkDrawdownHalt:{[]
   $[breached;(0b;`drawdownHaltActive);(1b;`)]
  };
 
-/ Set max drawdown percentage
-setMaxDrawdown:{[maxDrawdownPct]
-  drawdownState::update maxDrawdownPct:maxDrawdownPct from drawdownState;
-  -1 "Max drawdown set: ",string[maxDrawdownPct],"%";
+/ Set max drawdown as a fraction (0.15 = 15%)
+setMaxDrawdown:{[maxFraction]
+  drawdownState::update maxDrawdownPct:maxFraction from drawdownState;
+  -1 "Max drawdown set: ",string[100.0*maxFraction],"%";
  };
 
-/ Reset drawdown state (admin function)
+/ Reset drawdown state (admin function); the configured limit is kept
 resetDrawdown:{[]
-  drawdownState::update peakPnL:0.0, currentPnL:0.0, currentDrawdown:0.0, maxDrawdown:0.0, drawdownPct:0.0, maxDrawdownPct:0.2, breached:0b, lastUpdate:.z.p from drawdownState;
+  drawdownState::update peakPnL:0.0, currentPnL:0.0, currentDrawdown:0.0, maxDrawdown:0.0, drawdownPct:0.0, breached:0b, lastUpdate:.z.p from drawdownState;
   -1 "Drawdown state reset";
  };
 

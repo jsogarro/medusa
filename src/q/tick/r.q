@@ -1,17 +1,17 @@
 / ============================================================================
 / r.q - Real-time Database (RDB) Process
 / ============================================================================
-/
+//
 / Subscribes to Tickerplant and maintains current day's data in memory.
 / Handles end-of-day processing: writes to HDB and clears tables.
-/
+//
 / Usage:
 /   q tick/r.q [tickerplant_host:port] [hdb_directory] -p 5011
-/
+//
 / Examples:
 /   q tick/r.q localhost:5010 hdb/ -p 5011
 /   q tick/r.q :5010 ../hdb -p 5011
-/
+//
 / Environment:
 /   TP_HOST - Tickerplant host:port (default: localhost:5010)
 /   HDB_DIR - HDB directory path (default: hdb/)
@@ -40,7 +40,7 @@ parseArgs:{[]
     arg0:.z.x 0;
     / Validate and parse host:port format
     / Expected formats: ":5010" (localhost) or "host:5010"
-    if[not (":"~first arg0) and not ":" in arg0;
+    if[not ":" in arg0;
       -1 "Invalid TP argument format. Expected ':port' or 'host:port', got: ",arg0;
       exit 1;
     ];
@@ -78,7 +78,7 @@ parseArgs:{[]
 
   / Arg 2: HDB directory
   if[2<=count .z.x;
-    config[`hdbDir]:hsym `$last .z.x 1
+    config[`hdbDir]:hsym `$.z.x 1
   ];
 
   -1 "Parsed args: TP=",string[config`tpHost],":",string[config`tpPort],
@@ -96,9 +96,32 @@ init:{[]
   / Parse command line
   parseArgs[];
 
-  / Load schema
+  / Load schema (prefers MEDUSA_ROOT, then launched script path, then CWD)
   -1 "Loading schema...";
-  @[system;"l tick/sym.q";{-1 "Failed to load schema: ",x; exit 1}];
+  symPath:{[]
+    envRoot:getenv `MEDUSA_ROOT;
+    if[(0<count envRoot) and not ()~key hsym `$envRoot,"/src/q/tick/sym.q"; :envRoot,"/src/q/tick/sym.q"];
+    cwd:first system "pwd";
+    f:string .z.f;
+    if[0<count f;
+      fullPath:$["/"~first f; f; cwd,"/",f];
+      if[fullPath like "*/src/q/*";
+        root:(last ss[fullPath;"/src/q/"])#fullPath;
+        cand:root,"/src/q/tick/sym.q";
+        if[not ()~key hsym `$cand; :cand]
+      ];
+      if["/" in fullPath;
+        dir:(last where "/"=fullPath)#fullPath;
+        cand:dir,"/sym.q";
+        if[not ()~key hsym `$cand; :cand]
+      ]
+    ];
+    cands:(cwd,"/src/q/tick/sym.q"; cwd,"/tick/sym.q"; cwd,"/sym.q");
+    hits:cands where {not ()~key hsym `$x} each cands;
+    if[0<count hits; :first hits];
+    "tick/sym.q"
+   }[];
+  @[system;"l ",symPath;{-1 "Failed to load schema: ",x; exit 1}];
 
   / Connect to Tickerplant
   -1 "Connecting to Tickerplant...";
@@ -229,7 +252,7 @@ saveToHDB:{[date]
   @[{system "mkdir -p ",1_string x};hdbPath;{-1 "Failed to create HDB dir: ",x}];
 
   / Get all tick tables (orderbook, trade, gds_alert)
-  tables:`orderbook`trade`gds_alert;
+  tabs:`orderbook`trade`gds_alert;
 
   / Write each table to HDB
   {[dt;hdb;tn]
@@ -246,19 +269,19 @@ saveToHDB:{[date]
       @[{x set y};(savePath;.Q.en[hdb]tbl);{-1 "Failed to save ",string[y],": ",x}[;tn]];
       -1 "Saved ",(string tn)," (",string[count tbl]," rows) to ",1_string savePath;
     ];
-  }[date;hdbPath] each tables;
+  }[date;hdbPath] each tabs;
  };
 
 / Clear all tables
 / @return null
 clearTables:{[]
-  tables:`orderbook`trade`gds_alert;
+  tabs:`orderbook`trade`gds_alert;
 
   {[tn]
     / Delete all rows using functional form (tn is a variable)
     tn set 0#value tn;
     -1 "Cleared ",string tn;
-  } each tables;
+  } each tabs;
  };
 
 / ============================================================================

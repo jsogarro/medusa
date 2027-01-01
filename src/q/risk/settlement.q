@@ -145,18 +145,18 @@ recordSettlement:{[tradeDate;sym;side;qty;price]
 / @param settleDate date - Settlement date
 / @param cashChange float - Cash amount (signed)
 / @return void
-updateUnsettledCash:{[settleDate;cashChange]
-  existing:select from .risk.unsettledCash where settleDate=settleDate;
+updateUnsettledCash:{[sd;cashChange]
+  existing:select from .risk.unsettledCash where settleDate=sd;
 
   if[0=count existing;
     / First entry for this settle date
-    `.risk.unsettledCash upsert (settleDate;cashChange;1i;.z.p);
+    `.risk.unsettledCash upsert (sd;cashChange;1i;.z.p);
     :();
   ];
 
   / Update existing
   update totalUnsettled:totalUnsettled+cashChange, tradeCount:tradeCount+1i, lastUpdate:.z.p
-    from `.risk.unsettledCash where settleDate=settleDate;
+    from `.risk.unsettledCash where settleDate=sd;
  };
 
 / Calculate settlement date (T+N business days)
@@ -207,21 +207,21 @@ processSettlements:{[]
 / @param qty float - Order quantity
 / @param price float - Order price
 / @return (boolean; reason; details) - (pass; reason; details dict)
-checkFreeridingViolation:{[sym;side;qty;price]
+checkFreeridingViolation:{[sy;side;qty;price]
   config:first .risk.settlementConfig;
 
   / Skip if disabled
   if[not config`enabled; :(1b;`;())];
 
   / Only applies to equities
-  if[not .schema.isEquity[sym]; :(1b;`;())];
+  if[not .schema.isEquity[sy]; :(1b;`;())];
 
   / Only check on sell orders (freeriding is sell before settlement)
   if[not side=`sell; :(1b;`;())];
 
   / Get recent buys for this symbol (last 5 days)
   recentBuys:select from .risk.settlementTracking
-    where sym=sym, side=`buy, tradeDate >= .z.d-5, not settled;
+    where sym=sy, side=`buy, tradeDate >= .z.d-5, not settled;
 
   / If no unsettled buys, no violation possible
   if[0=count recentBuys; :(1b;`;())];
@@ -232,8 +232,8 @@ checkFreeridingViolation:{[sym;side;qty;price]
 
   if[qty > unsettledBuyQty;
     / Potential freeriding: selling more than unsettled position
-    details:`sym`unsettledBuyQty`sellQty!(sym;unsettledBuyQty;qty);
-    `.risk.freeridingViolations insert (.z.p;`freeriding;sym;.z.d;.z.d;0Nd;qty*price;1b);
+    details:`sym`unsettledBuyQty`sellQty!(sy;unsettledBuyQty;qty);
+    `.risk.freeridingViolations insert (.z.p;`freeriding;sy;.z.d;.z.d;0Nd;qty*price;1b);
     :(0b;`freeridingViolation;details)
   ];
 

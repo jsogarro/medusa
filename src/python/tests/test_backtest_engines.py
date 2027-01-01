@@ -106,6 +106,7 @@ class TestVectorBTEngine:
 
         # Filter for regular hours (9:30-16:00 ET)
         filtered = engine._filter_market_hours(signals, extended_hours=False)
+        assert isinstance(filtered, pd.Series)
 
         # Check that pre-market and after-hours signals are False
         assert not filtered.all()  # Some should be filtered out
@@ -138,6 +139,7 @@ class TestVectorBTEngine:
 
         signals = pd.Series(True, index=sample_price_series.index)
         filtered = engine._filter_market_hours(signals)
+        assert isinstance(filtered, pd.Series)
 
         # Should return unchanged (no filtering for crypto)
         pd.testing.assert_series_equal(filtered, signals)
@@ -207,7 +209,8 @@ class TestVectorBTEngine:
 
         # Verify best params match max metric
         best_idx = results_df["total_return"].idxmax()
-        assert best_params["threshold"] == results_df.loc[best_idx, "threshold"]
+        assert isinstance(best_idx, (int, np.integer))
+        assert best_params["threshold"] == results_df["threshold"].iloc[int(best_idx)]
 
     def test_optimize_params_invalid_metric(self, sample_price_series):
         """Test that invalid metric raises error."""
@@ -227,6 +230,26 @@ class TestVectorBTEngine:
                 param_grid,
                 metric="invalid_metric",
             )
+
+    def test_vectorbt_imports_with_compatible_plotly(self):
+        """VectorBT imports cleanly and pyproject constrains Plotly below 7.x."""
+        import importlib.metadata
+        import tomllib
+        from pathlib import Path
+
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        deps = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["dependencies"]
+        plotly_reqs = [Requirement(dep) for dep in deps if Requirement(dep).name == "plotly"]
+        assert len(plotly_reqs) == 1
+        assert Version("7.0.0") not in plotly_reqs[0].specifier
+        assert Version(importlib.metadata.version("plotly")) in plotly_reqs[0].specifier
+
+        import vectorbt as vbt
+
+        assert hasattr(vbt, "Portfolio")
 
 
 class TestOptunaOptimizer:

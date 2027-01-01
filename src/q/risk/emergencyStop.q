@@ -26,26 +26,44 @@ activateEmergencyStop:{[r;user]
 
   if[coordinatorReady;
     / Protected evaluation: log errors but continue
-    cancelErrors:();
-    connectedExchanges:@[{exec exchange from .exchange.coordinator.connections where connected};::;{-1 "WARN: Failed to query connections: ",x; ()}];
+    connectedExchanges:@[{exec exchange from .exchange.coordinator.connections where connected};::;{[e] -1 "WARN: Failed to query connections: ",e; `symbol$()}];
 
-    {[ex]
-      openOrders:@[{exec orderId from .exchange.coordinator.orderRouting where exchange=x,status=`open};ex;{-1 "WARN: Failed to query orders for ",string[x],": ",y; ()}];
-      {[ex;oid]
-        / Protected cancel: catch errors and log
-        result:@[{.exchange.coordinator.cancelOrder[x;y];1b};(ex;oid);{`$"Error: ",x}];
-        if[not result~1b;
-          cancelErrors,:enlist (ex;oid;result);
-          -1 "WARN: Failed to cancel order ",string[oid]," on ",string[ex],": ",string[result];
-        ];
-      }[ex] each openOrders;
-    } each connectedExchanges;
-    / Log summary
-    $[0=count cancelErrors;
-      -1 "All open orders cancelled across exchanges";
-      [-1 "Emergency stop: ",string[count cancelErrors]," cancel failures logged";
-       .risk.logRiskEvent[.z.p;`emergencyStopCancelFailures;`;`;`;`failures`count!(cancelErrors;count cancelErrors);`warn;`warning]]
+    / Every order not known to be terminal may still be live, `pending included (a venue
+    / call that failed mid-flight leaves one behind)
+    liveOrders:@[{select orderId,exchange from .exchange.coordinator.orderRouting where not status in `filled`cancelled`rejected`expired};::;{[e] -1 "WARN: Failed to query open orders: ",e; ([] orderId:`symbol$(); exchange:`symbol$())}];
+    reachable:liveOrders where liveOrders[`exchange] in connectedExchanges;
+    unreachable:exec orderId from liveOrders where not exchange in connectedExchanges;
+
+    / One (exchange;orderId;result) row per attempted order; result is 1b or `Error: ...
+    attempts:{[row]
+      ex:row`exchange; oid:row`orderId;
+      / Protected cancel: .[f;args;h] applies f to BOTH arguments (@[f;(ex;oid);h] passes one)
+      result:.[{[e;o] .exchange.coordinator.cancelOrder[e;o]; 1b};(ex;oid);{[err] `$"Error: ",err}];
+      if[not result~1b; -1 "WARN: Failed to cancel order ",string[oid]," on ",string[ex],": ",string result];
+      (ex;oid;result)
+    } each reachable;
+
+    cancelErrors:attempts where not {x[2]~1b} each attempts;
+    nAttempted:count attempts;
+    nFailed:count cancelErrors;
+    stillLive:distinct `symbol$({x 1} each cancelErrors),unreachable;
+
+    .risk.logRiskEvent[.z.p;`emergencyStopCancelSummary;`;`;`;
+      `attempted`cancelled`failed`stillLive!(nAttempted;nAttempted-nFailed;nFailed;stillLive);
+      `halt;$[count stillLive;`critical;`info]];
+
+    / Only report success when nothing is left live
+    $[0=count stillLive;
+      -1 "All open orders cancelled across exchanges (",string[nAttempted]," cancelled)";
+      [-1 "Emergency stop: orders may still be live: ",", " sv string stillLive;
+       .risk.logRiskEvent[.z.p;`emergencyStopCancelFailures;`;`;`;`failures`count`stillLive!(cancelErrors;nFailed;stillLive);`warn;`warning]]
     ];
+  ];
+
+  / Without the coordinator nothing can be cancelled; say so rather than say nothing
+  if[not coordinatorReady;
+    -1 "CRITICAL: Emergency stop could not cancel open orders - exchange coordinator is not loaded";
+    .risk.logRiskEvent[.z.p;`emergencyStopCancelUnavailable;`;`;`;()!();`halt;`critical]
   ];
 
   1b
@@ -55,7 +73,7 @@ activateEmergencyStop:{[r;user]
 deactivateEmergencyStop:{[user]
   / Log deactivation with structured logging
   if[`log in key `.;
-    .log.event[`CRITICAL;`risk;`emergencyStopDeactivated;`user!(user)]
+    .log.event[`CRITICAL;`risk;`emergencyStopDeactivated;(enlist `user)!enlist user]
   ];
 
   emergencyStopState::update active:0b, activatedBy:user, activatedAt:.z.p, reason:`deactivated from emergencyStopState;

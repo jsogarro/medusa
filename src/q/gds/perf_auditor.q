@@ -1,20 +1,20 @@
 / ============================================================================
 / perf_auditor.q - GDS Performance Monitoring
 / ============================================================================
-/
+//
 / Tracks ingestion pipeline latency and alerts on performance degradation.
 / Monitors percentile latencies against configured thresholds.
-/
+//
 / Dependencies:
 /   - alert_manager.q (.gds.alert.raise)
-/
+//
 / Usage:
 /   .gds.perf.init[]
 /   .gds.perf.record[`orderbook_ingest;12.5]  / Record 12.5ms latency
 /   .gds.perf.check[]  / Returns `PASS or `FAIL
 / ============================================================================
 
-\d .gds.perf
+\d .gds
 
 / ============================================================================
 / CONFIGURATION & DATA
@@ -22,7 +22,7 @@
 
 / Performance metric thresholds
 / metric -> (p50threshold;p90threshold;p99threshold) in milliseconds
-config:([metric:`symbol$()]
+perf.config:([metric:`symbol$()]
   p50Threshold:`float$();
   p90Threshold:`float$();
   p99Threshold:`float$()
@@ -30,19 +30,19 @@ config:([metric:`symbol$()]
 
 / Latency measurements (rolling window)
 / Stores recent measurements for percentile calculations
-metrics:([]
+perf.metrics:([]
   timestamp:`timestamp$();
   metric:`symbol$();
   latencyMs:`float$()
  );
 
 / Window size for metrics (keep last N measurements per metric)
-metricsWindowSize:1000;
+perf.metricsWindowSize:1000;
 
 / Default thresholds (milliseconds)
-defaultP50:50.0;   / 50ms p50
-defaultP90:100.0;  / 100ms p90
-defaultP99:200.0;  / 200ms p99
+perf.defaultP50:50.0;   / 50ms p50
+perf.defaultP90:100.0;  / 100ms p90
+perf.defaultP99:200.0;  / 200ms p99
 
 / ============================================================================
 / INITIALIZATION
@@ -50,23 +50,23 @@ defaultP99:200.0;  / 200ms p99
 
 / Initialize performance monitor with default thresholds
 / @return null
-init:{[]
+perf.init:{[]
   / Define standard metrics
   metricList:`orderbook_ingest`trade_ingest`orderbook_process`trade_process`alert_publish;
 
   / Set default thresholds
   `.gds.perf.config upsert flip `metric`p50Threshold`p90Threshold`p99Threshold!(
     metricList;
-    count[metricList]#defaultP50;
-    count[metricList]#defaultP90;
-    count[metricList]#defaultP99
+    count[metricList]#perf.defaultP50;
+    count[metricList]#perf.defaultP90;
+    count[metricList]#perf.defaultP99
   );
 
   / Initialize metrics table
-  `.gds.perf.metrics set 0#metrics;
+  `.gds.perf.metrics set 0#perf.metrics;
 
-  -1 ".gds.perf initialized with ",string[count config]," metrics";
-  -1 "  Default thresholds: p50=",string[defaultP50],"ms, p90=",string[defaultP90],"ms, p99=",string[defaultP99],"ms";
+  -1 ".gds.perf initialized with ",string[count perf.config]," metrics";
+  -1 "  Default thresholds: p50=",string[perf.defaultP50],"ms, p90=",string[perf.defaultP90],"ms, p99=",string[perf.defaultP99],"ms";
  };
 
 / ============================================================================
@@ -77,21 +77,21 @@ init:{[]
 / @param metric symbol - Metric name (e.g., `orderbook_ingest)
 / @param latencyMs float - Latency in milliseconds
 / @return null
-record:{[metric;latencyMs]
+perf.record:{[metric;latencyMs]
   / Insert measurement
   `.gds.perf.metrics upsert ((.z.P;metric;latencyMs));
 
   / Batch pruning: only prune when count exceeds 2x window size
   / This reduces overhead of pruning on every insert
-  metricCounts:exec count i by metric from metrics;
+  metricCounts:exec count i by metric from perf.metrics;
 
   / Prune metrics that exceed 2x window size
   {[m;cnt]
-    if[cnt > 2 * metricsWindowSize;
+    if[cnt > 2 * perf.metricsWindowSize;
       / Keep only last N measurements for this metric
-      metricRows:select from metrics where metric=m;
+      metricRows:select from perf.metrics where metric=m;
       metricRows:`timestamp xdesc metricRows;
-      toDelete:metricsWindowSize _ metricRows;
+      toDelete:perf.metricsWindowSize _ metricRows;
       delete from `.gds.perf.metrics where timestamp in exec timestamp from toDelete, metric=m;
     ];
   } ./: flip (key metricCounts; value metricCounts);
@@ -104,7 +104,7 @@ record:{[metric;latencyMs]
 / Calculate percentiles from a list of values using linear interpolation
 / @param values float list - Latency values
 / @return dict - `p50`p90`p99 percentiles
-calculatePercentiles:{[values]
+perf.calculatePercentiles:{[values]
   / Sort values
   sorted:asc values;
 
@@ -117,12 +117,12 @@ calculatePercentiles:{[values]
   / Interpolate between floor and ceiling indices
   interpolate:{[s;p]
     pos:(count[s]-1) * p;
-    lower:floor pos;
-    upper:ceiling pos;
+    lo:floor pos;
+    hi:ceiling pos;
     / If lower == upper (exact index), return that value
     / Otherwise interpolate between lower and upper
-    weight:pos - lower;
-    $[lower=upper; s[lower]; (1-weight) * s[lower] + weight * s[upper]]
+    weight:pos - lo;
+    $[lo=hi; s[lo]; (1-weight) * s[lo] + weight * s[hi]]
   };
 
   / Calculate percentiles
@@ -136,12 +136,12 @@ calculatePercentiles:{[values]
 / Get current percentiles for a metric
 / @param metric symbol - Metric name
 / @return dict - `p50`p90`p99`count
-getPercentiles:{[metric]
+perf.getPercentiles:{[metric]
   / Get measurements for this metric
-  measurements:exec latencyMs from metrics where metric=metric;
+  measurements:exec latencyMs from perf.metrics where metric=metric;
 
   / Calculate percentiles
-  percentiles:calculatePercentiles[measurements];
+  percentiles:perf.calculatePercentiles[measurements];
 
   / Add count
   percentiles[`count]:count measurements;
@@ -155,16 +155,16 @@ getPercentiles:{[metric]
 
 / Run performance check on all configured metrics
 / @return symbol - `PASS or `FAIL
-check:{[]
+perf.check:{[]
   / Get all configured metrics
-  metricList:exec metric from config;
+  metricList:exec metric from perf.config;
 
   / Check each metric
   issueCount:0;
 
   {[m]
     / Get current percentiles
-    percentiles:getPercentiles[m];
+    percentiles:perf.getPercentiles[m];
 
     / If no measurements, skip
     if[0 = percentiles`count;
@@ -172,7 +172,7 @@ check:{[]
     ];
 
     / Get thresholds for this metric
-    thresholds:exec first p50Threshold, first p90Threshold, first p99Threshold from config where metric=m;
+    thresholds:exec first p50Threshold, first p90Threshold, first p99Threshold from perf.config where metric=m;
     p50Threshold:thresholds 0;
     p90Threshold:thresholds 1;
     p99Threshold:thresholds 2;
@@ -212,14 +212,14 @@ check:{[]
 
 / Get summary report of all metrics
 / @return table - Metric summary with percentiles
-summary:{[]
+perf.summary:{[]
   / Get all configured metrics
-  metricList:exec metric from config;
+  metricList:exec metric from perf.config;
 
   / Calculate percentiles for each metric
   results:{[m]
-    percentiles:getPercentiles[m];
-    thresholds:exec first p50Threshold, first p90Threshold, first p99Threshold from config where metric=m;
+    percentiles:perf.getPercentiles[m];
+    thresholds:exec first p50Threshold, first p90Threshold, first p99Threshold from perf.config where metric=m;
 
     `metric`count`p50`p90`p99`p50Threshold`p90Threshold`p99Threshold!(
       m;
@@ -256,19 +256,19 @@ summary:{[]
 / @param p90 float - P90 threshold in ms
 / @param p99 float - P99 threshold in ms
 / @return null
-setThreshold:{[metric;p50;p90;p99]
+perf.setThreshold:{[metric;p50;p90;p99]
   `.gds.perf.config upsert (metric;p50;p90;p99);
   -1 "Set performance thresholds for ",string[metric],": p50=",string[p50],"ms, p90=",string[p90],"ms, p99=",string[p99],"ms";
  };
 
 / Get current config
 / @return table - Current configuration
-getConfig:{[] config};
+perf.getConfig:{[] perf.config};
 
 / Clear all metrics (for testing or reset)
 / @return null
-clearMetrics:{[]
-  `.gds.perf.metrics set 0#metrics;
+perf.clearMetrics:{[]
+  `.gds.perf.metrics set 0#perf.metrics;
   -1 "Cleared all performance metrics";
  };
 

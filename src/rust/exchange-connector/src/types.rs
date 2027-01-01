@@ -72,10 +72,16 @@ pub struct Order {
 pub enum OrderType {
     Limit,
     Market,
-    /// Stop-loss orders (future expansion)
+    /// Stop orders that become market orders when triggered
     StopLoss,
-    /// Take-profit orders (future expansion)
+    /// Take-profit orders that become market orders when triggered
     TakeProfit,
+    /// Stop orders that become limit orders when triggered
+    StopLossLimit,
+    /// Take-profit orders that become limit orders when triggered
+    TakeProfitLimit,
+    /// Trailing stop orders
+    TrailingStop,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]

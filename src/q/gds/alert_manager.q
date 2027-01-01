@@ -1,12 +1,12 @@
 / ============================================================================
 / alert_manager.q - GDS Alert Management & Routing
 / ============================================================================
-/
+//
 / Centralized alert routing system for GDS auditors.
 / Logs all alerts and routes to configured channels (console, logfile, webhook).
-/
+//
 / Dependencies: None
-/
+//
 / Usage:
 /   .gds.alert.init[]
 /   .gds.alert.raise[`CRITICAL;`heartbeat;"No data for 60s";`exchange`sym!(`kraken;`BTCUSD)]
@@ -124,7 +124,7 @@ alert.sendLogfile:{[severity;auditor;message;details]
 
   / Ensure log directory exists (if path has directory component)
   @[{system "mkdir -p ",1_string hsym`$"." -1_"/",string x}; logPath;
-    {/ Ignore error if already exists or path is current dir
+    { / Ignore error if already exists or path is current dir
     }];
 
   / Format log entry

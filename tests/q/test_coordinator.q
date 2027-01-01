@@ -1,5 +1,5 @@
 / ============================================================================
-/ test_coordinator.q - Tests for Exchange Coordinator (15 tests)
+/ test_coordinator.q - Tests for Exchange Coordinator
 / ============================================================================
 / Tests routing, mode enforcement, error handling, rate limiting
 / ============================================================================
@@ -11,8 +11,17 @@
 / SETUP & TEARDOWN
 / ============================================================================
 
+/ Globals the mocks replace. setUp records each (whether it existed, its value) and
+/ tearDown puts it back, so the mocks cannot leak into other files. validateOrder is
+/ hidden so the coordinator falls back to the checkRateLimit mock.
+.tcoord.names:`.exchange.registry.isRegistered`.exchange.placeOrder`.exchange.cancelOrder`.exchange.getBalance`.exchange.getPosition`.risk.checkRateLimit`.risk.validateOrder`.log.event;
+.tcoord.saved:()!();
+
+.tcoord.drop:{[n] ns:`$"."sv -1_"."vs string n; ![ns;();0b;enlist last `$"."vs string n]};
+
 setUp:{[]
-  / Initialize coordinator
+  .tcoord.saved:.tcoord.names!{$[()~key x;(0b;::);(1b;get x)]} each .tcoord.names;
+  if[first .tcoord.saved `.risk.validateOrder; .tcoord.drop `.risk.validateOrder];
   .exchange.coordinator.init[];
 
   / Mock exchange registry (since we don't load full registry)
@@ -48,11 +57,14 @@ setUp:{[]
 
   / Mock risk.checkRateLimit (allow all by default)
   .risk.checkRateLimit:{[ex;pair] (1b;"")};
+
+  / Mock logger (the logger module is not loaded here)
+  .log.event:{[l;c;e;d] ::};
  }
 
 tearDown:{[]
-  / Reset coordinator state
   .exchange.coordinator.init[];
+  {[n] $[.tcoord.saved[n] 0; n set .tcoord.saved[n] 1; not ()~key n; .tcoord.drop n; ::]} each .tcoord.names;
  }
 
 / ============================================================================
@@ -94,9 +106,9 @@ test_mode_enforcement_dryrun:{
   / Verify status is simulated
   .test.assertEqual["Status is simulated"; `simulated; result`status];
 
-  / Verify order is in routing table with pending status
+  / Verify the order is in the routing table and open
   routing:select from .exchange.coordinator.orderRouting where orderId=result`orderId;
-  .test.assertEqual["Routing status is pending"; `pending; first exec status from routing];
+  .test.assertEqual["Routing status is open once the venue accepts the order"; `open; first exec status from routing];
 
   tearDown[];
  }
@@ -135,7 +147,7 @@ test_handle_exchange_error:{
   .exchange.coordinator.setMode[`live];
 
   / Attempt to place order (should fail gracefully)
-  result:@[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {`error!enlist x}];
+  result:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {(enlist `error)!enlist x}];
 
   / Verify error was returned
   .test.assert["Error returned"; `error in key result];
@@ -176,13 +188,13 @@ test_rate_limit_check_before_order:{
   setUp[];
 
   / Override checkRateLimit to reject
-  .risk.checkRateLimit:{[ex;pair] (0b;"Rate limit exceeded")};
+  .risk.checkRateLimit:{[ex;pair] (0b;`rateLimitExceeded)};
 
   / Connect exchange
   .exchange.coordinator.connect[`binance];
 
   / Attempt to place order (should fail rate check)
-  result:@[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {`error!enlist x}];
+  result:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {(enlist `error)!enlist x}];
 
   / Verify error mentions rate limit
   .test.assert["Rate limit error"; (result`error) like "*Rate limit*"];
@@ -198,19 +210,19 @@ test_invalid_inputs_rejected:{
   .exchange.coordinator.connect[`binance];
 
   / Test invalid price (negative)
-  result1:@[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; -1000j; 1000000j); {`error!enlist x}];
+  result1:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; -1000j; 1000000j); {(enlist `error)!enlist x}];
   .test.assert["Negative price rejected"; (result1`error) like "*Invalid price*"];
 
   / Test invalid quantity (zero)
-  result2:@[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 0j); {`error!enlist x}];
+  result2:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 0j); {(enlist `error)!enlist x}];
   .test.assert["Zero quantity rejected"; (result2`error) like "*Invalid quantity*"];
 
   / Test invalid side
-  result3:@[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `invalid; 50000000000j; 1000000j); {`error!enlist x}];
+  result3:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `invalid; 50000000000j; 1000000j); {(enlist `error)!enlist x}];
   .test.assert["Invalid side rejected"; (result3`error) like "*Invalid side*"];
 
   / Test null pair
-  result4:@[.exchange.coordinator.placeOrder; (`binance; `; `limit; `buy; 50000000000j; 1000000j); {`error!enlist x}];
+  result4:.[.exchange.coordinator.placeOrder; (`binance; `; `limit; `buy; 50000000000j; 1000000j); {(enlist `error)!enlist x}];
   .test.assert["Null pair rejected"; (result4`error) like "*Invalid pair*"];
 
   tearDown[];
@@ -256,7 +268,7 @@ test_duplicate_order_detection:{
   .exchange.coordinator.orderIdCounter-:1;
 
   / Attempt to place order with same ID (should fail)
-  result2:@[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {`error!enlist x}];
+  result2:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {(enlist `error)!enlist x}];
 
   / Verify duplicate detected
   .test.assert["Duplicate detected"; (result2`error) like "*Duplicate order*"];
@@ -269,7 +281,7 @@ test_connection_validation:{
   setUp[];
 
   / Attempt to place order without connecting
-  result:@[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {`error!enlist x}];
+  result:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {(enlist `error)!enlist x}];
 
   / Verify error mentions not connected
   .test.assert["Not connected error"; (result`error) like "*not connected*"];
@@ -291,11 +303,12 @@ test_health_status_tracking:{
   health1:.exchange.coordinator.getHealthStatus[`binance];
   .test.assertEqual["Error count zero after success"; 0j; health1`errorCount];
 
-  / Override placeOrder to fail
+  / Override placeOrder to fail; only live mode reaches the exchange
+  .exchange.coordinator.setMode[`live];
   .exchange.placeOrder:{[ex;pair;orderType;side;price;qty] '"Test error"};
 
   / Failed operation (protected)
-  @[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); ::];
+  .[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); ::];
 
   / Check health (should have error count)
   health2:.exchange.coordinator.getHealthStatus[`binance];
@@ -371,12 +384,25 @@ test_disconnect_clears_cache:{
   tearDown[];
  }
 
+/ Test: a failure on one exchange must not stop other exchanges connecting
+test_connect_after_exchange_failure:{
+  setUp[];
+  .exchange.coordinator.connect[`binance];
+  .exchange.coordinator.updateHealth[`binance; 0b];
+  .test.assert["error time recorded"; not ()~.exchange.coordinator.connections[`binance;`lastError]];
+  .exchange.coordinator.connect[`kraken];
+  .test.assert["second exchange connects after a failure on the first"; .exchange.coordinator.isConnected[`kraken]];
+  .exchange.coordinator.updateHealth[`binance; 1b];
+  .test.assert["success clears the error time"; ()~.exchange.coordinator.connections[`binance;`lastError]];
+  tearDown[];
+ }
+
 / Test: Unregistered exchange rejected
 test_unregistered_exchange_rejected:{
   setUp[];
 
   / Attempt to connect to unregistered exchange
-  result:@[.exchange.coordinator.connect; `fake_exchange; {`error!enlist x}];
+  result:@[.exchange.coordinator.connect; `fake_exchange; {(enlist `error)!enlist x}];
 
   / Verify error
   .test.assert["Unregistered exchange rejected"; (result`error) like "*not registered*"];

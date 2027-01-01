@@ -4,8 +4,6 @@
     "maxPositionPct": 10.0
   },
   "drawdown": {
-    "warnPct": 5.0,
-    "haltPct": 10.0,
     "maxPct": 15.0
   },
   "rateLimit": {
