@@ -1,0 +1,22 @@
+# Allowlist only Rust workspace manifests and crate sources; exclude target, env, and secrets.
+*
+!Cargo.toml
+!Cargo.lock
+!exchange-connector/Cargo.toml
+!exchange-connector/src/**
+!exchange-daemon/Cargo.toml
+!exchange-daemon/src/**
+!gds-common/Cargo.toml
+!gds-common/src/**
+!gds-orderbook-subscriber/Cargo.toml
+!gds-orderbook-subscriber/src/**
+!gds-trade-subscriber/Cargo.toml
+!gds-trade-subscriber/src/**
+!kdb-ipc/Cargo.toml
+!kdb-ipc/src/**
+
+**/.env
+**/.env.*
+**/*.lic
+**/*.pem
+**/*.key

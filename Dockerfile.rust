@@ -1,9 +1,29 @@
-FROM rust:1.82-bookworm AS builder
+# Build with src/rust as the build context:
+#   docker build -f Dockerfile.rust src/rust
+FROM rust:1.92.0-bookworm AS builder
 WORKDIR /usr/src/medusa
-COPY src/rust/ .
-RUN cargo build --workspace --release
+COPY Cargo.toml Cargo.lock ./
+COPY exchange-connector/Cargo.toml ./exchange-connector/Cargo.toml
+COPY exchange-connector/src ./exchange-connector/src
+COPY exchange-daemon/Cargo.toml ./exchange-daemon/Cargo.toml
+COPY exchange-daemon/src ./exchange-daemon/src
+COPY gds-common/Cargo.toml ./gds-common/Cargo.toml
+COPY gds-common/src ./gds-common/src
+COPY gds-orderbook-subscriber/Cargo.toml ./gds-orderbook-subscriber/Cargo.toml
+COPY gds-orderbook-subscriber/src ./gds-orderbook-subscriber/src
+COPY gds-trade-subscriber/Cargo.toml ./gds-trade-subscriber/Cargo.toml
+COPY gds-trade-subscriber/src ./gds-trade-subscriber/src
+COPY kdb-ipc/Cargo.toml ./kdb-ipc/Cargo.toml
+COPY kdb-ipc/src ./kdb-ipc/src
+RUN cargo build --workspace --release --locked \
+    && mkdir -p /opt/runtime-libs \
+    && cp -L /usr/lib/*-linux-gnu/libssl.so.3 /usr/lib/*-linux-gnu/libcrypto.so.3 /opt/runtime-libs/
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /opt/runtime-libs/libssl.so.3 /opt/runtime-libs/libcrypto.so.3 /usr/local/lib/
+RUN ldconfig
 COPY --from=builder /usr/src/medusa/target/release/exchange-daemon /usr/local/bin/
+COPY --from=builder /usr/src/medusa/target/release/gds-trade-subscriber /usr/local/bin/
+COPY --from=builder /usr/src/medusa/target/release/gds-orderbook-subscriber /usr/local/bin/
 CMD ["exchange-daemon"]
