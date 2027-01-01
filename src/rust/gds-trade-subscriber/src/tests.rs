@@ -3,6 +3,45 @@
 //! Tests cover deduplication, exchange adapter parsing, and trade normalization.
 
 #[cfg(test)]
+mod env_guard {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(super) struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(String, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        pub(super) fn new(vars: &[(&str, Option<&str>)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for (key, val) in vars {
+                saved.push(((*key).to_string(), std::env::var_os(key)));
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in &self.saved {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod deduplicator_tests {
     use crate::deduplicator::TradeDeduplicator;
 
@@ -87,10 +126,17 @@ mod deduplicator_tests {
 
 #[cfg(test)]
 mod exchange_adapter_tests {
+    use super::env_guard::EnvGuard;
     use crate::exchange_adapter::{
         BitstampTradeAdapter, CoinbaseTradeAdapter, KrakenTradeAdapter, TradeAdapter,
     };
     use exchange_connector::types::Side;
+
+    fn coinbase_adapter(advanced: bool) -> CoinbaseTradeAdapter {
+        let val = advanced.then_some("true");
+        let _guard = EnvGuard::new(&[("COINBASE_USE_ADVANCED_TRADE", val)]);
+        CoinbaseTradeAdapter::new("http://test".to_string())
+    }
 
     #[test]
     fn test_bitstamp_subscribe_message() {
@@ -131,7 +177,7 @@ mod exchange_adapter_tests {
 
     #[test]
     fn test_coinbase_subscribe_message() {
-        let adapter = CoinbaseTradeAdapter::new("http://test".to_string());
+        let adapter = coinbase_adapter(false);
         let msg = adapter.build_subscribe_message(&["BTC-USD".to_string(), "ETH-USD".to_string()]);
         assert!(msg.contains("matches"));
         assert!(msg.contains("BTC-USD"));
@@ -140,8 +186,7 @@ mod exchange_adapter_tests {
 
     #[test]
     fn test_coinbase_parse_trade_message() {
-        std::env::remove_var("COINBASE_USE_ADVANCED_TRADE"); // Ensure legacy mode
-        let adapter = CoinbaseTradeAdapter::new("http://test".to_string());
+        let adapter = coinbase_adapter(false);
         let json = r#"{"type":"match","trade_id":123,"price":"50000.00","size":"0.5","side":"buy","time":"2024-01-01T00:00:00.000000Z","product_id":"BTC-USD"}"#;
 
         let trades = adapter.parse_message(json).unwrap();
@@ -158,8 +203,7 @@ mod exchange_adapter_tests {
 
     #[test]
     fn test_coinbase_parse_sell_trade() {
-        std::env::remove_var("COINBASE_USE_ADVANCED_TRADE"); // Ensure legacy mode
-        let adapter = CoinbaseTradeAdapter::new("http://test".to_string());
+        let adapter = coinbase_adapter(false);
         let json = r#"{"type":"match","trade_id":456,"price":"3000.50","size":"2.0","side":"sell","time":"2024-01-01T00:00:00Z","product_id":"ETH-USD"}"#;
 
         let trades = adapter.parse_message(json).unwrap();
@@ -271,9 +315,7 @@ mod exchange_adapter_tests {
 
     #[test]
     fn test_coinbase_non_trade_messages_ignored() {
-        // Ensure we're in legacy mode for this test
-        std::env::remove_var("COINBASE_USE_ADVANCED_TRADE");
-        let adapter = CoinbaseTradeAdapter::new("http://test".to_string());
+        let adapter = coinbase_adapter(false);
         let json =
             r#"{"type":"subscriptions","channels":[{"name":"matches","product_ids":["BTC-USD"]}]}"#;
 
@@ -337,9 +379,7 @@ mod exchange_adapter_tests {
 
     #[test]
     fn test_coinbase_advanced_trade() {
-        // Enable Advanced Trade mode for this test
-        std::env::set_var("COINBASE_USE_ADVANCED_TRADE", "true");
-        let adapter = CoinbaseTradeAdapter::new("http://test".to_string());
+        let adapter = coinbase_adapter(true);
 
         // Correct Coinbase Advanced Trade format with channel and events
         let json = r#"{"channel":"market_trades","events":[{"trades":[{"trade_id":"123","product_id":"BTC-USD","price":"67000.00","size":"0.5","side":"BUY","time":"2024-01-01T00:00:00.000000Z"}]}]}"#;
@@ -352,14 +392,11 @@ mod exchange_adapter_tests {
         assert_eq!(trade.symbol, "BTC-USD");
         assert_eq!(trade.price, 67000.0);
         assert_eq!(trade.side, Side::Buy);
-
-        std::env::remove_var("COINBASE_USE_ADVANCED_TRADE");
     }
 
     #[test]
     fn test_coinbase_advanced_multiple_trades() {
-        std::env::set_var("COINBASE_USE_ADVANCED_TRADE", "true");
-        let adapter = CoinbaseTradeAdapter::new("http://test".to_string());
+        let adapter = coinbase_adapter(true);
 
         // Multiple trades in single event
         let json = r#"{"channel":"market_trades","events":[{"trades":[{"trade_id":"1","product_id":"BTC-USD","price":"67000.00","size":"0.5","side":"BUY","time":"2024-01-01T00:00:00Z"},{"trade_id":"2","product_id":"BTC-USD","price":"67001.00","size":"0.3","side":"SELL","time":"2024-01-01T00:00:01Z"}]}]}"#;
@@ -368,8 +405,6 @@ mod exchange_adapter_tests {
         assert_eq!(trades.len(), 2);
         assert_eq!(trades[0].side, Side::Buy);
         assert_eq!(trades[1].side, Side::Sell);
-
-        std::env::remove_var("COINBASE_USE_ADVANCED_TRADE");
     }
 
     // === Kraken v2 Trade Tests ===
@@ -454,8 +489,7 @@ mod exchange_adapter_tests {
 
     #[test]
     fn test_side_detection_coinbase() {
-        std::env::remove_var("COINBASE_USE_ADVANCED_TRADE"); // Ensure legacy mode
-        let adapter = CoinbaseTradeAdapter::new("http://test".to_string());
+        let adapter = coinbase_adapter(false);
 
         // side="buy"
         let buy_json = r#"{"type":"match","trade_id":1,"price":"50000.00","size":"1.0","side":"buy","time":"2024-01-01T00:00:00Z","product_id":"BTC-USD"}"#;
@@ -502,10 +536,12 @@ mod exchange_adapter_tests {
 
 #[cfg(test)]
 mod alpaca_subscriber_tests {
+    use super::env_guard::EnvGuard;
     use gds_common::ExchangeConfig;
 
     #[test]
     fn test_alpaca_config_factory() {
+        let _guard = EnvGuard::new(&[]);
         let cfg = ExchangeConfig::alpaca();
         assert_eq!(cfg.name, "alpaca");
         assert!(cfg.ws_url.starts_with("wss://stream.data.alpaca.markets"));
@@ -514,8 +550,7 @@ mod alpaca_subscriber_tests {
 
     #[test]
     fn test_alpaca_disabled_without_credentials() {
-        std::env::remove_var("ALPACA_API_KEY");
-        std::env::remove_var("ALPACA_SECRET_KEY");
+        let _guard = EnvGuard::new(&[("ALPACA_API_KEY", None), ("ALPACA_SECRET_KEY", None)]);
         let cfg = ExchangeConfig::alpaca();
         assert!(
             !cfg.enabled,
