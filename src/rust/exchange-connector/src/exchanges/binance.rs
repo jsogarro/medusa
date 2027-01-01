@@ -107,17 +107,26 @@ impl BinanceClient {
     }
 
     /// Convert one open-order row; an unknown side or type is an error.
-    fn open_order_from(o: BinanceOrder) -> Result<Order, ExchangeError> {
+    fn open_order_from(o: &BinanceOrder) -> Result<Order, ExchangeError> {
         let side = parse_side(&o.side)?;
         let order_type = parse_order_type(&o.order_type)?;
         let status = match o.status.as_str() {
-            "NEW" => OrderStatus::Open,
+            // PENDING_CANCEL is still resting while the cancel is in flight.
+            "NEW" | "PENDING_CANCEL" => OrderStatus::Open,
             "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
             "PENDING_NEW" => OrderStatus::Pending,
-            // Still resting while the cancel is in flight.
-            "PENDING_CANCEL" => OrderStatus::Open,
             other => return Err(unknown_status(other)),
         };
+        let parse_ms = |field: &str, ms: u64| -> Result<DateTime<Utc>, ExchangeError> {
+            i64::try_from(ms)
+                .ok()
+                .and_then(DateTime::from_timestamp_millis)
+                .ok_or_else(|| {
+                    ExchangeError::Other(format!("Invalid Binance {field} timestamp '{ms}'"))
+                })
+        };
+        let created_at = parse_ms("time", o.time)?;
+        let updated_at = parse_ms("updateTime", o.update_time)?;
 
         Ok(Order {
             id: Some(o.order_id.to_string()),
@@ -131,9 +140,8 @@ impl BinanceClient {
             client_order_id: None,
             filled_quantity: o.executed_qty.parse().unwrap_or(0.0),
             average_price: None,
-            created_at: DateTime::from_timestamp_millis(o.time as i64).unwrap_or_else(Utc::now),
-            updated_at: DateTime::from_timestamp_millis(o.update_time as i64)
-                .unwrap_or_else(Utc::now),
+            created_at,
+            updated_at,
         })
     }
 
@@ -142,7 +150,8 @@ impl BinanceClient {
     fn parse_open_rows(body: &str) -> Result<Vec<OpenRow>, ExchangeError> {
         let values: Vec<serde_json::Value> = serde_json::from_str(body)?;
         Ok(open_rows(values, "orderId", "symbol", |v| {
-            Self::open_order_from(serde_json::from_value(v)?)
+            let order: BinanceOrder = serde_json::from_value(v)?;
+            Self::open_order_from(&order)
         }))
     }
 
@@ -154,7 +163,7 @@ impl BinanceClient {
             ));
         }
 
-        let url = format!("{}/api/v3/openOrders", BASE_URL);
+        let url = format!("{BASE_URL}/api/v3/openOrders");
         // Wait for the limiter before taking the timestamp that gets signed.
         self.rate_limiter.acquire(Some("/openOrders"), 1).await;
         let timestamp = Self::get_timestamp_ms();
@@ -544,8 +553,10 @@ impl ExchangeClient for BinanceClient {
             .await?
             .into_iter()
             .find(|r| r.id == order_id)
-            .map(|r| r.parsed)
-            .unwrap_or_else(|| Err(ExchangeError::OrderNotFound(order_id.to_string())))
+            .map_or_else(
+                || Err(ExchangeError::OrderNotFound(order_id.to_string())),
+                |r| r.parsed,
+            )
     }
 
     async fn place_order(&self, order: &Order) -> Result<String, ExchangeError> {
@@ -1086,20 +1097,82 @@ mod tests {
     }
 
     #[test]
+    fn open_order_from_rejects_invalid_or_overflowing_timestamps() {
+        let normal = BinanceClient::open_order_from(&open_row("BUY", "LIMIT")).unwrap();
+        let expected = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        assert_eq!(normal.created_at, expected);
+        assert_eq!(normal.updated_at, expected);
+
+        for (time, update_time) in [
+            (u64::MAX, 1_700_000_000_000),
+            (1_700_000_000_000, u64::MAX),
+            (i64::MAX as u64, 1_700_000_000_000),
+            (1_700_000_000_000, i64::MAX as u64),
+        ] {
+            let bad: BinanceOrder = serde_json::from_value(serde_json::json!({
+                "orderId": 9,
+                "symbol": "BTCUSDT",
+                "status": "NEW",
+                "side": "BUY",
+                "type": "LIMIT",
+                "price": "50000",
+                "origQty": "1",
+                "executedQty": "0",
+                "time": time,
+                "updateTime": update_time
+            }))
+            .unwrap();
+            assert!(
+                BinanceClient::open_order_from(&bad).is_err(),
+                "expected invalid timestamp ({time}, {update_time}) to be rejected, not replaced with Utc::now()"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_timestamp_row_stays_cancellable_and_retains_valid_rows() {
+        let body = format!(
+            r#"[
+                {{"orderId":1,"symbol":"BTCUSDT","status":"NEW","side":"BUY","type":"LIMIT",
+                  "price":"1","origQty":"1","executedQty":"0","time":1700000000000,"updateTime":1700000000000}},
+                {{"orderId":2,"symbol":"ETHUSDT","status":"NEW","side":"BUY","type":"LIMIT",
+                  "price":"1","origQty":"1","executedQty":"0","time":{},"updateTime":1700000000000}},
+                {{"orderId":3,"symbol":"SOLUSDT","status":"NEW","side":"BUY","type":"LIMIT",
+                  "price":"1","origQty":"1","executedQty":"0","time":1700000000000,"updateTime":{}}}
+            ]"#,
+            u64::MAX,
+            i64::MAX as u64
+        );
+        let rows = BinanceClient::parse_open_rows(&body).unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.symbol.as_deref().unwrap()))
+            .collect();
+        assert_eq!(ids, [("1", "BTCUSDT"), ("2", "ETHUSDT"), ("3", "SOLUSDT")]);
+        assert!(rows[0].parsed.is_ok());
+        assert!(rows[1].parsed.is_err());
+        assert!(rows[2].parsed.is_err());
+
+        let parsed = crate::client::parsed_orders("binance", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("1"));
+    }
+
+    #[test]
     fn open_order_from_rejects_unknown_side_or_type() {
-        let ok = BinanceClient::open_order_from(open_row("SELL", "MARKET")).unwrap();
+        let ok = BinanceClient::open_order_from(&open_row("SELL", "MARKET")).unwrap();
         assert_eq!((ok.side, ok.order_type), (Side::Sell, OrderType::Market));
-        assert!(BinanceClient::open_order_from(open_row("SHORT", "LIMIT")).is_err());
-        assert!(BinanceClient::open_order_from(open_row("BUY", "ICEBERG")).is_err());
-        let stop = BinanceClient::open_order_from(open_row("BUY", "STOP_LOSS_LIMIT")).unwrap();
+        assert!(BinanceClient::open_order_from(&open_row("SHORT", "LIMIT")).is_err());
+        assert!(BinanceClient::open_order_from(&open_row("BUY", "ICEBERG")).is_err());
+        let stop = BinanceClient::open_order_from(&open_row("BUY", "STOP_LOSS_LIMIT")).unwrap();
         assert_eq!(stop.order_type, OrderType::StopLossLimit);
-        let maker = BinanceClient::open_order_from(open_row("BUY", "LIMIT_MAKER")).unwrap();
+        let maker = BinanceClient::open_order_from(&open_row("BUY", "LIMIT_MAKER")).unwrap();
         assert_eq!(maker.order_type, OrderType::Limit);
     }
 
     #[test]
     fn open_order_from_maps_status_and_rejects_unknown() {
-        let part = BinanceClient::open_order_from(open_row_with_status(
+        let part = BinanceClient::open_order_from(&open_row_with_status(
             "BUY",
             "LIMIT",
             "PARTIALLY_FILLED",
@@ -1107,7 +1180,8 @@ mod tests {
         .unwrap();
         assert_eq!(part.status, OrderStatus::PartiallyFilled);
         assert!(
-            BinanceClient::open_order_from(open_row_with_status("BUY", "LIMIT", "FILLED")).is_err()
+            BinanceClient::open_order_from(&open_row_with_status("BUY", "LIMIT", "FILLED"))
+                .is_err()
         );
     }
 
@@ -1118,7 +1192,7 @@ mod tests {
             ("PENDING_CANCEL", OrderStatus::Open),
         ] {
             let o =
-                BinanceClient::open_order_from(open_row_with_status("BUY", "LIMIT", raw)).unwrap();
+                BinanceClient::open_order_from(&open_row_with_status("BUY", "LIMIT", raw)).unwrap();
             assert_eq!(o.status, want, "{raw}");
         }
     }

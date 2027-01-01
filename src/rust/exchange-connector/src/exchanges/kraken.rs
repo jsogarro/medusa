@@ -3,8 +3,8 @@
 //! REST API documentation: https://docs.kraken.com/rest/
 
 use crate::client::{
-    http_client, open_rows, parse_order_type, parse_side, parsed_orders, unknown_status,
-    ExchangeClient, ExchangeError, OpenRow, MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
+    http_client, parse_order_type, parse_side, parsed_orders, unknown_status, ExchangeClient,
+    ExchangeError, OpenRow, MAX_PRICE, MAX_QUANTITY, MIN_POSITIVE,
 };
 use crate::rate_limiter::RateLimiter;
 use crate::types::{Balance, Order, OrderBook, OrderStatus, OrderType, PriceLevel, Side};
@@ -111,7 +111,7 @@ impl KrakenClient {
     }
 
     /// Convert one open-order row; an unknown side or type is an error.
-    fn open_order_from(order_id: String, info: KrakenOrderInfo) -> Result<Order, ExchangeError> {
+    fn open_order_from(order_id: String, info: &KrakenOrderInfo) -> Result<Order, ExchangeError> {
         let side = parse_side(&info.descr.side)?;
         let order_type = parse_order_type(&info.descr.ordertype)?;
         let status = match info.status.as_str() {
@@ -150,21 +150,24 @@ impl KrakenClient {
         let result = data
             .result
             .ok_or_else(|| ExchangeError::Other("Missing result in Kraken response".into()))?;
-        let values = result
+        Ok(result
             .open
             .into_iter()
-            .map(|(txid, mut v)| {
-                if let Some(o) = v.as_object_mut() {
-                    o.insert("txid".into(), txid.into());
+            .filter_map(|(txid, v)| {
+                if txid.trim().is_empty() {
+                    tracing::error!("open order without a readable 'txid' dropped: {v}");
+                    return None;
                 }
-                v
+                let parsed = serde_json::from_value::<KrakenOrderInfo>(v)
+                    .map_err(ExchangeError::from)
+                    .and_then(|info| Self::open_order_from(txid.clone(), &info));
+                Some(OpenRow {
+                    id: txid,
+                    symbol: None,
+                    parsed,
+                })
             })
-            .collect();
-        Ok(open_rows(values, "txid", "txid", |v| {
-            let id = v["txid"].as_str().unwrap_or_default().to_string();
-            let info: KrakenOrderInfo = serde_json::from_value(v)?;
-            Self::open_order_from(id, info)
-        }))
+            .collect())
     }
 
     /// Fetch every resting order, parseable or not.
@@ -193,7 +196,7 @@ impl KrakenClient {
         self.signed_post(endpoint, path, build, |postdata, signature| async move {
             let response = self
                 .client
-                .post(format!("{}{}", BASE_URL, path))
+                .post(format!("{BASE_URL}{path}"))
                 .header("API-Key", &self.api_key)
                 .header("API-Sign", signature)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -540,8 +543,10 @@ impl ExchangeClient for KrakenClient {
             .await?
             .into_iter()
             .find(|r| r.id == order_id)
-            .map(|r| r.parsed)
-            .unwrap_or_else(|| Err(ExchangeError::OrderNotFound(order_id.to_string())))
+            .map_or_else(
+                || Err(ExchangeError::OrderNotFound(order_id.to_string())),
+                |r| r.parsed,
+            )
     }
 
     async fn place_order(&self, order: &Order) -> Result<String, ExchangeError> {
@@ -711,11 +716,11 @@ mod tests {
 
     #[test]
     fn open_order_from_rejects_unknown_side_or_type() {
-        let ok = KrakenClient::open_order_from("O1".into(), open_info("sell", "market")).unwrap();
+        let ok = KrakenClient::open_order_from("O1".into(), &open_info("sell", "market")).unwrap();
         assert_eq!((ok.side, ok.order_type), (Side::Sell, OrderType::Market));
-        assert!(KrakenClient::open_order_from("O1".into(), open_info("short", "limit")).is_err());
-        assert!(KrakenClient::open_order_from("O1".into(), open_info("buy", "iceberg")).is_err());
-        let stop = KrakenClient::open_order_from("O1".into(), open_info("buy", "stop-loss-limit"))
+        assert!(KrakenClient::open_order_from("O1".into(), &open_info("short", "limit")).is_err());
+        assert!(KrakenClient::open_order_from("O1".into(), &open_info("buy", "iceberg")).is_err());
+        let stop = KrakenClient::open_order_from("O1".into(), &open_info("buy", "stop-loss-limit"))
             .unwrap();
         assert_eq!(stop.order_type, OrderType::StopLossLimit);
     }
@@ -724,13 +729,13 @@ mod tests {
     fn open_order_from_maps_status_and_rejects_unknown() {
         let pending = KrakenClient::open_order_from(
             "O1".into(),
-            open_info_with_status("buy", "limit", "pending"),
+            &open_info_with_status("buy", "limit", "pending"),
         )
         .unwrap();
         assert_eq!(pending.status, OrderStatus::Pending);
         assert!(KrakenClient::open_order_from(
             "O1".into(),
-            open_info_with_status("buy", "limit", "closed")
+            &open_info_with_status("buy", "limit", "closed")
         )
         .is_err());
     }
@@ -751,6 +756,72 @@ mod tests {
         let parsed = crate::client::parsed_orders("kraken", rows);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id.as_deref(), Some("OAAA-1"));
+    }
+
+    #[test]
+    fn parse_open_rows_keeps_non_object_txids_without_fabricating_details() {
+        let body = r#"{"error":[],"result":{"open":{
+            "OVALID-1":{"descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit","price":"1"},
+                        "vol":"1","vol_exec":"0","status":"open","opentm":1.0},
+            "OMAL-2":{"weird":"shape"},
+            "OBADTYPE-3":{"descr":{"pair":"XBTUSD","type":"buy","ordertype":"iceberg","price":"1"},
+                          "vol":"1","vol_exec":"0","status":"open","opentm":1.0},
+            "ONULL-4":null,
+            "OSTR-5":"scalar",
+            "ONUM-6":42,
+            "OARR-7":[],
+            "":{"descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit","price":"1"},
+                "vol":"1","vol_exec":"0","status":"open","opentm":1.0},
+            "   \t\n":{"descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit","price":"1"},
+                      "vol":"1","vol_exec":"0","status":"open","opentm":1.0}}}}"#;
+
+        let rows = KrakenClient::parse_open_rows(body).unwrap();
+        let mut ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "OARR-7",
+                "OBADTYPE-3",
+                "OMAL-2",
+                "ONULL-4",
+                "ONUM-6",
+                "OSTR-5",
+                "OVALID-1",
+            ]
+        );
+
+        for row in &rows {
+            assert_eq!(row.symbol, None, "must not fabricate symbol for {}", row.id);
+            match row.id.as_str() {
+                "OVALID-1" => {
+                    let order = row.parsed.as_ref().expect("valid order must parse");
+                    assert_eq!(order.id.as_deref(), Some("OVALID-1"));
+                    assert_eq!(order.pair, "XBTUSD");
+                }
+                "OBADTYPE-3" => {
+                    assert!(
+                        matches!(row.parsed, Err(ExchangeError::Other(_))),
+                        "expected ExchangeError::Other for {}, got {:?}",
+                        row.id,
+                        row.parsed
+                    );
+                }
+                "OMAL-2" | "ONULL-4" | "OSTR-5" | "ONUM-6" | "OARR-7" => {
+                    assert!(
+                        matches!(row.parsed, Err(ExchangeError::JsonParse(_))),
+                        "expected ExchangeError::JsonParse for {}, got {:?}",
+                        row.id,
+                        row.parsed
+                    );
+                }
+                other => panic!("unexpected txid {other}"),
+            }
+        }
+
+        let parsed = crate::client::parsed_orders("kraken", rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("OVALID-1"));
     }
 
     fn minted() -> u64 {

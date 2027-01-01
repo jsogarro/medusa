@@ -100,10 +100,10 @@ impl BitstampClient {
     fn build_order_request(order: &Order) -> Result<OrderEndpoint, ExchangeError> {
         let pair = Self::normalize_pair(&order.pair);
         let endpoint = match (order.side, order.order_type) {
-            (Side::Buy, OrderType::Limit) => format!("/buy/{}/", pair),
-            (Side::Sell, OrderType::Limit) => format!("/sell/{}/", pair),
-            (Side::Buy, OrderType::Market) => format!("/buy/market/{}/", pair),
-            (Side::Sell, OrderType::Market) => format!("/sell/market/{}/", pair),
+            (Side::Buy, OrderType::Limit) => format!("/buy/{pair}/"),
+            (Side::Sell, OrderType::Limit) => format!("/sell/{pair}/"),
+            (Side::Buy, OrderType::Market) => format!("/buy/market/{pair}/"),
+            (Side::Sell, OrderType::Market) => format!("/sell/market/{pair}/"),
             _ => {
                 return Err(ExchangeError::InvalidRequest(format!(
                     "Unsupported order type: {:?}",
@@ -146,8 +146,7 @@ impl BitstampClient {
             .datetime
             .as_ref()
             .and_then(|dt| DateTime::parse_from_rfc3339(dt).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(Utc::now);
+            .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
 
         Ok(Order {
             id: Some(o.id),
@@ -604,6 +603,57 @@ mod tests {
         let parsed = crate::client::parsed_orders("bitstamp", rows);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn build_order_request_formats_all_side_and_type_endpoints() {
+        for (side, order_type, want) in [
+            (Side::Buy, OrderType::Limit, "/buy/btcusd/"),
+            (Side::Sell, OrderType::Limit, "/sell/btcusd/"),
+            (Side::Buy, OrderType::Market, "/buy/market/btcusd/"),
+            (Side::Sell, OrderType::Market, "/sell/market/btcusd/"),
+        ] {
+            let order = Order {
+                side,
+                order_type,
+                ..crate::client::tests::sample_order()
+            };
+            let (endpoint, _) = BitstampClient::build_order_request(&order).unwrap();
+            assert_eq!(endpoint, want);
+        }
+    }
+
+    #[test]
+    fn open_order_from_parses_rfc3339_datetime_and_falls_back_on_invalid() {
+        let valid: BitstampOrderResponse = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "type": "0",
+            "price": "50000",
+            "amount": "1",
+            "datetime": "2026-02-03T04:05:06+00:00"
+        }))
+        .unwrap();
+        let parsed = BitstampClient::open_order_from(valid, Some("BTC/USD")).unwrap();
+        assert_eq!(
+            parsed.created_at,
+            DateTime::parse_from_rfc3339("2026-02-03T04:05:06Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(parsed.updated_at, parsed.created_at);
+
+        let invalid: BitstampOrderResponse = serde_json::from_value(serde_json::json!({
+            "id": "11",
+            "type": "1",
+            "price": "50000",
+            "amount": "1",
+            "datetime": "not-a-timestamp"
+        }))
+        .unwrap();
+        let before = Utc::now();
+        let fallback = BitstampClient::open_order_from(invalid, None).unwrap();
+        let after = Utc::now();
+        assert!(fallback.created_at >= before && fallback.created_at <= after);
     }
 
     #[test]

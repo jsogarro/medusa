@@ -222,10 +222,9 @@ impl CoinbaseClient {
 
     fn advanced_status(s: &str) -> Result<OrderStatus, ExchangeError> {
         Ok(match s.to_uppercase().as_str() {
-            "OPEN" => OrderStatus::Open,
+            // CANCEL_QUEUED is still resting while the cancel is queued.
+            "OPEN" | "CANCEL_QUEUED" => OrderStatus::Open,
             "PENDING" | "QUEUED" => OrderStatus::Pending,
-            // Still resting while the cancel is queued.
-            "CANCEL_QUEUED" => OrderStatus::Open,
             "FILLED" => OrderStatus::Filled,
             "CANCELLED" => OrderStatus::Cancelled,
             "EXPIRED" => OrderStatus::Expired,
@@ -256,7 +255,8 @@ impl CoinbaseClient {
             let mut path =
                 "/api/v3/brokerage/orders/historical/batch?order_status=OPEN".to_string();
             if let Some(p) = pair {
-                path.push_str(&format!("&product_ids={}", Self::pair_query_value(p)));
+                path.push_str("&product_ids=");
+                path.push_str(&Self::pair_query_value(p));
             }
             let url = format!("{}{}", self.base_url(), path);
             let headers = self.generate_advanced_auth_headers("GET", &path)?;
@@ -312,9 +312,10 @@ impl CoinbaseClient {
     /// read from the raw JSON so an unparseable order can still be cancelled).
     fn parse_advanced_open_rows(body: &str) -> Result<Vec<OpenRow>, ExchangeError> {
         let mut v: serde_json::Value = serde_json::from_str(body)?;
-        let values = match v.get_mut("orders").map(serde_json::Value::take) {
-            Some(serde_json::Value::Array(a)) => a,
-            _ => return Err(ExchangeError::Other("Missing orders in response".into())),
+        let Some(serde_json::Value::Array(values)) =
+            v.get_mut("orders").map(serde_json::Value::take)
+        else {
+            return Err(ExchangeError::Other("Missing orders in response".into()));
         };
         Ok(open_rows(values, "order_id", "product_id", |v| {
             let o: AdvancedTradeOrder = serde_json::from_value(v)?;
@@ -333,8 +334,7 @@ impl CoinbaseClient {
                 average_price: o.average_filled_price.and_then(|p| p.parse().ok()),
                 created_at: DateTime::parse_from_rfc3339(&o.created_time)
                     .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now),
+                    .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc)),
                 updated_at: Utc::now(),
             })
         }))
@@ -365,8 +365,7 @@ impl CoinbaseClient {
                     }),
                 created_at: DateTime::parse_from_rfc3339(&o.created_at)
                     .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now),
+                    .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc)),
                 updated_at: Utc::now(),
             })
         }))
@@ -1020,8 +1019,7 @@ impl ExchangeClient for CoinbaseClient {
                 average_price: o.average_filled_price.and_then(|p| p.parse().ok()),
                 created_at: DateTime::parse_from_rfc3339(&o.created_time)
                     .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now),
+                    .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc)),
                 updated_at: Utc::now(),
             });
         }
@@ -1733,6 +1731,47 @@ mod tests {
         let parsed = crate::client::parsed_orders("coinbase", rows);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id.as_deref(), Some("l1"));
+    }
+
+    #[test]
+    fn parse_open_rows_checks_orders_array_and_timestamps() {
+        assert!(CoinbaseClient::parse_advanced_open_rows(r#"{"has_next":false}"#).is_err());
+        assert!(CoinbaseClient::parse_advanced_open_rows(r#"{"orders":"bad"}"#).is_err());
+
+        let adv_body = r#"{"orders":[
+          {"order_id":"t1","product_id":"BTC-USD","side":"BUY","type":"LIMIT",
+           "status":"OPEN","created_time":"2026-03-04T05:06:07Z","filled_size":"0",
+           "order_configuration":{"limit_limit_gtc":{"base_size":"1","limit_price":"5"}}},
+          {"order_id":"t2","product_id":"BTC-USD","side":"BUY","type":"LIMIT",
+           "status":"OPEN","created_time":"bad-ts","filled_size":"0",
+           "order_configuration":{"limit_limit_gtc":{"base_size":"1","limit_price":"5"}}}
+        ]}"#;
+        let before = Utc::now();
+        let adv_rows = CoinbaseClient::parse_advanced_open_rows(adv_body).unwrap();
+        let after = Utc::now();
+        let adv_orders = crate::client::parsed_orders("coinbase", adv_rows);
+        assert_eq!(adv_orders.len(), 2);
+        assert_eq!(
+            adv_orders[0].created_at,
+            DateTime::parse_from_rfc3339("2026-03-04T05:06:07Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert!(adv_orders[1].created_at >= before && adv_orders[1].created_at <= after);
+
+        let leg_body = r#"[
+          {"id":"l1","price":"5","size":"1","product_id":"BTC-USD","side":"buy","type":"limit",
+           "status":"open","filled_size":"0","created_at":"2026-03-04T05:06:07Z"},
+          {"id":"l2","price":"5","size":"1","product_id":"BTC-USD","side":"buy","type":"limit",
+           "status":"open","filled_size":"0","created_at":"bad-ts"}
+        ]"#;
+        let before_leg = Utc::now();
+        let leg_rows = CoinbaseClient::parse_legacy_open_rows(leg_body).unwrap();
+        let after_leg = Utc::now();
+        let leg_orders = crate::client::parsed_orders("coinbase", leg_rows);
+        assert_eq!(leg_orders.len(), 2);
+        assert_eq!(leg_orders[0].created_at, adv_orders[0].created_at);
+        assert!(leg_orders[1].created_at >= before_leg && leg_orders[1].created_at <= after_leg);
     }
 
     #[test]
