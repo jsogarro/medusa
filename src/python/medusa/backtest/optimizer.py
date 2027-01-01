@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
 from loguru import logger
 
-try:
+if TYPE_CHECKING:
     import optuna
+    import torch
     from optuna.pruners import MedianPruner
     from optuna.samplers import CmaEsSampler, TPESampler
     from optuna.visualization import (
@@ -20,9 +21,21 @@ try:
         plot_param_importances,
     )
 
-    HAS_OPTUNA = True
-except ImportError:
-    HAS_OPTUNA = False
+    HAS_OPTUNA: bool = True
+else:
+    try:
+        import optuna
+        from optuna.pruners import MedianPruner
+        from optuna.samplers import CmaEsSampler, TPESampler
+        from optuna.visualization import (
+            plot_optimization_history,
+            plot_parallel_coordinate,
+            plot_param_importances,
+        )
+
+        HAS_OPTUNA = True
+    except ImportError:
+        HAS_OPTUNA = False
 
 from medusa.backtest.vectorbt_engine import VectorBTEngine
 
@@ -68,6 +81,7 @@ class OptunaOptimizer:
         storage: str | None = None,
         sampler: str = "tpe",
         pruner: str = "median",
+        seed: int | None = None,
     ) -> None:
         """Initialize optimizer.
 
@@ -79,6 +93,7 @@ class OptunaOptimizer:
                      If None, uses in-memory storage.
             sampler: Sampling algorithm ("tpe" or "cmaes").
             pruner: Pruning algorithm ("median", "percentile", or "none").
+            seed: Optional random seed for reproducible sampling.
 
         Raises:
             ImportError: If optuna is not installed.
@@ -93,9 +108,9 @@ class OptunaOptimizer:
 
         # Select sampler
         if sampler == "tpe":
-            self.sampler = TPESampler()
+            self.sampler = TPESampler(seed=seed)
         elif sampler == "cmaes":
-            self.sampler = CmaEsSampler()
+            self.sampler = CmaEsSampler(seed=seed)
         else:
             raise ValueError(f"Unknown sampler: {sampler}")
 
@@ -119,7 +134,7 @@ class OptunaOptimizer:
         signal_func: Callable[..., tuple[pd.Series, pd.Series]],
         param_space: dict[str, dict[str, Any]],
         metric: str = "sharpe_ratio",
-        direction: str = "maximize",
+        direction: Literal["maximize", "minimize"] = "maximize",
     ) -> dict[str, Any]:
         """Optimize strategy parameters using Bayesian optimization.
 
@@ -175,6 +190,8 @@ class OptunaOptimizer:
 
                 return value
 
+            except optuna.TrialPruned:
+                raise
             except Exception as e:
                 logger.warning(f"Trial failed with params {params}: {e}")
                 raise optuna.TrialPruned()
@@ -207,9 +224,9 @@ class OptunaOptimizer:
         self,
         model_class: type,
         param_space: dict[str, dict[str, Any]],
-        data: pd.DataFrame,
+        data: Mapping[str, torch.Tensor],
         metric: str = "val_loss",
-        direction: str = "minimize",
+        direction: Literal["maximize", "minimize"] = "minimize",
         max_epochs: int = 50,
     ) -> dict[str, Any]:
         """Optimize ML model hyperparameters.
@@ -275,6 +292,8 @@ class OptunaOptimizer:
 
                 return float(value)
 
+            except optuna.TrialPruned:
+                raise
             except Exception as e:
                 logger.warning(f"Trial failed with params {params}: {e}")
                 raise optuna.TrialPruned()

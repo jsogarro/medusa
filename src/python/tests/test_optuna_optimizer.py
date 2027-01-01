@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Any
+import sys
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
 import pytest
+from loguru import logger
 
-try:
+from medusa.backtest.optimizer import OptunaOptimizer
+from medusa.backtest.vectorbt_engine import VectorBTEngine
+
+if TYPE_CHECKING:
     import optuna
 
-    from medusa.backtest.optimizer import OptunaOptimizer
-    from medusa.backtest.vectorbt_engine import VectorBTEngine
+    HAS_OPTUNA: bool = True
+else:
+    try:
+        import optuna
 
-    HAS_OPTUNA = True
-except ImportError:
-    HAS_OPTUNA = False
+        HAS_OPTUNA = True
+    except ImportError:
+        HAS_OPTUNA = False
 
 
 @pytest.fixture
@@ -108,6 +117,7 @@ class TestOptunaOptimizer:
             engine=engine,
             n_trials=5,  # Small number for fast test
             study_name=unique_name,
+            seed=42,
         )
 
         param_space = {
@@ -132,12 +142,159 @@ class TestOptunaOptimizer:
         assert optimizer.study is not None
         assert len(optimizer.study.trials) == 5
 
+    def test_seed_reproduces_identical_trials_and_best_params(
+        self, sample_price_series: pd.Series, mock_signal_func: Any
+    ) -> None:
+        """Passing seed makes TPE and CMA-ES sampling deterministic across runs."""
+        engine = VectorBTEngine()
+        param_space = {
+            "fast_period": {"type": "int", "low": 5, "high": 20},
+            "slow_period": {"type": "int", "low": 15, "high": 40},
+        }
+
+        opt_a = OptunaOptimizer(engine=engine, n_trials=5, study_name="det_a", seed=42)
+        opt_b = OptunaOptimizer(engine=engine, n_trials=5, study_name="det_b", seed=42)
+
+        best_a = opt_a.optimize_strategy(sample_price_series, mock_signal_func, param_space)
+        best_b = opt_b.optimize_strategy(sample_price_series, mock_signal_func, param_space)
+
+        assert best_a == best_b
+        assert opt_a.study is not None and opt_b.study is not None
+        assert [t.params for t in opt_a.study.trials] == [t.params for t in opt_b.study.trials]
+
+        with patch(
+            "medusa.backtest.optimizer.CmaEsSampler",
+            wraps=optuna.samplers.CmaEsSampler,
+        ) as mock_cmaes:
+            cmaes_opt = OptunaOptimizer(engine=engine, n_trials=3, sampler="cmaes", seed=42)
+        mock_cmaes.assert_called_once_with(seed=42)
+        assert isinstance(cmaes_opt.sampler, optuna.samplers.CmaEsSampler)
+
+    def test_pruned_nonfinite_trial_not_logged_as_failure(
+        self, sample_price_series: pd.Series
+    ) -> None:
+        """Non-finite metrics prune cleanly without logging an unexpected trial failure."""
+        values = iter([float("inf"), 1.5])
+        pf = MagicMock()
+        pf.sharpe_ratio.side_effect = lambda: next(values)
+        mock_engine = MagicMock()
+        mock_engine.run_signals.return_value = pf
+
+        def signal_func(price: pd.Series, fast_period: int) -> tuple[pd.Series, pd.Series]:
+            return price > 0, price < 0
+
+        optimizer = OptunaOptimizer(
+            engine=mock_engine, n_trials=2, study_name="prune_log_test", seed=42
+        )
+        messages: list[str] = []
+        sink_id = logger.add(messages.append, level="WARNING")
+        try:
+            best_params = optimizer.optimize_strategy(
+                sample_price_series,
+                signal_func,
+                {"fast_period": {"type": "int", "low": 5, "high": 20}},
+            )
+        finally:
+            logger.remove(sink_id)
+
+        assert "fast_period" in best_params
+        assert optimizer.study is not None
+        assert [t.state for t in optimizer.study.trials] == [
+            optuna.trial.TrialState.PRUNED,
+            optuna.trial.TrialState.COMPLETE,
+        ]
+        assert optimizer.study.best_value == pytest.approx(1.5)
+        assert not any("Trial failed" in msg for msg in messages)
+
+    def test_optimize_model_pruned_trial_not_logged_as_failure(self) -> None:
+        """Model pruning records PRUNED then COMPLETE without logging a trial failure."""
+        call_count = 0
+
+        class FakeTrainer:
+            def __init__(self, **kwargs: Any) -> None:
+                self.callback_metrics: dict[str, float] = {}
+
+            def fit(self, model: Any, train_loader: Any, val_loader: Any) -> None:
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    raise optuna.TrialPruned()
+                self.callback_metrics = {"val_loss": 1.5}
+
+        fake_lightning = SimpleNamespace(Trainer=FakeTrainer)
+        fake_torch_data = SimpleNamespace(
+            TensorDataset=lambda *args: args,
+            DataLoader=lambda dataset, **kwargs: dataset,
+        )
+        fake_torch_utils = SimpleNamespace(data=fake_torch_data)
+        fake_torch = SimpleNamespace(utils=fake_torch_utils)
+
+        optimizer = OptunaOptimizer(
+            engine=MagicMock(),
+            n_trials=2,
+            study_name="model_prune_log_test",
+            seed=42,
+        )
+        data: Any = {"x_train": [], "y_train": [], "x_val": [], "y_val": []}
+        messages: list[str] = []
+        sink_id = logger.add(messages.append, level="WARNING")
+        try:
+            with patch.dict(
+                sys.modules,
+                {
+                    "lightning": fake_lightning,
+                    "torch": fake_torch,
+                    "torch.utils": fake_torch_utils,
+                    "torch.utils.data": fake_torch_data,
+                },
+            ):
+                best_params = optimizer.optimize_model(
+                    model_class=MagicMock(),
+                    param_space={"hidden_size": {"type": "int", "low": 8, "high": 32}},
+                    data=data,
+                    metric="val_loss",
+                    direction="minimize",
+                    max_epochs=2,
+                )
+        finally:
+            logger.remove(sink_id)
+
+        assert "hidden_size" in best_params
+        assert optimizer.study is not None
+        assert [t.state for t in optimizer.study.trials] == [
+            optuna.trial.TrialState.PRUNED,
+            optuna.trial.TrialState.COMPLETE,
+        ]
+        assert optimizer.study.best_value == pytest.approx(1.5)
+        assert not any("Trial failed" in msg for msg in messages)
+
+    def test_all_pruned_trials_raise_without_inventing_value(
+        self, sample_price_series: pd.Series
+    ) -> None:
+        """When every trial is pruned (e.g., zero trades -> inf Sharpe), raise ValueError."""
+        engine = VectorBTEngine()
+
+        def no_trade_signal(price: pd.Series, fast_period: int) -> tuple[pd.Series, pd.Series]:
+            false_series = pd.Series(False, index=price.index)
+            return false_series, false_series
+
+        optimizer = OptunaOptimizer(
+            engine=engine, n_trials=3, study_name="all_pruned_test", seed=42
+        )
+        with pytest.raises(ValueError, match="No trials are completed yet"):
+            optimizer.optimize_strategy(
+                sample_price_series,
+                no_trade_signal,
+                {"fast_period": {"type": "int", "low": 5, "high": 20}},
+                metric="sharpe_ratio",
+            )
+
     def test_optimize_with_different_metrics(
         self, sample_price_series: pd.Series, mock_signal_func: Any
     ) -> None:
         """Test optimization with different metrics."""
         engine = VectorBTEngine()
-        optimizer = OptunaOptimizer(engine=engine, n_trials=3)
+        optimizer = OptunaOptimizer(engine=engine, n_trials=3, seed=42)
 
         param_space = {
             "fast_period": {"type": "int", "low": 5, "high": 15},
@@ -165,7 +322,7 @@ class TestOptunaOptimizer:
         engine = VectorBTEngine()
         # Use unique study name to avoid persistence issues
         unique_name = f"test_trials_{uuid.uuid4().hex[:8]}"
-        optimizer = OptunaOptimizer(engine=engine, n_trials=5, study_name=unique_name)
+        optimizer = OptunaOptimizer(engine=engine, n_trials=5, study_name=unique_name, seed=42)
 
         param_space = {
             "fast_period": {"type": "int", "low": 5, "high": 15},

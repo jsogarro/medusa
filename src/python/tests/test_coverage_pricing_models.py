@@ -441,13 +441,20 @@ class TestCovarianceEstimator:
 
         corr = CovarianceEstimator.correlation_from_covariance(cov)
 
+        corr_aa = corr.loc["A", "A"]
+        corr_bb = corr.loc["B", "B"]
+        corr_ab = corr.loc["A", "B"]
+        assert isinstance(corr_aa, (float, np.floating))
+        assert isinstance(corr_bb, (float, np.floating))
+        assert isinstance(corr_ab, (float, np.floating))
+
         # Diagonal should be 1.0
-        assert abs(corr.loc["A", "A"] - 1.0) < 1e-10
-        assert abs(corr.loc["B", "B"] - 1.0) < 1e-10
+        assert abs(float(corr_aa) - 1.0) < 1e-10
+        assert abs(float(corr_bb) - 1.0) < 1e-10
 
         # Off-diagonal correlation = cov / (std_a * std_b)
         expected_corr = 0.02 / (0.2 * 0.3)
-        assert abs(corr.loc["A", "B"] - expected_corr) < 1e-6
+        assert abs(float(corr_ab) - expected_corr) < 1e-6
 
 
 class TestRiskDecomposition:

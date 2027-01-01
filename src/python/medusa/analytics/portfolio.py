@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 from loguru import logger
+
+_MEAN_VARIANCE_OBJECTIVES = {"MV": "Sharpe"}
 
 
 class PortfolioOptimizer:
@@ -15,28 +19,44 @@ class PortfolioOptimizer:
         method: str = "MV",
         risk_measure: str = "MV",
         risk_free_rate: float = 0.0,
+        periods: int = 252,
     ) -> pd.Series:
         """Mean-variance optimization.
 
         Args:
             returns: Asset returns (columns = assets).
-            method: 'MV' (max Sharpe), 'MinRisk', 'MaxRet', etc.
+            method: 'MV' (max Sharpe), 'Sharpe', 'MinRisk', 'MaxRet', or 'Utility'.
             risk_measure: 'MV', 'CVaR', 'EVaR', etc.
             risk_free_rate: Annual risk-free rate.
+            periods: Return periods per year used to scale ``risk_free_rate``.
 
         Returns:
             Optimal weights as Series.
         """
+        if isinstance(periods, bool) or not math.isfinite(periods) or periods <= 0:
+            raise ValueError(f"periods must be a finite positive number, got {periods!r}")
+
         import riskfolio as rp
 
         port = rp.Portfolio(returns=returns)
         port.assets_stats(method_mu="hist", method_cov="hist")
 
+        objective = _MEAN_VARIANCE_OBJECTIVES.get(method, method)
+        # Riskfolio expects rf in the same period as returns.
+        period_rf = risk_free_rate / periods
         weights = port.optimization(
-            model=method, rm=risk_measure, rf=risk_free_rate, hist=True
+            model="Classic",
+            rm=risk_measure,
+            obj=objective,
+            rf=period_rf,
+            hist=True,
         )
+        if weights is None:
+            raise ValueError(
+                f"Mean-variance optimization ({method}, {risk_measure}) found no feasible solution"
+            )
 
-        result = weights.squeeze()
+        result = weights.iloc[:, 0]
         logger.info(f"Mean-variance ({method}, {risk_measure}): {len(result)} assets")
         return result
 
@@ -59,11 +79,13 @@ class PortfolioOptimizer:
         port = rp.Portfolio(returns=returns)
         port.assets_stats(method_mu="hist", method_cov="hist")
 
-        weights = port.rp_optimization(
-            model="Classic", rm=risk_measure, rf=0.0, hist=True
-        )
+        weights = port.rp_optimization(model="Classic", rm=risk_measure, rf=0.0, hist=True)
+        if weights is None:
+            raise ValueError(
+                f"Risk parity optimization ({risk_measure}) found no feasible solution"
+            )
 
-        result = weights.squeeze()
+        result = weights.iloc[:, 0]
         logger.info(f"Risk parity ({risk_measure}): {len(result)} assets")
         return result
 

@@ -106,6 +106,7 @@ class TestVectorBTEngine:
 
         # Filter for regular hours (9:30-16:00 ET)
         filtered = engine._filter_market_hours(signals, extended_hours=False)
+        assert isinstance(filtered, pd.Series)
 
         # Check that pre-market and after-hours signals are False
         assert not filtered.all()  # Some should be filtered out
@@ -138,6 +139,7 @@ class TestVectorBTEngine:
 
         signals = pd.Series(True, index=sample_price_series.index)
         filtered = engine._filter_market_hours(signals)
+        assert isinstance(filtered, pd.Series)
 
         # Should return unchanged (no filtering for crypto)
         pd.testing.assert_series_equal(filtered, signals)
@@ -207,7 +209,8 @@ class TestVectorBTEngine:
 
         # Verify best params match max metric
         best_idx = results_df["total_return"].idxmax()
-        assert best_params["threshold"] == results_df.loc[best_idx, "threshold"]
+        assert isinstance(best_idx, (int, np.integer))
+        assert best_params["threshold"] == results_df["threshold"].iloc[int(best_idx)]
 
     def test_optimize_params_invalid_metric(self, sample_price_series):
         """Test that invalid metric raises error."""
