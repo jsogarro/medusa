@@ -1,23 +1,23 @@
 # exchange-daemon
 
-Long-running bridge between exchange APIs and kdb+.
+Long-running process that holds a kdb+ Tickerplant IPC session and handles graceful shutdown.
 
 ## Purpose
 
-Daemon process that connects to exchanges via `exchange-connector` and publishes market data to the kdb+ Tickerplant via `kdb-ipc`. Handles connection lifecycle, reconnection, and graceful shutdown.
+Connects to the kdb+ Tickerplant via `kdb-ipc` on startup and keeps the connection open until `SIGTERM` or `SIGINT` arrives. Market data ingestion runs in `gds-trade-subscriber` and `gds-orderbook-subscriber`, and table schemas are defined on the q side.
 
 ## Architecture
 
 ```
-Exchange APIs → exchange-connector → exchange-daemon → kdb-ipc → Tickerplant (port 5010)
+exchange-daemon → kdb-ipc → Tickerplant (port 5010)
 ```
 
 ## Features
 
-- Connects to kdb+ Tickerplant on startup
-- Defines no tables and publishes no data (the GDS subscribers publish; the schema lives on the q side)
-- Handles SIGTERM/SIGINT for graceful shutdown
-- Connection retry with exponential backoff
+- Connects to the kdb+ Tickerplant on startup (default `localhost:5010`)
+- Retries initial IPC connections with exponential backoff in `kdb-ipc`
+- Defines no tables and publishes no data after handshake
+- Handles `SIGTERM` and `SIGINT` for clean shutdown
 
 ## Command Line Interface
 
@@ -30,15 +30,19 @@ exchange-daemon \
 
 ### Arguments
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--kdb-host` | `localhost` | kdb+ Tickerplant host |
-| `--kdb-port` | `5001` | kdb+ Tickerplant port |
-| `--kdb-user` | `""` | kdb+ username (empty for no auth) |
+| Flag | Env | Default | Description |
+|------|-----|---------|-------------|
+| `--kdb-host` | `KDB_HOST` | `localhost` | kdb+ Tickerplant host |
+| `--kdb-port` | `KDB_PORT` | `5010` | kdb+ Tickerplant port |
+| `--kdb-user` | `KDB_USER` | `""` | kdb+ username (empty for no auth) |
+
+CLI flags override the matching environment variables when both are set.
 
 ### Environment Variables
 
-- `KDB_PASSWORD` — kdb+ password (not passed via CLI for security)
+- `KDB_HOST`, `KDB_PORT`, `KDB_USER` — connection settings backed by `clap` environment fallbacks
+- `KDB_PASSWORD` — kdb+ password (read from the environment only; defaults to empty and is never passed via CLI)
+- `RUST_LOG` — `tracing` filter (defaults to `exchange_daemon=info,kdb_ipc=info`)
 
 ## Running
 
@@ -59,41 +63,33 @@ export KDB_PASSWORD="secret"
   --kdb-user readonly
 ```
 
+Or via environment variables (matching the opt-in `rust-container` Compose service):
+
+```bash
+KDB_HOST=localhost KDB_PORT=5010 RUST_LOG=exchange_daemon=info ./target/release/exchange-daemon
+```
+
 ## Build
 
 ```bash
 cargo build -p exchange-daemon
-cargo build --release -p exchange-daemon  # Optimized
+cargo build --release -p exchange-daemon
 cargo test -p exchange-daemon
-```
-
-## Schema Initialization
-
-On startup, the daemon creates the `orderbook` table:
-
-```q
-orderbook:([]
-    sym:`symbol$();
-    exchange:`symbol$();
-    side:`symbol$();
-    price:`float$();
-    quantity:`float$();
-    timestamp:`timestamp$()
-)
 ```
 
 ## Shutdown
 
-Send SIGTERM or SIGINT (Ctrl+C) for graceful shutdown:
+Send `SIGTERM` or `SIGINT` (`Ctrl+C`) to stop the daemon:
 
-1. Cancel publisher task
-2. Close kdb+ connection
-3. Exit cleanly
+1. Exit the shutdown signal wait
+2. Drop the `KdbClient` IPC connection
+3. Exit with status `0`
 
 ## Dependencies
 
-- `exchange-connector` — Exchange API clients
-- `kdb-ipc` — kdb+ IPC protocol
-- `tokio` — Async runtime
-- `clap` — CLI argument parsing
-- `tracing` — Logging
+- `kdb-ipc` — kdb+ IPC client
+- `exchange-connector` — workspace exchange connector crate
+- `tokio` — async runtime and signal handling
+- `clap` — CLI argument and environment parsing
+- `tracing` / `tracing-subscriber` — structured logging
+- `anyhow` — error context and propagation
