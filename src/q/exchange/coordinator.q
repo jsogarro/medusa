@@ -236,18 +236,17 @@ coordinator.isDefinitivePlaceRejection:{[receipt]
   if[`filled in ks;
     f:receipt`filled;
     if[not $[(type f) in -5 -6 -7 -8 -9h; 0=f; 0b]; :0b]];
-  hasExplicit:0b;
-  if[`ok in ks;
-    if[not 0b~receipt`ok; :0b];
-    hasExplicit:1b];
-  if[`success in ks;
-    if[not 0b~receipt`success; :0b];
-    hasExplicit:1b];
+  if[`ok in ks; if[not 0b~receipt`ok; :0b]];
+  if[`success in ks; if[not 0b~receipt`success; :0b]];
+  hasRejectionEvidence:0b;
+  if[`rejected in ks;
+    if[not 1b~receipt`rejected; :0b];
+    hasRejectionEvidence:1b];
   if[`status in ks;
     st:receipt`status;
-    if[not $[-11h=type st; st in `rejected`failed; 0b]; :0b];
-    hasExplicit:1b];
-  hasExplicit
+    if[not `rejected~st; :0b];
+    hasRejectionEvidence:1b];
+  hasRejectionEvidence
  };
 
 / Extract a human-readable rejection reason from a definitive placement rejection receipt
@@ -269,6 +268,7 @@ coordinator.isAcceptedPlaceReceipt:{[receipt]
   if[coordinator.hasReceiptError[receipt]; :0b];
   if[`ok in ks; if[not 1b~receipt`ok; :0b]];
   if[`success in ks; if[not 1b~receipt`success; :0b]];
+  if[`rejected in ks; if[not 0b~receipt`rejected; :0b]];
   if[`status in ks;
     st:receipt`status;
     if[not $[-11h=type st; not st in `rejected`failed`error; 0b]; :0b]];

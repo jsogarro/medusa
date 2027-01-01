@@ -386,19 +386,22 @@ test_oid_definitive_place_rejection_marks_terminal_and_skips_emergency_stop:{
   .toid.setup[];
   .risk.riskEvents:0#.risk.riskEvents;
   cases:(
-    ({[p;ot;s;pr;q] `success`reason!(0b;"insufficient funds")}; "Order rejected by exchange: insufficient funds");
-    ({[p;ot;s;pr;q] `ok`reason!(0b;`marginExceeded)}; "Order rejected by exchange: marginExceeded");
+    ({[p;ot;s;pr;q] `success`status`reason!(0b;`rejected;"insufficient funds")}; "Order rejected by exchange: insufficient funds");
+    ({[p;ot;s;pr;q] `ok`rejected`reason!(0b;1b;`marginExceeded)}; "Order rejected by exchange: marginExceeded");
     ({[p;ot;s;pr;q] `orderId`status`error!(101j;`rejected;"price out of range")}; "Order rejected by exchange: price out of range");
-    ({[p;ot;s;pr;q] `orderId`status!(101j;`rejected)}; "Order rejected by exchange: status: rejected")
+    ({[p;ot;s;pr;q] `orderId`status!(101j;`rejected)}; "Order rejected by exchange: status: rejected");
+    ({[p;ot;s;pr;q] `ok`success`status!(0b;0b;`rejected)}; "Order rejected by exchange: status: rejected")
   );
   {[c]
+    .exchange.coordinator.connections[`binance;`errorCount]:0j;
+    .exchange.coordinator.connections[`binance;`connected]:1b;
     .toid.placeResp[`binance]:c 0;
     out:.[.exchange.coordinator.placeOrderAs;(`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j);{(enlist `err)!enlist x}];
     .test.assert["definitive rejection errors";.toid.isErr out];
     .test.assertEqual["definitive rejection preserves exact reason";c 1;$[.toid.isErr out; out`err; ""]];
   } each cases;
 
-  .test.assertEqual["all definitive rejections marked terminal rejected";4;count select from .exchange.coordinator.orderRouting where status=`rejected];
+  .test.assertEqual["all definitive rejections marked terminal rejected";count cases;count select from .exchange.coordinator.orderRouting where status=`rejected];
   .test.assertEqual["no definitive rejection left pending";0;count select from .exchange.coordinator.orderRouting where status=`pending];
   .test.assertEqual["no routes bound for definitive rejections";0;count .exchange.coordinator.orderRoutes];
 
@@ -440,10 +443,23 @@ test_oid_error_only_and_contradictory_receipts_stay_pending_for_emergency_stop:{
   uncertain:(
     {[p;ot;s;pr;q] (enlist `error)!enlist "timed out waiting for venue acknowledgement"};
     {[p;ot;s;pr;q] `orderId`error!(101j;"timed out waiting for venue acknowledgement")};
+    {[p;ot;s;pr;q] `success`error!(0b;"timed out waiting for venue acknowledgement")};
+    {[p;ot;s;pr;q] `ok`error!(0b;"timeout")};
+    {[p;ot;s;pr;q] `status`error!(`failed;"timeout")};
+    {[p;ot;s;pr;q] `ok`success`status`error!(0b;0b;`failed;"timed out waiting for venue acknowledgement")};
+    {[p;ot;s;pr;q] `ok`success`status!(0b;0b;`failed)};
+    {[p;ot;s;pr;q] (enlist `status)!enlist `failed};
+    {[p;ot;s;pr;q] `success`reason!(0b;"insufficient funds")};
+    {[p;ot;s;pr;q] `ok`reason!(0b;`marginExceeded)};
+    {[p;ot;s;pr;q] `ok`success!(0b;0b)};
     {[p;ot;s;pr;q] `status`error!(`open;"post-ack parse warning")};
     {[p;ot;s;pr;q] `orderId`status`error!(101j;`open;"post-ack parse warning")};
     {[p;ot;s;pr;q] `status`ok!(`open;0b)};
     {[p;ot;s;pr;q] `status`success!(`open;0b)};
+    {[p;ot;s;pr;q] `orderId`status`rejected!(101j;`open;1b)};
+    {[p;ot;s;pr;q] `status`rejected!(`rejected;0b)};
+    {[p;ot;s;pr;q] `rejected`ok!(1b;1b)};
+    {[p;ot;s;pr;q] `rejected`filled!(1b;1j)};
     {[p;ot;s;pr;q] `status`ok!(`rejected;1b)};
     {[p;ot;s;pr;q] `ok`success!(0b;1b)}
   );
@@ -470,7 +486,7 @@ test_oid_error_only_and_contradictory_receipts_stay_pending_for_emergency_stop:{
 
 test_oid_open_receipt_with_false_error_and_valid_native_id_is_accepted:{
   .toid.setup[];
-  .toid.placeResp[`binance]:{[p;ot;s;pr;q] `orderId`status`error`filled`price!(101j;`open;0b;0j;pr)};
+  .toid.placeResp[`binance]:{[p;ot;s;pr;q] `orderId`status`error`rejected`filled`price!(101j;`open;0b;0b;0j;pr)};
   r:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
 
   .test.assertEqual["accepted open receipt with error:0b returns symbol public ID";-11h;type r`orderId];
