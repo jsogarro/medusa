@@ -1,12 +1,12 @@
-# Alpaca exchange configuration
+# Alpaca exchange configuration (paper trading only)
 #
-# API keys loaded from environment variables:
+# Credentials are loaded from environment variables (never stored here):
 # - ALPACA_API_KEY
 # - ALPACA_SECRET_KEY
-# - ALPACA_PAPER (optional, defaults to "true")
+# - ALPACA_PAPER (optional; when set must be "true", non-paper values are rejected)
 
 [alpaca]
-# Paper trading mode (safe by default)
+# Paper-only lock: live trading endpoints are removed
 paper_mode = true
 
 [alpaca.market_data]
@@ -28,8 +28,7 @@ symbols = [
 ]
 
 [alpaca.kdb]
-# kdb+ Tickerplant connection
+# kdb+ Tickerplant connection (set KDB_PASSWORD in environment if auth is enabled)
 tp_host = "localhost"
 tp_port = 5010
 tp_user = ""
-tp_password = ""

@@ -1,11 +1,11 @@
-//! Alpaca exchange client implementation
+//! Alpaca paper-only exchange client implementation
 //!
 //! REST API documentation: https://docs.alpaca.markets/
 //!
 //! # Environment Variables
 //! - `ALPACA_API_KEY` - API key ID (required)
 //! - `ALPACA_SECRET_KEY` - API secret key (required)
-//! - `ALPACA_PAPER` - "true" for paper trading, "false" for live (default: "true")
+//! - `ALPACA_PAPER` - Optional; when set must be `"true"` (non-paper values are rejected)
 
 pub mod bridge;
 pub mod types;
@@ -23,10 +23,61 @@ use tracing::{debug, trace, warn};
 
 use types::*;
 
-/// Alpaca base URLs
+/// Alpaca paper-only base URLs (live trading endpoint removed)
 const PAPER_BASE_URL: &str = "https://paper-api.alpaca.markets";
-const LIVE_BASE_URL: &str = "https://api.alpaca.markets";
 const MARKET_DATA_URL: &str = "https://data.alpaca.markets";
+
+/// Validate that environment overrides cannot steer Alpaca off paper trading.
+pub(crate) fn validate_paper_env() -> Result<(), ExchangeError> {
+    match std::env::var("ALPACA_PAPER") {
+        Ok(paper) => {
+            if !paper.trim().eq_ignore_ascii_case("true") {
+                return Err(ExchangeError::InvalidRequest(
+                    "Non-paper Alpaca configuration rejected: ALPACA_PAPER must be \"true\""
+                        .to_string(),
+                ));
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(ExchangeError::InvalidRequest(
+                "Non-paper Alpaca configuration rejected: ALPACA_PAPER must be \"true\""
+                    .to_string(),
+            ));
+        }
+    }
+
+    for env_key in ["APCA_API_BASE_URL", "ALPACA_BASE_URL"] {
+        match std::env::var(env_key) {
+            Ok(raw_url) => validate_paper_base_url(&raw_url)?,
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ExchangeError::InvalidRequest(format!(
+                    "Non-paper Alpaca base URL rejected: {env_key} must equal {PAPER_BASE_URL}"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Ensure a trading base URL strictly equals the canonical Alpaca paper endpoint.
+pub(crate) fn validate_paper_base_url(raw: &str) -> Result<(), ExchangeError> {
+    let expected = url::Url::parse(PAPER_BASE_URL).expect("static paper URL is valid");
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| {
+        ExchangeError::InvalidRequest(format!(
+            "Invalid Alpaca paper base URL: only {PAPER_BASE_URL} is allowed"
+        ))
+    })?;
+
+    if parsed != expected {
+        return Err(ExchangeError::InvalidRequest(format!(
+            "Non-paper Alpaca base URL rejected: only {PAPER_BASE_URL} is allowed"
+        )));
+    }
+    Ok(())
+}
 
 /// Alpaca REST client
 ///
@@ -41,6 +92,8 @@ pub struct AlpacaClient {
     api_key: String,
     secret_key: String,
     rate_limiter: Arc<RateLimiter>,
+    #[cfg(test)]
+    loopback_transport: Option<std::net::SocketAddr>,
 }
 
 // Prevent debug output from leaking credentials
@@ -57,16 +110,18 @@ impl std::fmt::Debug for AlpacaClient {
 }
 
 impl AlpacaClient {
-    /// Create a new Alpaca client from environment variables
+    /// Create a new paper-locked Alpaca client from environment variables.
     ///
     /// # Environment Variables
     /// - `ALPACA_API_KEY` - API key ID (required)
     /// - `ALPACA_SECRET_KEY` - API secret key (required)
-    /// - `ALPACA_PAPER` - "true" for paper trading, "false" for live (default: "true")
+    /// - `ALPACA_PAPER` - Optional; when set must be `"true"` (non-paper values are rejected)
     ///
     /// # Rate Limits
     /// Alpaca rate limits: 200 requests per minute = ~3.3 req/sec
     pub fn from_env() -> Result<Self, ExchangeError> {
+        validate_paper_env()?;
+
         let api_key = std::env::var("ALPACA_API_KEY").map_err(|_| {
             ExchangeError::Authentication(
                 "ALPACA_API_KEY environment variable must be set".to_string(),
@@ -79,42 +134,85 @@ impl AlpacaClient {
             )
         })?;
 
-        let paper_mode = std::env::var("ALPACA_PAPER")
-            .unwrap_or_else(|_| "true".to_string())
-            .eq_ignore_ascii_case("true");
-
-        Ok(Self::new(api_key, secret_key, paper_mode))
+        Ok(Self::new(api_key, secret_key))
     }
 
-    /// Create a new Alpaca client
+    /// Create a new paper-locked Alpaca client.
     ///
     /// # Arguments
     /// * `api_key` - Alpaca API key ID
     /// * `secret_key` - Alpaca API secret key
-    /// * `paper_mode` - If true, use paper trading; if false, use live trading
-    pub fn new(api_key: String, secret_key: String, paper_mode: bool) -> Self {
-        let base_url = if paper_mode {
-            PAPER_BASE_URL.to_string()
-        } else {
-            LIVE_BASE_URL.to_string()
-        };
-
+    pub fn new(api_key: String, secret_key: String) -> Self {
         Self {
             client: crate::client::http_client(),
-            base_url,
+            base_url: PAPER_BASE_URL.to_string(),
             data_url: MARKET_DATA_URL.to_string(),
             api_key,
             secret_key,
             // Alpaca: 200 req/min = ~3 req/sec
             rate_limiter: Arc::new(RateLimiter::new(3, Some(200))),
+            #[cfg(test)]
+            loopback_transport: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_loopback_transport(mut self, addr: std::net::SocketAddr) -> Self {
+        assert!(
+            addr.ip().is_loopback(),
+            "mock transport address must be loopback"
+        );
+        self.loopback_transport = Some(addr);
+        self
+    }
+
+    fn trading_url(&self, path: &str) -> Result<url::Url, ExchangeError> {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err(ExchangeError::InvalidRequest(format!(
+                "Invalid Alpaca API path: {path}"
+            )));
+        }
+        validate_paper_base_url(&self.base_url)?;
+        let expected = url::Url::parse(PAPER_BASE_URL).expect("static paper URL is valid");
+        let parsed = url::Url::parse(&format!("{}{}", self.base_url, path)).map_err(|_| {
+            ExchangeError::InvalidRequest(format!(
+                "Invalid Alpaca request URL: only {PAPER_BASE_URL} is allowed"
+            ))
+        })?;
+        if parsed.origin() != expected.origin() {
+            return Err(ExchangeError::InvalidRequest(format!(
+                "Non-paper Alpaca base URL rejected: only {PAPER_BASE_URL} is allowed"
+            )));
+        }
+        Ok(parsed)
+    }
+
+    fn dispatch_url(&self, path: &str) -> Result<String, ExchangeError> {
+        let validated = self.trading_url(path)?;
+        #[cfg(test)]
+        if let Some(addr) = self.loopback_transport {
+            assert!(
+                addr.ip().is_loopback(),
+                "mock transport address must be loopback"
+            );
+            let mut mock_url = validated;
+            mock_url.set_scheme("http").expect("http scheme is valid");
+            mock_url
+                .set_ip_host(addr.ip())
+                .expect("loopback IP host is valid");
+            mock_url
+                .set_port(Some(addr.port()))
+                .expect("loopback port is valid");
+            return Ok(mock_url.into());
+        }
+        Ok(validated.into())
     }
 
     /// Make an authenticated GET request to trading API
     async fn get(&self, path: &str) -> Result<Value, ExchangeError> {
         self.rate_limiter.acquire(None, 1).await;
 
-        let url = format!("{}{}", self.base_url, path);
+        let url = self.dispatch_url(path)?;
         trace!("GET {}", url);
 
         let response = self
@@ -128,30 +226,11 @@ impl AlpacaClient {
         self.handle_response(response).await
     }
 
-    /// Make an authenticated POST request to trading API
-    async fn post(&self, path: &str, body: &Value) -> Result<Value, ExchangeError> {
-        self.rate_limiter.acquire(None, 1).await;
-
-        let url = format!("{}{}", self.base_url, path);
-        trace!("POST {} body={}", url, body);
-
-        let response = self
-            .client
-            .post(&url)
-            .header("APCA-API-KEY-ID", &self.api_key)
-            .header("APCA-API-SECRET-KEY", &self.secret_key)
-            .json(body)
-            .send()
-            .await?;
-
-        self.handle_response(response).await
-    }
-
     /// Make an authenticated DELETE request to trading API
     async fn delete(&self, path: &str) -> Result<Value, ExchangeError> {
         self.rate_limiter.acquire(None, 1).await;
 
-        let url = format!("{}{}", self.base_url, path);
+        let url = self.dispatch_url(path)?;
         trace!("DELETE {}", url);
 
         let response = self
@@ -186,6 +265,13 @@ impl AlpacaClient {
     /// Handle HTTP response and convert to Result<Value>
     async fn handle_response(&self, response: reqwest::Response) -> Result<Value, ExchangeError> {
         let status = response.status();
+
+        if status.is_redirection() {
+            return Err(ExchangeError::InvalidRequest(format!(
+                "HTTP redirect {} rejected by paper-locked Alpaca client",
+                status.as_u16()
+            )));
+        }
 
         if status.is_success() {
             let json = response.json::<Value>().await?;
@@ -240,13 +326,16 @@ impl AlpacaClient {
     // ORDER ENDPOINTS
     // ====================================================================
 
-    /// Submit a new order
-    ///
-    /// POST /v2/orders
-    pub async fn submit_order(&self, req: OrderRequest) -> Result<types::Order, ExchangeError> {
-        let body = serde_json::to_value(&req)?;
-        let json = self.post("/v2/orders", &body).await?;
-        serde_json::from_value(json).map_err(ExchangeError::from)
+    /// Order submission is disabled until Wave 3 adds pinned paper account
+    /// verification and crash-safe client-order-ID reconciliation.
+    pub fn submit_order(
+        &self,
+        _req: OrderRequest,
+    ) -> impl std::future::Future<Output = Result<types::Order, ExchangeError>> + Send {
+        std::future::ready(Err(ExchangeError::Other(
+            "Alpaca order submission is disabled until account pin and reconciliation gateway are enabled"
+                .to_string(),
+        )))
     }
 
     /// Get order by ID
@@ -632,30 +721,250 @@ impl AlpacaClient {
 }
 
 #[cfg(test)]
+pub(crate) mod test_env {
+    use std::ffi::{OsStr, OsString};
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(String, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        pub(crate) fn new(vars: &[(&str, Option<&str>)]) -> Self {
+            let os_vars: Vec<(&str, Option<&OsStr>)> =
+                vars.iter().map(|(k, v)| (*k, v.map(OsStr::new))).collect();
+            Self::new_os(&os_vars)
+        }
+
+        pub(crate) fn new_os(vars: &[(&str, Option<&OsStr>)]) -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for (key, val) in vars {
+                saved.push(((*key).to_string(), std::env::var_os(key)));
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in &self.saved {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_env::EnvGuard;
     use super::*;
 
     #[test]
     fn test_client_creation() {
-        let client = AlpacaClient::new("test-key".to_string(), "test-secret".to_string(), true);
+        let client = AlpacaClient::new("test-key".to_string(), "test-secret".to_string());
         assert_eq!(client.base_url, PAPER_BASE_URL);
         assert_eq!(client.data_url, MARKET_DATA_URL);
     }
 
     #[test]
-    fn test_paper_mode_selection() {
-        let paper_client = AlpacaClient::new("key".to_string(), "secret".to_string(), true);
-        assert_eq!(paper_client.base_url, PAPER_BASE_URL);
+    fn test_from_env_rejects_non_paper_config() {
+        for bad_paper in [
+            "false",
+            "FALSE",
+            "0",
+            "no",
+            "live",
+            "",
+            "true1",
+            "secret-val",
+        ] {
+            let _guard = EnvGuard::new(&[
+                ("ALPACA_API_KEY", Some("test-key")),
+                ("ALPACA_SECRET_KEY", Some("test-secret")),
+                ("ALPACA_PAPER", Some(bad_paper)),
+                ("APCA_API_BASE_URL", None),
+                ("ALPACA_BASE_URL", None),
+            ]);
+            let err = AlpacaClient::from_env().unwrap_err();
+            assert!(
+                matches!(err, ExchangeError::InvalidRequest(_)),
+                "ALPACA_PAPER={bad_paper:?} must be rejected as InvalidRequest, got {err:?}"
+            );
+            assert!(!err.is_retryable());
+            if !bad_paper.is_empty() {
+                assert!(
+                    !err.to_string().contains(bad_paper),
+                    "error must not echo ALPACA_PAPER value: {err}"
+                );
+            }
+        }
 
-        let live_client = AlpacaClient::new("key".to_string(), "secret".to_string(), false);
-        assert_eq!(live_client.base_url, LIVE_BASE_URL);
+        let live_host = format!("https://api.{}", "alpaca.markets");
+        for env_key in ["APCA_API_BASE_URL", "ALPACA_BASE_URL"] {
+            for bad_url in [
+                live_host.as_str(),
+                "http://paper-api.alpaca.markets",
+                "https://paper-api.alpaca.markets@evil.example",
+                "https://paper-api.alpaca.markets.evil.example",
+                "https://paper-api.alpaca.markets:8443",
+                "https://paper-api.alpaca.markets/v2",
+                "https://paper-api.alpaca.markets/?x=1",
+                "https://paper-api.alpaca.markets/#frag",
+                "not-a-url",
+            ] {
+                let _guard = EnvGuard::new(&[
+                    ("ALPACA_API_KEY", Some("test-key")),
+                    ("ALPACA_SECRET_KEY", Some("test-secret")),
+                    ("ALPACA_PAPER", Some("true")),
+                    ("APCA_API_BASE_URL", None),
+                    ("ALPACA_BASE_URL", None),
+                    (env_key, Some(bad_url)),
+                ]);
+                let err = AlpacaClient::from_env().unwrap_err();
+                assert!(
+                    matches!(err, ExchangeError::InvalidRequest(_)),
+                    "{env_key}={bad_url:?} must be rejected, got {err:?}"
+                );
+                assert!(!err.is_retryable());
+                assert!(
+                    !err.to_string().contains(bad_url),
+                    "error must not echo {env_key} value: {err}"
+                );
+            }
+        }
+
+        for good_paper in [None, Some("true"), Some("TRUE"), Some(" true ")] {
+            let _guard = EnvGuard::new(&[
+                ("ALPACA_API_KEY", Some("test-key")),
+                ("ALPACA_SECRET_KEY", Some("test-secret")),
+                ("ALPACA_PAPER", good_paper),
+                (
+                    "APCA_API_BASE_URL",
+                    Some("https://paper-api.alpaca.markets/"),
+                ),
+                ("ALPACA_BASE_URL", None),
+            ]);
+            let client = AlpacaClient::from_env().unwrap();
+            assert_eq!(client.base_url, PAPER_BASE_URL);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_from_env_rejects_non_unicode_legacy_overrides_without_echoing() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bad_val = OsStr::from_bytes(b"secret-nonutf8-\xff");
+        for env_key in ["ALPACA_PAPER", "APCA_API_BASE_URL", "ALPACA_BASE_URL"] {
+            let _guard = EnvGuard::new_os(&[
+                ("ALPACA_API_KEY", Some(OsStr::new("test-key"))),
+                ("ALPACA_SECRET_KEY", Some(OsStr::new("test-secret"))),
+                ("ALPACA_PAPER", None),
+                ("APCA_API_BASE_URL", None),
+                ("ALPACA_BASE_URL", None),
+                (env_key, Some(bad_val)),
+            ]);
+
+            let err = AlpacaClient::from_env().unwrap_err();
+            assert!(
+                matches!(err, ExchangeError::InvalidRequest(_)),
+                "non-UTF-8 {env_key} must be rejected as InvalidRequest, got {err:?}"
+            );
+            assert!(!err.is_retryable());
+            assert!(
+                !err.to_string().contains("secret-nonutf8"),
+                "error must not echo non-UTF-8 {env_key} value: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_non_paper_base_url_before_network_io() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let live_host = format!("https://api.{}", "alpaca.markets");
+        for bad_base in [
+            format!("http://{addr}"),
+            live_host,
+            "https://paper-api.alpaca.markets.evil.example".to_string(),
+        ] {
+            let mut client =
+                AlpacaClient::new("k".into(), "s".into()).with_loopback_transport(addr);
+            client.base_url = bad_base.clone();
+            client.rate_limiter = Arc::new(RateLimiter::new(1000, None));
+
+            let get_err = client.get_account().await.unwrap_err();
+            assert!(
+                matches!(get_err, ExchangeError::InvalidRequest(_)),
+                "GET with base_url={bad_base:?} must fail validation, got {get_err:?}"
+            );
+            assert!(!get_err.is_retryable());
+
+            let del_err = client.cancel_order_by_id("ord-1").await.unwrap_err();
+            assert!(
+                matches!(del_err, ExchangeError::InvalidRequest(_)),
+                "DELETE with base_url={bad_base:?} must fail validation, got {del_err:?}"
+            );
+            assert!(!del_err.is_retryable());
+        }
+
+        let valid_client = AlpacaClient::new("k".into(), "s".into());
+        for bad_path in [
+            "//evil.example/v2/account",
+            "v2/account",
+            "https://api.example/v2/account",
+        ] {
+            let err = valid_client.trading_url(bad_path).unwrap_err();
+            assert!(
+                matches!(err, ExchangeError::InvalidRequest(_)),
+                "path={bad_path:?} must fail validation, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "invalid trading origin must be rejected before any network I/O"
+        );
     }
 
     #[test]
     fn test_from_env_missing_keys() {
-        // Clear env vars
-        std::env::remove_var("ALPACA_API_KEY");
-        std::env::remove_var("ALPACA_SECRET_KEY");
+        let _guard = EnvGuard::new(&[
+            ("ALPACA_API_KEY", None),
+            ("ALPACA_SECRET_KEY", None),
+            ("ALPACA_PAPER", None),
+            ("APCA_API_BASE_URL", None),
+            ("ALPACA_BASE_URL", None),
+        ]);
 
         let result = AlpacaClient::from_env();
         assert!(result.is_err());
@@ -665,15 +974,127 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn alpaca_client_rejects_redirects_without_following() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target.accept().await {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        for code in [301u16, 302, 307, 308] {
+            let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirect_addr = redirector.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = redirector.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {code} Redirect\r\nLocation: http://{target_addr}/v2/account\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let mut client =
+                AlpacaClient::new("k".into(), "s".into()).with_loopback_transport(redirect_addr);
+            client.rate_limiter = Arc::new(RateLimiter::new(1000, None));
+
+            let err = client.get_account().await.unwrap_err();
+            assert!(
+                matches!(err, ExchangeError::InvalidRequest(ref msg) if msg.to_lowercase().contains("redirect")),
+                "status {code} must be rejected as redirect InvalidRequest, got {err:?}"
+            );
+            assert!(!err.is_retryable());
+        }
+
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target server must never receive a request"
+        );
+    }
+
+    #[tokio::test]
+    async fn alpaca_production_order_submission_is_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = raw_alpaca_order("ord-1", "AAPL", "accepted").to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut client = AlpacaClient::new("k".into(), "s".into()).with_loopback_transport(addr);
+        client.rate_limiter = Arc::new(RateLimiter::new(1000, None));
+
+        let valid_order = Order {
+            pair: "AAPL".to_string(),
+            client_order_id: Some("cid-wave0-1".to_string()),
+            ..crate::client::tests::sample_order()
+        };
+        let req = AlpacaClient::build_order_request(&valid_order).unwrap();
+
+        let submit_err = client.submit_order(req).await.unwrap_err();
+        assert!(
+            !submit_err.is_retryable(),
+            "disabled order submission must not be retryable"
+        );
+        assert!(
+            submit_err.to_string().to_lowercase().contains("disabled"),
+            "unexpected submit_order error: {submit_err}"
+        );
+
+        let place_err = client.place_order(&valid_order).await.unwrap_err();
+        assert!(!place_err.is_retryable());
+        assert!(
+            place_err.to_string().to_lowercase().contains("disabled"),
+            "unexpected place_order error: {place_err}"
+        );
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "disabled order submission must never send an HTTP request"
+        );
+    }
+
     #[test]
     fn client_uses_the_timeout_bounded_http_client() {
-        let client = AlpacaClient::new("k".into(), "s".into(), true);
+        let client = AlpacaClient::new("k".into(), "s".into());
         crate::client::tests::assert_bounded_http_client(&client.client);
     }
 
     #[tokio::test]
     async fn place_order_rejects_invalid_orders_alpaca() {
-        let client = AlpacaClient::new("k".into(), "s".into(), true);
+        let client = AlpacaClient::new("k".into(), "s".into());
         crate::client::tests::assert_place_order_rejects_bad_orders(&client).await;
     }
 
@@ -818,8 +1239,7 @@ mod tests {
             }
         });
 
-        let mut client = AlpacaClient::new("k".into(), "s".into(), true);
-        client.base_url = format!("http://{addr}");
+        let mut client = AlpacaClient::new("k".into(), "s".into()).with_loopback_transport(addr);
         client.rate_limiter = Arc::new(RateLimiter::new(1000, None));
         (client, deletes)
     }
