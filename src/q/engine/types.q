@@ -27,7 +27,9 @@ types.newStrategyState:{[id;name;actor]
 types.validStatuses:`init`ready`running`paused`stopped
 
 / Strategy modes
-types.validModes:`live`dryrun
+types.validModes:`dryrun`paper
+types.isValidMode:{[m] $[-11h=type m; m in types.validModes; 0b]}
+types.fmtMode:{[m] $[-11h=type m; string m; -3!m]}
 
 / Strategy function signatures (default no-ops)
 types.strategyFns:`configure`setUp`preTick`tick`postTick`isComplete`tearDown!()

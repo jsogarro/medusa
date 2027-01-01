@@ -6,24 +6,15 @@
 / Current global default mode
 mode.current:`dryrun
 
-/ Live mode confirmation flag
+/ Live mode confirmation flag (retained for compatibility; live mode is disabled)
 mode.liveConfirmed:0b
 
 / Set execution mode
-/ @param m symbol - `live or `dryrun
+/ @param m symbol - `dryrun or `paper
 mode.set:{[m]
   / Validate mode
-  if[not m in types.validModes;
-    '"Invalid mode: ",string[m],". Must be one of: ",", " sv string types.validModes];
-
-  / Require explicit confirmation for live mode
-  if[m~`live;
-    if[not mode.liveConfirmed;
-      '"Live mode requires explicit confirmation. Call .engine.mode.confirmLive[] first.";
-    ];
-    / Reset confirmation after successful live mode activation (one-time use)
-    mode.liveConfirmed:0b;
-  ];
+  if[not types.isValidMode[m];
+    '"Invalid mode: ",types.fmtMode[m],". Must be one of: ",", " sv string types.validModes];
 
   / Set mode
   mode.current:m;
@@ -34,17 +25,22 @@ mode.set:{[m]
   m
  }
 
-/ Explicitly confirm live mode activation
+/ Live mode is disabled in paper-only builds
 mode.confirmLive:{
-  mode.liveConfirmed:1b;
-  -1"[MODE] Live mode confirmed. Call .engine.mode.set[`live] to activate.";
-  1b
+  mode.liveConfirmed:0b;
+  '"Live mode is disabled; only `dryrun and `paper modes are supported"
  }
 
-/ Query if currently in live mode
-/ @return boolean - true if live mode
+/ Query if currently in live mode (always false; live mode is disabled)
+/ @return boolean - always 0b
 mode.isLive:{
-  mode.current~`live
+  0b
+ }
+
+/ Query if currently in paper mode
+/ @return boolean - true if paper mode
+mode.isPaper:{
+  mode.current~`paper
  }
 
 / Query if currently in dry-run mode
@@ -59,6 +55,11 @@ mode.isDryRun:{
 / @param args list - function arguments
 / @return any - function result if mode matches, null otherwise
 mode.guard:{[m;fn;args]
+  if[not types.isValidMode[m];
+    '"Invalid mode: ",types.fmtMode[m],". Must be one of: ",", " sv string types.validModes];
+  if[not types.isValidMode[mode.current];
+    '"Invalid current mode: ",types.fmtMode[mode.current]];
+
   / Check if current mode matches required mode
   if[not mode.current~m;
     -1"[MODE] Function requires mode: ",string[m],", current mode: ",string mode.current;
@@ -76,6 +77,11 @@ mode.guard:{[m;fn;args]
 mode.validateConsistency:{[strategy;harness]
   strategyMode:strategy[`mode];
   harnessMode:harness[`mode];
+
+  if[not types.isValidMode[strategyMode];
+    '"Invalid strategy mode: ",types.fmtMode[strategyMode]];
+  if[not types.isValidMode[harnessMode];
+    '"Invalid harness mode: ",types.fmtMode[harnessMode]];
 
   if[not strategyMode~harnessMode;
     '"Mode mismatch: strategy is ",string[strategyMode],", harness is ",string harnessMode;

@@ -50,7 +50,7 @@ loop.unregister:{[strategyId]
 
 / Initialize loop with harness
 / @param exchanges list of symbols - exchange identifiers
-/ @param mode symbol - `live or `dryrun
+/ @param mode symbol - `dryrun or `paper
 loop.init:{[exchanges;mode]
   / Initialize harness
   loop.state[`harness]:harness.init[exchanges;mode];

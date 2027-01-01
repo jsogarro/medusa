@@ -19,28 +19,27 @@ test_mode_set_dryrun:{
   .test.assert["isLive returns false"; not .engine.mode.isLive[]];
  }
 
-test_mode_set_live_requires_confirmation:{
-  / Reset confirmation
-  .engine.mode.liveConfirmed:0b;
+test_mode_set_live_rejected:{
+  / confirmLive fails closed and keeps liveConfirmed false
+  .test.assertError["confirmLive throws"; {.engine.mode.confirmLive[]}];
+  .test.assert["liveConfirmed stays false"; not .engine.mode.liveConfirmed];
 
-  / Attempt to set live without confirmation
-  .test.assertError["Live without confirm throws"; {.engine.mode.set[`live]}];
+  / Attempt to set live fails even if liveConfirmed was mutated
+  .engine.mode.liveConfirmed:1b;
+  .test.assertError["Live mode throws"; {.engine.mode.set[`live]}];
+  .engine.mode.liveConfirmed:0b;
+  .test.assertEqual["Mode stays dryrun"; `dryrun; .engine.mode.current];
+  .test.assert["isLive returns false"; not .engine.mode.isLive[]];
  }
 
-test_mode_set_live_with_confirmation:{
-  / Confirm
-  .engine.mode.confirmLive[];
-  .test.assert["Confirmation flag set"; .engine.mode.liveConfirmed];
-
-  / Set live
-  .engine.mode.set[`live];
-  .test.assert["isLive returns true"; .engine.mode.isLive[]];
-
-  / Confirmation reset after use
-  .test.assert["Confirmation reset"; not .engine.mode.liveConfirmed];
+test_mode_set_paper:{
+  .engine.mode.set[`paper];
+  .test.assert["isPaper returns true"; .engine.mode.isPaper[]];
+  .test.assert["isDryRun returns false"; not .engine.mode.isDryRun[]];
+  .test.assert["isLive returns false"; not .engine.mode.isLive[]];
 
   / Reset to dryrun
-  .engine.mode.current:`dryrun;
+  .engine.mode.set[`dryrun];
  }
 
 test_mode_guard_dryrun:{
@@ -53,9 +52,12 @@ test_mode_guard_dryrun:{
   result:.engine.mode.guard[`dryrun; testFn; enlist 5];
   .test.assertEqual["Function executed in dryrun"; 10; result];
 
-  / Guard with wrong mode
-  result:.engine.mode.guard[`live; testFn; enlist 5];
+  / Guard with wrong valid mode
+  result:.engine.mode.guard[`paper; testFn; enlist 5];
   .test.assert["Function not executed in wrong mode"; ()~result];
+
+  / Guard with disabled live mode throws
+  .test.assertError["Guard with live mode throws"; {.engine.mode.guard[`live; testFn; enlist 5]}];
  }
 
 / ========================================
@@ -110,13 +112,18 @@ test_strategy_start_pause:{
 test_strategy_setMode:{
   state:.engine.strategy.new[`test5; "Test Strategy"; `actor5; ()!()];
 
-  / Set mode in init status
+  / Reject live mode
+  .test.assertError["Live mode rejected in init"; {.engine.strategy.setMode[state; `live]}];
+
+  / Set paper and dryrun modes in init status
+  state:.engine.strategy.setMode[state; `paper];
+  .test.assertEqual["Mode set to paper"; `paper; state`mode];
   state:.engine.strategy.setMode[state; `dryrun];
   .test.assertEqual["Mode set to dryrun"; `dryrun; state`mode];
 
   / Cannot change mode after setUp
   state:.engine.strategy.setUp[state];
-  .test.assertError["Cannot change mode after setUp"; {.engine.strategy.setMode[state; `live]}];
+  .test.assertError["Cannot change mode after setUp"; {.engine.strategy.setMode[state; `paper]}];
  }
 
 test_strategy_tick:{

@@ -8,15 +8,14 @@ harness.state:`exchanges`mode`dryRunOrders`nextOrderId!()
 
 / Initialize harness with exchange connections
 / @param exchanges list of symbols - exchange identifiers
-/ @param mode symbol - `live or `dryrun
+/ @param mode symbol - `dryrun or `paper
 / @return dict - initialized harness
 harness.init:{[exchanges;mode]
   / Validate mode
-  if[not mode in types.validModes;
-    '"Invalid mode: ",string mode];
+  if[not types.isValidMode[mode];
+    '"Invalid mode: ",types.fmtMode[mode]];
 
-  / In dry-run mode, create mock exchange connections
-  / In live mode, would connect to real exchanges (not implemented here)
+  / Create exchange connection slots for dryrun or paper mode
   exchangeConns:exchanges!count[exchanges]#enlist (::);
 
   / Initialize dry-run orders table
@@ -39,22 +38,27 @@ harness.init:{[exchanges;mode]
   )
  }
 
+/ Require valid dryrun mode before executing harness operations
+harness.requireDryRun:{[harness;op]
+  m:harness`mode;
+  if[not types.isValidMode[m];
+    '"Invalid mode: ",types.fmtMode[m]];
+  if[not `dryrun~m;
+    '"Harness ",op," only supported in dryrun mode: ",types.fmtMode[m]];
+  1b
+ }
+
 / Get orderbook for an exchange (mock in dry-run)
 / @param harness dict - harness state
 / @param exchange symbol - exchange identifier
 / @return table - orderbook (bids and asks)
 harness.getOrderbook:{[harness;exchange]
+  harness.requireDryRun[harness;"getOrderbook"];
+
   / Check exchange exists in harness
   if[not exchange in key harness[`exchanges];
     '"Unknown exchange: ",string exchange];
 
-  / In dry-run mode, generate mock orderbook
-  if[harness[`mode]~`dryrun;
-    :harness.mockOrderbook[exchange];
-  ];
-
-  / In live mode, would query real exchange
-  / For now, return mock even in live mode
   harness.mockOrderbook[exchange]
  }
 
@@ -91,6 +95,8 @@ harness.mockOrderbook:{[exchange]
 / @param volume float - order volume
 / @return (dict; symbol) - (updated harness, orderId)
 harness.placeOrder:{[harness;exchange;side;price;volume]
+  harness.requireDryRun[harness;"placeOrder"];
+
   / Validate exchange
   if[not exchange in key harness[`exchanges];
     '"Unknown exchange: ",string exchange];
@@ -103,14 +109,8 @@ harness.placeOrder:{[harness;exchange;side;price;volume]
   orderId:`$"order_",string harness[`nextOrderId];
   harness[`nextOrderId]:harness[`nextOrderId]+1;
 
-  / In dry-run mode, add to mock orders table
-  if[harness[`mode]~`dryrun;
-    newOrder:(orderId;exchange;side;price;volume;`open;.z.p;0.0);
-    harness[`dryRunOrders],:flip `orderId`exchange`side`price`volume`status`placedAt`filled!newOrder;
-  ];
-
-  / In live mode, would submit to real exchange
-  / For now, mock it
+  newOrder:`orderId`exchange`side`price`volume`status`placedAt`filled!(orderId;exchange;side;`float$price;`float$volume;`open;.z.p;0.0);
+  harness[`dryRunOrders],:enlist newOrder;
 
   (harness;orderId)
  }
@@ -120,13 +120,10 @@ harness.placeOrder:{[harness;exchange;side;price;volume]
 / @param orderId symbol - order identifier
 / @return dict - updated harness
 harness.cancelOrder:{[harness;oid]
-  / In dry-run mode, update mock orders table
-  if[harness[`mode]~`dryrun;
-    mockOrders:harness`dryRunOrders;
-    harness[`dryRunOrders]:update status:`cancelled from mockOrders where orderId=oid;
-  ];
+  harness.requireDryRun[harness;"cancelOrder"];
 
-  / In live mode, would cancel on real exchange
+  mockOrders:harness`dryRunOrders;
+  harness[`dryRunOrders]:update status:`cancelled from mockOrders where orderId=oid;
 
   harness
  }
@@ -135,23 +132,15 @@ harness.cancelOrder:{[harness;oid]
 / @param harness dict - harness state
 / @return table - open orders
 harness.getOpenOrders:{[harness]
-  / In dry-run mode, query mock orders table
-  if[harness[`mode]~`dryrun;
-    :select from harness[`dryRunOrders] where status=`open;
-  ];
+  harness.requireDryRun[harness;"getOpenOrders"];
 
-  / In live mode, would query real exchanges
-  / For now, return empty table
-  ([]orderId:();exchange:();side:();price:();volume:();status:();placedAt:();filled:())
+  select from harness[`dryRunOrders] where status=`open
  }
 
 / Shutdown harness and disconnect exchanges
 / @param harness dict - harness state
 / @return dict - shutdown harness
 harness.shutdown:{[harness]
-  / In live mode, would disconnect from exchanges
-  / In dry-run mode, just clear state
-
   harness[`exchanges]:()!();
   harness[`dryRunOrders]:0#harness[`dryRunOrders];
 
