@@ -26,7 +26,7 @@ rsPvSetup:{
   .exchange.registry.register[`kraken;rsPvImpl[]];
   .exchange.registry.register[`binance;rsPvImpl[]];
   .exchange.coordinator.init[];
-  .exchange.coordinator.setMode[`live];
+  .exchange.coordinator.setMode[`paper];
   .exchange.coordinator.connect[`kraken];
   .risk.deactivateEmergencyStop[`test];
   .risk.resetDrawdown[];

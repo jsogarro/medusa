@@ -54,21 +54,27 @@ test_ordscope_stub_fill_only_target:{
   .test.assertEqual["the resting order has no fills";0j;first exec filled from .exchange.stub.orders where orderId=resting];
  }
 
-/ ---- alpaca stub ----
+/ ---- alpaca stub (explicit test double opt-in) ----
 / (orders are inserted directly: alpaca.placeOrder calls the market calendar, whose DST
 / helper does not evaluate)
 test_ordscope_alpaca_cancel_only_target:{
-  delete from `.exchange.alpaca.orders;
-  `.exchange.alpaca.orders insert (`ALP_1;`AAPL;`limit;`buy;100000000j;1000000j;0j;`open;.z.p);
-  `.exchange.alpaca.orders insert (`ALP_2;`AAPL;`limit;`buy;101000000j;1000000j;0j;`open;.z.p);
-  `.exchange.alpaca.orders insert (`ALP_3;`MSFT;`limit;`buy;300000000j;1000000j;0j;`open;.z.p);
-  .exchange.alpaca.cancelOrder[`ALP_1];
-  st:{first exec status from .exchange.alpaca.orders where orderId=x};
-  .test.assertEqual["target order is cancelled";`cancelled;st`ALP_1];
-  .test.assertEqual["other AAPL order is still open";`open;st`ALP_2];
-  .test.assertEqual["MSFT order is still open";`open;st`ALP_3];
-  .test.assertEqual["the one open AAPL order is the untouched one";enlist `ALP_2;exec orderId from .exchange.alpaca.getOpenOrders[`AAPL]];
-  .test.assertEqual["cancelling the second order works (lookup returns the right row)";`cancelled;(.exchange.alpaca.cancelOrder[`ALP_2])`status];
+  .exchange.alpaca.allowSyntheticStub:1b;
+  res:@[{
+    delete from `.exchange.alpaca.orders;
+    `.exchange.alpaca.orders insert (`ALP_1;`AAPL;`limit;`buy;100000000j;1000000j;0j;`open;.z.p);
+    `.exchange.alpaca.orders insert (`ALP_2;`AAPL;`limit;`buy;101000000j;1000000j;0j;`open;.z.p);
+    `.exchange.alpaca.orders insert (`ALP_3;`MSFT;`limit;`buy;300000000j;1000000j;0j;`open;.z.p);
+    .exchange.alpaca.cancelOrder[`ALP_1];
+    st:{first exec status from .exchange.alpaca.orders where orderId=x};
+    .test.assertEqual["target order is cancelled";`cancelled;st`ALP_1];
+    .test.assertEqual["other AAPL order is still open";`open;st`ALP_2];
+    .test.assertEqual["MSFT order is still open";`open;st`ALP_3];
+    .test.assertEqual["the one open AAPL order is the untouched one";enlist `ALP_2;exec orderId from .exchange.alpaca.getOpenOrders[`AAPL]];
+    .test.assertEqual["cancelling the second order works (lookup returns the right row)";`cancelled;(.exchange.alpaca.cancelOrder[`ALP_2])`status];
+    ::
+   };::;{[e] .exchange.alpaca.allowSyntheticStub:0b; 'e}];
+  .exchange.alpaca.allowSyntheticStub:0b;
+  res
  }
 
 / ---- engine harness / order cache ----

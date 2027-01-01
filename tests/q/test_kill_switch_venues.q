@@ -26,7 +26,7 @@ kvImpl:{[pl] `placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPo
 kvOrigValidate:.risk.validateOrder;
 kvSetup:{
   .exchange.coordinator.init[];
-  .exchange.coordinator.coordinatorMode:`live;
+  .exchange.coordinator.setMode[`paper];
   .exchange.coordinator.connections:.exchange.coordinator.connections;
   `.exchange.coordinator.connections upsert ([] exchange:`binance`coinbase; connected:11b; lastHeartbeat:2#.z.p; errorCount:2#0j; lastError:(();()));
   .exchange.registry.implementations:`binance`coinbase!(kvImpl kvPlaceLong;kvImpl kvPlaceSym);
