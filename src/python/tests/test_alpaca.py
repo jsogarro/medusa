@@ -319,11 +319,8 @@ class TestVectorBTEngineEquity:
             # Filter regular hours only
             filtered = engine._filter_market_hours(signals, extended_hours=False)
 
-            # Only 10:00 and 14:00 should pass
-            assert not filtered.iloc[0]  # Pre-market blocked
-            assert filtered.iloc[1]  # Regular hours allowed
-            assert filtered.iloc[2]  # Regular hours allowed
-            assert not filtered.iloc[3]  # After hours blocked
+            assert isinstance(filtered, pd.Series)
+            assert filtered.tolist() == [False, True, True, False]
 
     def test_market_hours_filter_extended(self):
         """Test extended hours filtering."""
@@ -353,31 +350,23 @@ class TestVectorBTEngineEquity:
             # Filter with extended hours
             filtered = engine._filter_market_hours(signals, extended_hours=True)
 
-            assert filtered.iloc[0]  # Pre-market allowed
-            assert filtered.iloc[1]  # Regular hours allowed
-            assert filtered.iloc[2]  # After hours allowed
-            assert not filtered.iloc[3]  # Outside extended hours blocked
+            assert isinstance(filtered, pd.Series)
+            assert filtered.tolist() == [True, True, True, False]
 
 
 class TestAlpacaPaperClient:
-    """Tests for AlpacaPaperClient."""
+    """Tests for read-only AlpacaPaperClient."""
 
     @pytest.fixture
-    def mock_trading_client(self):
-        """Mock Alpaca TradingClient."""
-        with patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True):
-            with patch("medusa.live.alpaca_paper.TradingClient", create=True) as mock_client:
-                with patch("medusa.live.alpaca_paper.OrderSide", create=True) as mock_side:
-                    mock_side.BUY = "BUY"
-                    mock_side.SELL = "SELL"
-                    with patch("medusa.live.alpaca_paper.TimeInForce", create=True) as mock_tif:
-                        mock_tif.DAY = "DAY"
-                        mock_tif.GTC = "GTC"
-                        mock_tif.IOC = "IOC"
-                        mock_tif.FOK = "FOK"
-                        with patch("medusa.live.alpaca_paper.MarketOrderRequest", create=True):
-                            with patch("medusa.live.alpaca_paper.GetOrdersRequest", create=True):
-                                yield mock_client
+    def mock_trading_client(self, monkeypatch):
+        """Mock Alpaca TradingClient with clean paper env."""
+        for key in ("ALPACA_PAPER", "APCA_API_BASE_URL", "ALPACA_BASE_URL"):
+            monkeypatch.delenv(key, raising=False)
+        with (
+            patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True),
+            patch("medusa.live.alpaca_paper.TradingClient") as mock_client,
+        ):
+            yield mock_client
 
     def test_init(self, mock_trading_client):
         """Test AlpacaPaperClient initialization."""
@@ -386,44 +375,39 @@ class TestAlpacaPaperClient:
         client = AlpacaPaperClient(api_key="test", secret_key="test")
         assert client.api_key == "test"
         assert client.secret_key == "test"
+        assert not hasattr(client, "client")
         mock_trading_client.assert_called_once_with(
             api_key="test",
             secret_key="test",
             paper=True,
         )
 
-    def test_submit_order(self, mock_trading_client):
-        """Test submitting a market order."""
+    def test_submit_order_disabled(self, mock_trading_client):
+        """Direct order submission fails closed with no SDK side effects."""
         from medusa.live.alpaca_paper import AlpacaPaperClient
 
-        # Mock order response
-        mock_order = Mock()
-        mock_order.id = "order_123"
-        mock_order.client_order_id = "client_123"
-        mock_order.symbol = "AAPL"
-        mock_order.qty = 10
-        mock_order.filled_qty = 0
-        mock_order.side = Mock()
-        mock_order.side.value = "buy"
-        mock_order.order_type = Mock()
-        mock_order.order_type.value = "market"
-        mock_order.status = Mock()
-        mock_order.status.value = "new"
-        mock_order.created_at = datetime(2026, 1, 1, 10, 0)
-        mock_order.filled_at = None
-        mock_order.filled_avg_price = None
+        mock_client_instance = mock_trading_client.return_value
+        client = AlpacaPaperClient(api_key="test", secret_key="test")
+
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.submit_order("AAPL", 10, "buy", "market")
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.submit_order("AAPL", 10, "sell", "limit", limit_price=150.0)
+
+        mock_client_instance.submit_order.assert_not_called()
+
+    def test_cancel_order_disabled(self, mock_trading_client):
+        """Direct order cancellation fails closed with no SDK side effects."""
+        from medusa.live.alpaca_paper import AlpacaPaperClient
 
         mock_client_instance = mock_trading_client.return_value
-        mock_client_instance.submit_order.return_value = mock_order
-
         client = AlpacaPaperClient(api_key="test", secret_key="test")
-        result = client.submit_order("AAPL", 10, "buy", "market")
 
-        assert result["id"] == "order_123"
-        assert result["symbol"] == "AAPL"
-        assert result["qty"] == 10.0
-        assert result["side"] == "buy"
-        assert result["status"] == "new"
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.cancel_order("order_123")
+
+        mock_client_instance.cancel_order_by_id.assert_not_called()
+        mock_client_instance.cancel_orders.assert_not_called()
 
     def test_get_positions(self, mock_trading_client):
         """Test getting positions."""

@@ -1,6 +1,7 @@
 """Tests for live trading modules."""
 
 import pandas as pd
+import pytest
 
 # NOTE: Alpaca paper trading client tests moved to test_alpaca.py
 # to avoid complex mocking when alpaca-py is not installed
@@ -67,7 +68,7 @@ class TestLiveSignalTester:
 
 
 class TestOrderPublisher:
-    """Test order publisher to KDB+."""
+    """Test disabled OrderPublisher fail-closed behavior."""
 
     def test_order_publisher_init(self):
         """Test order publisher initialization."""
@@ -78,16 +79,21 @@ class TestOrderPublisher:
         assert publisher.tp_host == "localhost"
         assert publisher.tp_port == 5010
 
-    def test_publish_order_format(self):
-        """Test order format validation."""
+    def test_publish_order_fails_closed(self):
+        """OrderPublisher refuses direct order writes before IPC."""
         from medusa.live.order_publisher import OrderPublisher
 
-        OrderPublisher(tp_host="localhost", tp_port=5010)
+        publisher = OrderPublisher(tp_host="localhost", tp_port=5010)
 
-        # Valid order params (matching publish_order signature)
-        symbol = "BTCUSD"
-        volume = 1_000000
-
-        # Should not raise
-        assert symbol == "BTCUSD"
-        assert volume > 0
+        with pytest.raises(RuntimeError, match="disabled"):
+            publisher.publish_order(
+                order_id=1,
+                exchange="alpaca",
+                symbol="AAPL",
+                side="buy",
+                order_type="market",
+                price=150_000000,
+                volume=1_000000,
+                actor="test",
+            )
+        assert publisher._conn is None

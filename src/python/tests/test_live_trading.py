@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -11,64 +11,81 @@ import pytest
 # Test 1-5: AlpacaPaperClient tests
 
 
-try:
-    from alpaca.trading import TradingClient as _AlpacaCheck  # noqa: F401
-
-    ALPACA_AVAILABLE = True
-except ImportError:
-    ALPACA_AVAILABLE = False
-
-
-@pytest.mark.skipif(not ALPACA_AVAILABLE, reason="alpaca-py not installed")
 class TestAlpacaPaperClient:
-    """Test Alpaca paper trading client."""
+    """Test read-only AlpacaPaperClient fail-closed behavior."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_alpaca_env(self, monkeypatch):
+        """Ensure ambient Alpaca env vars do not leak into unit tests."""
+        for key in ("ALPACA_PAPER", "APCA_API_BASE_URL", "ALPACA_BASE_URL"):
+            monkeypatch.delenv(key, raising=False)
 
     @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
     @patch("medusa.live.alpaca_paper.TradingClient")
-    def test_submit_market_order(self, mock_trading_client):
-        """Test submit market order with mock API."""
+    def test_submit_market_order_disabled(self, mock_trading_client):
+        """Direct market order submission fails closed without calling the SDK."""
         from medusa.live.alpaca_paper import AlpacaPaperClient
 
-        # Mock order response
-        mock_order = MagicMock()
-        mock_order.id = "order123"
-        mock_order.client_order_id = "client456"
-        mock_order.symbol = "AAPL"
-        mock_order.qty = "100"
-        mock_order.filled_qty = "0"
-        mock_order.side = MagicMock(value="buy")
-        mock_order.order_type = MagicMock(value="market")
-        mock_order.status = MagicMock(value="pending_new")
-        mock_order.created_at = datetime(2024, 1, 1, 12, 0, 0)
-        mock_order.filled_at = None
-        mock_order.filled_avg_price = None
-
         mock_client_instance = mock_trading_client.return_value
-        mock_client_instance.submit_order.return_value = mock_order
-
         client = AlpacaPaperClient(api_key="test_key", secret_key="test_secret")
-        result = client.submit_order(symbol="AAPL", qty=100, side="buy")
 
-        assert result["id"] == "order123"
-        assert result["symbol"] == "AAPL"
-        assert result["qty"] == 100.0
-        assert result["side"] == "buy"
-        assert result["status"] == "pending_new"
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.submit_order(symbol="AAPL", qty=100, side="buy")
+
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.submit_order(symbol="AAPL", qty=100, side="sell")
+
+        mock_client_instance.submit_order.assert_not_called()
 
     @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
     @patch("medusa.live.alpaca_paper.TradingClient")
-    def test_cancel_order(self, mock_trading_client):
-        """Test cancel order."""
+    def test_submit_limit_order_disabled(self, mock_trading_client):
+        """Direct limit order submission fails closed before SDK request construction."""
         from medusa.live.alpaca_paper import AlpacaPaperClient
 
         mock_client_instance = mock_trading_client.return_value
-        mock_client_instance.cancel_order_by_id.return_value = None
-
         client = AlpacaPaperClient(api_key="test_key", secret_key="test_secret")
-        success = client.cancel_order("order123")
 
-        assert success is True
-        mock_client_instance.cancel_order_by_id.assert_called_once_with("order123")
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.submit_order(
+                symbol="AAPL", qty=10, side="buy", order_type="limit", limit_price=150.0
+            )
+
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.submit_order(symbol="AAPL", qty=10, side="buy", order_type="limit")
+
+        mock_client_instance.submit_order.assert_not_called()
+
+    @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
+    @patch("medusa.live.alpaca_paper.TradingClient")
+    def test_cancel_order_disabled(self, mock_trading_client):
+        """Direct order cancellation fails closed instead of calling SDK or returning False."""
+        from medusa.live.alpaca_paper import AlpacaPaperClient
+
+        mock_client_instance = mock_trading_client.return_value
+        client = AlpacaPaperClient(api_key="test_key", secret_key="test_secret")
+
+        with pytest.raises(RuntimeError, match="disabled"):
+            client.cancel_order("order123")
+
+        mock_client_instance.cancel_order_by_id.assert_not_called()
+        mock_client_instance.cancel_orders.assert_not_called()
+
+    @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
+    @patch("medusa.live.alpaca_paper.TradingClient")
+    def test_raw_sdk_client_not_exposed(self, mock_trading_client):
+        """Raw TradingClient handle is not exposed as a public bypass attribute."""
+        from medusa.live.alpaca_paper import AlpacaPaperClient
+
+        mock_client_instance = mock_trading_client.return_value
+        client = AlpacaPaperClient(api_key="test_key", secret_key="test_secret")
+
+        assert not hasattr(client, "client")
+        client_obj: Any = client
+        with pytest.raises(AttributeError):
+            _ = client_obj.client
+        mock_client_instance.submit_order.assert_not_called()
+        mock_client_instance.cancel_order_by_id.assert_not_called()
 
     @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
     @patch("medusa.live.alpaca_paper.TradingClient")
@@ -140,12 +157,124 @@ class TestAlpacaPaperClient:
         with pytest.raises(ImportError, match="alpaca-py trading module not installed"):
             AlpacaPaperClient(api_key="test", secret_key="test")
 
+    @pytest.mark.parametrize(
+        "bad_paper",
+        ["false", "FALSE", "0", "no", "live", "", "   ", "true1", "secret-paper-val"],
+    )
+    @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
+    @patch("medusa.live.alpaca_paper.TradingClient")
+    def test_init_rejects_non_paper_alpaca_paper_env(
+        self, mock_trading_client, monkeypatch, bad_paper
+    ):
+        """Contradictory ALPACA_PAPER values fail before SDK init without echoing values."""
+        from medusa.live.alpaca_paper import AlpacaPaperClient
+
+        monkeypatch.setenv("ALPACA_PAPER", bad_paper)
+
+        with pytest.raises(ValueError, match="ALPACA_PAPER") as exc_info:
+            AlpacaPaperClient(api_key="test_key", secret_key="test_secret")
+
+        mock_trading_client.assert_not_called()
+        if bad_paper.strip():
+            assert bad_paper not in str(exc_info.value)
+
+    @pytest.mark.parametrize("env_key", ["APCA_API_BASE_URL", "ALPACA_BASE_URL"])
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "https://api." + "alpaca.markets",
+            "http://paper-api.alpaca.markets",
+            "https://paper-api.alpaca.markets@evil.example",
+            "https://user:pass@paper-api.alpaca.markets",
+            "https://paper-api.alpaca.markets.evil.example",
+            "https://paper-api.alpaca.markets:8443",
+            "https://paper-api.alpaca.markets:443",
+            "https://paper-api.alpaca.markets/v2",
+            "https://paper-api.alpaca.markets//",
+            "https://paper-api.alpaca.markets/?x=1",
+            "https://paper-api.alpaca.markets?",
+            "https://paper-api.alpaca.markets/#frag",
+            "https://paper-api.alpaca.markets#",
+            "HTTPS://PAPER-API.ALPACA.MARKETS",
+            "not-a-url",
+            "",
+            "   ",
+            "https://secret-host.example/token",
+        ],
+    )
+    @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
+    @patch("medusa.live.alpaca_paper.TradingClient")
+    def test_init_rejects_non_paper_base_url_env(
+        self, mock_trading_client, monkeypatch, env_key, bad_url
+    ):
+        """Contradictory base URL env vars fail before SDK init without echoing values."""
+        from medusa.live.alpaca_paper import AlpacaPaperClient
+
+        monkeypatch.setenv(env_key, bad_url)
+
+        with pytest.raises(ValueError, match=env_key) as exc_info:
+            AlpacaPaperClient(api_key="test_key", secret_key="test_secret")
+
+        mock_trading_client.assert_not_called()
+        if bad_url.strip():
+            assert bad_url not in str(exc_info.value)
+            assert "secret-host" not in str(exc_info.value)
+
+    @pytest.mark.parametrize("good_paper", [None, "true", "TRUE", " true "])
+    @pytest.mark.parametrize(
+        "good_url",
+        [
+            None,
+            "https://paper-api.alpaca.markets",
+            "https://paper-api.alpaca.markets/",
+            " https://paper-api.alpaca.markets/ ",
+        ],
+    )
+    @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
+    @patch("medusa.live.alpaca_paper.TradingClient")
+    def test_init_accepts_canonical_paper_env(
+        self, mock_trading_client, monkeypatch, good_paper, good_url
+    ):
+        """Canonical paper URL (optional trailing slash) and ALPACA_PAPER=true initialize."""
+        from medusa.live.alpaca_paper import AlpacaPaperClient
+
+        if good_paper is not None:
+            monkeypatch.setenv("ALPACA_PAPER", good_paper)
+        if good_url is not None:
+            monkeypatch.setenv("APCA_API_BASE_URL", good_url)
+            monkeypatch.setenv("ALPACA_BASE_URL", good_url)
+
+        AlpacaPaperClient(api_key="test_key", secret_key="test_secret")
+
+        mock_trading_client.assert_called_once_with(
+            api_key="test_key",
+            secret_key="test_secret",
+            paper=True,
+        )
+
+    @patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True)
+    @patch("medusa.live.alpaca_paper.TradingClient")
+    def test_init_rejects_contradictory_env_before_key_lookup(
+        self, mock_trading_client, monkeypatch
+    ):
+        """Paper env validation fails before key lookup and SDK init."""
+        from medusa.live.alpaca_paper import AlpacaPaperClient
+
+        monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+        monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
+        monkeypatch.setenv("ALPACA_PAPER", "false")
+
+        with pytest.raises(ValueError, match="ALPACA_PAPER"):
+            AlpacaPaperClient()
+
+        mock_trading_client.assert_not_called()
+
 
 # Test 6-13: OrderPublisher tests
 
 
 class TestOrderPublisher:
-    """Test OrderPublisher for publishing to kdb+ TP."""
+    """Test disabled OrderPublisher fail-closed behavior."""
 
     def test_init(self):
         """Test OrderPublisher initialization."""
@@ -164,95 +293,116 @@ class TestOrderPublisher:
         assert publisher._conn is None
 
     @patch("pykx.QConnection")
-    def test_connect(self, mock_qconnection):
-        """Test connection to TP."""
+    def test_connect_disabled_before_ipc(self, mock_qconnection):
+        """OrderPublisher.connect fails closed without opening a kdb+ connection."""
         from medusa.live.order_publisher import OrderPublisher
 
-        mock_conn = MagicMock()
-        mock_qconnection.return_value = mock_conn
-
         publisher = OrderPublisher(tp_host="localhost", tp_port=5010)
-        publisher.connect()
+        with pytest.raises(RuntimeError, match="disabled"):
+            publisher.connect()
 
-        mock_qconnection.assert_called_once_with(host="localhost", port=5010)
-        assert publisher._conn == mock_conn
+        mock_qconnection.assert_not_called()
+        assert publisher._conn is None
 
     @patch("pykx.QConnection")
-    def test_disconnect(self, mock_qconnection):
-        """Test disconnect from TP."""
+    def test_disconnect_noop_and_clears_attached_conn(self, mock_qconnection):
+        """disconnect is a no-op when unconnected and closes any pre-attached handle."""
         from medusa.live.order_publisher import OrderPublisher
 
-        mock_conn = MagicMock()
-        mock_qconnection.return_value = mock_conn
-
         publisher = OrderPublisher(tp_host="localhost", tp_port=5010)
-        publisher.connect()
+        publisher.disconnect()
+        mock_qconnection.assert_not_called()
+        assert publisher._conn is None
+
+        mock_conn = MagicMock()
+        publisher._conn = mock_conn
         publisher.disconnect()
 
         mock_conn.close.assert_called_once()
         assert publisher._conn is None
 
     @patch("pykx.QConnection")
-    def test_publish_order_valid_format(self, mock_qconnection):
-        """Test publish order with valid format."""
+    def test_publish_order_disabled_before_ipc(self, mock_qconnection):
+        """publish_order fails closed without connecting or sending IPC expressions."""
         from medusa.live.order_publisher import OrderPublisher
 
-        mock_conn = MagicMock()
-        mock_qconnection.return_value = mock_conn
-
         publisher = OrderPublisher(tp_host="localhost", tp_port=5010)
-        publisher.connect()
 
-        publisher.publish_order(
-            order_id=1,
-            exchange="coinbase",
-            symbol="BTCUSD",
-            side="buy",
-            order_type="limit",
-            price=50000_000000,  # 50000.0 in fixed-precision
-            volume=1_000000,  # 1.0 BTC
-            actor="momentum_strategy",
-        )
-
-        # Verify that a q expression was executed
-        assert mock_conn.call_count == 1
-
-    @patch("pykx.QConnection")
-    def test_publish_order_invalid_symbol_rejected(self, mock_qconnection):
-        """Test that invalid symbols should be validated (if implemented)."""
-        from medusa.live.order_publisher import OrderPublisher
-
-        mock_conn = MagicMock()
-        mock_qconnection.return_value = mock_conn
-
-        publisher = OrderPublisher(tp_host="localhost", tp_port=5010)
-        publisher.connect()
-
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError, match="disabled"):
             publisher.publish_order(
                 order_id=1,
                 exchange="coinbase",
-                symbol="BTC/USD",  # Invalid: contains '/'
+                symbol="BTCUSD",
+                side="buy",
+                order_type="limit",
+                price=50000_000000,
+                volume=1_000000,
+                actor="momentum_strategy",
+            )
+
+        mock_qconnection.assert_not_called()
+        assert publisher._conn is None
+
+    @patch("pykx.QConnection")
+    def test_publish_order_disabled_with_preattached_conn(self, mock_qconnection):
+        """publish_order fails closed even when _conn is already populated."""
+        from medusa.live.order_publisher import OrderPublisher
+
+        mock_conn = MagicMock()
+        publisher = OrderPublisher(tp_host="localhost", tp_port=5010)
+        publisher._conn = mock_conn
+
+        with pytest.raises(RuntimeError, match="disabled"):
+            publisher.publish_order(
+                order_id=1,
+                exchange="coinbase",
+                symbol="BTCUSD",
+                side="buy",
+                order_type="limit",
+                price=50000_000000,
+                volume=1_000000,
+                actor="momentum_strategy",
+            )
+
+        mock_qconnection.assert_not_called()
+        mock_conn.assert_not_called()
+
+    @patch("pykx.QConnection")
+    def test_publish_order_invalid_symbol_fails_closed_before_ipc(self, mock_qconnection):
+        """Invalid order inputs also fail closed without connecting or writing."""
+        from medusa.live.order_publisher import OrderPublisher
+
+        mock_conn = MagicMock()
+        publisher = OrderPublisher(tp_host="localhost", tp_port=5010)
+        publisher._conn = mock_conn
+
+        with pytest.raises(RuntimeError, match="disabled"):
+            publisher.publish_order(
+                order_id=1,
+                exchange="coinbase",
+                symbol="BTC/USD",
                 side="buy",
                 order_type="market",
                 price=50000_000000,
                 volume=1_000000,
                 actor="test",
             )
+
+        mock_qconnection.assert_not_called()
         mock_conn.assert_not_called()
 
     @patch("pykx.QConnection")
-    def test_context_manager(self, mock_qconnection):
-        """Test OrderPublisher as context manager."""
+    def test_context_manager_disabled_before_ipc(self, mock_qconnection):
+        """Context manager entry fails closed without opening a kdb+ connection."""
         from medusa.live.order_publisher import OrderPublisher
 
-        mock_conn = MagicMock()
-        mock_qconnection.return_value = mock_conn
+        with (
+            pytest.raises(RuntimeError, match="disabled"),
+            OrderPublisher(tp_host="localhost", tp_port=5010),
+        ):
+            pass
 
-        with OrderPublisher(tp_host="localhost", tp_port=5010) as publisher:
-            assert publisher._conn == mock_conn
-
-        mock_conn.close.assert_called_once()
+        mock_qconnection.assert_not_called()
 
 
 # Test 14-23: TickSubscriber tests

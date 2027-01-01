@@ -1,34 +1,58 @@
-"""Alpaca paper trading client for strategy validation."""
+"""Read-only Alpaca paper account client for strategy validation."""
 
 from __future__ import annotations
 
 import os
 from datetime import datetime
-from typing import Any
+from typing import Any, NoReturn
 
 import pandas as pd
 from loguru import logger
 
+TradingClient: Any
+GetOrdersRequest: Any
+GetPortfolioHistoryRequest: Any
+
 try:
     from alpaca.trading import TradingClient
-    from alpaca.trading.enums import OrderSide, TimeInForce
     from alpaca.trading.requests import (
         GetOrdersRequest,
         GetPortfolioHistoryRequest,
-        MarketOrderRequest,
     )
 
     ALPACA_TRADING_AVAILABLE = True
 except ImportError:
+    TradingClient = None
+    GetOrdersRequest = None
+    GetPortfolioHistoryRequest = None
     ALPACA_TRADING_AVAILABLE = False
     logger.warning("alpaca-py trading module not installed - AlpacaPaperClient unavailable")
 
 
-def _normalize_side(side: str) -> str:
-    side = side.lower()
-    if side not in ("buy", "sell"):
-        raise ValueError(f"Unsupported side: {side!r}. Use 'buy' or 'sell'")
-    return side
+_ORDER_EXECUTION_DISABLED = (
+    "Direct Alpaca order submission and cancellation are disabled in Python; "
+    "route paper orders through the Medusa q/Rust gateway."
+)
+
+_PAPER_BASE_URL = "https://paper-api.alpaca.markets"
+_PAPER_BASE_URL_ENV_VARS = ("APCA_API_BASE_URL", "ALPACA_BASE_URL")
+
+
+def _validate_paper_env() -> None:
+    """Reject env overrides that contradict paper-only mode without echoing values."""
+    paper = os.environ.get("ALPACA_PAPER")
+    if paper is not None and paper.strip().lower() != "true":
+        raise ValueError('Non-paper Alpaca configuration rejected: ALPACA_PAPER must be "true".')
+
+    for env_key in _PAPER_BASE_URL_ENV_VARS:
+        raw_url = os.environ.get(env_key)
+        if raw_url is not None and raw_url.strip() not in (
+            _PAPER_BASE_URL,
+            f"{_PAPER_BASE_URL}/",
+        ):
+            raise ValueError(
+                f"Non-paper Alpaca configuration rejected: {env_key} must be {_PAPER_BASE_URL}."
+            )
 
 
 # Alpaca's period tokens are number + D/W/M/A (A = year); "1Y" is accepted as an alias.
@@ -42,10 +66,10 @@ def _normalize_period(period: str) -> str:
 
 
 class AlpacaPaperClient:
-    """Alpaca paper trading client for strategy validation."""
+    """Read-only Alpaca paper client; order submission and cancellation fail closed."""
 
     def __init__(self, api_key: str | None = None, secret_key: str | None = None) -> None:
-        """Initialize Alpaca paper trading client.
+        """Initialize read-only Alpaca paper client.
 
         Args:
             api_key: Alpaca API key (defaults to ALPACA_API_KEY env var)
@@ -53,12 +77,14 @@ class AlpacaPaperClient:
 
         Raises:
             ImportError: If alpaca-py is not installed
-            ValueError: If API keys are not provided and not in environment
+            ValueError: If paper env overrides contradict paper mode or API keys are missing
         """
         if not ALPACA_TRADING_AVAILABLE:
             raise ImportError(
                 "alpaca-py trading module not installed. Install with: pip install alpaca-py"
             )
+
+        _validate_paper_env()
 
         self.api_key = api_key or os.getenv("ALPACA_API_KEY")
         self.secret_key = secret_key or os.getenv("ALPACA_SECRET_KEY")
@@ -69,13 +95,13 @@ class AlpacaPaperClient:
                 "environment variables or pass them to constructor."
             )
 
-        # Initialize trading client (paper=True for paper trading)
-        self.client = TradingClient(
+        # Private handle prevents callers from bypassing disabled write methods.
+        self._client: Any = TradingClient(
             api_key=self.api_key,
             secret_key=self.secret_key,
             paper=True,
         )
-        logger.info("Alpaca paper trading client initialized")
+        logger.info("Alpaca read-only paper client initialized")
 
     def submit_order(
         self,
@@ -85,93 +111,15 @@ class AlpacaPaperClient:
         order_type: str = "market",
         time_in_force: str = "day",
         limit_price: float | None = None,
-    ) -> dict[str, Any]:
-        """Submit an order to Alpaca paper trading.
+    ) -> NoReturn:
+        """Fail closed before any Alpaca SDK call; Python order placement is disabled."""
+        del symbol, qty, side, order_type, time_in_force, limit_price
+        raise RuntimeError(_ORDER_EXECUTION_DISABLED)
 
-        Args:
-            symbol: Stock symbol (e.g., "AAPL")
-            qty: Quantity (number of shares)
-            side: Order side ("buy" or "sell")
-            order_type: Order type ("market" or "limit")
-            time_in_force: Time in force ("day", "gtc", "ioc", "fok")
-            limit_price: Limit price (required for limit orders)
-
-        Returns:
-            Dictionary with order details (id, status, filled_qty, etc.)
-        """
-        # Map strings to enums
-        side_enum = OrderSide.BUY if _normalize_side(side) == "buy" else OrderSide.SELL
-        tif_map = {
-            "day": TimeInForce.DAY,
-            "gtc": TimeInForce.GTC,
-            "ioc": TimeInForce.IOC,
-            "fok": TimeInForce.FOK,
-        }
-        tif_enum = tif_map.get(time_in_force.lower(), TimeInForce.DAY)
-
-        # Create order request
-        if order_type.lower() == "market":
-            request = MarketOrderRequest(
-                symbol=symbol,
-                qty=qty,
-                side=side_enum,
-                time_in_force=tif_enum,
-            )
-        elif order_type.lower() == "limit":
-            if limit_price is None:
-                raise ValueError("limit_price required for limit orders")
-            from alpaca.trading.requests import LimitOrderRequest
-
-            request = LimitOrderRequest(
-                symbol=symbol,
-                qty=qty,
-                side=side_enum,
-                time_in_force=tif_enum,
-                limit_price=limit_price,
-            )
-        else:
-            raise ValueError(f"Unsupported order_type: {order_type}")
-
-        # Submit order
-        order = self.client.submit_order(request)
-
-        # Convert to dict
-        order_dict = {
-            "id": str(order.id),
-            "client_order_id": order.client_order_id,
-            "symbol": order.symbol,
-            "qty": float(order.qty) if order.qty else 0.0,
-            "filled_qty": float(order.filled_qty) if order.filled_qty else 0.0,
-            "side": order.side.value if order.side else None,
-            "order_type": order.order_type.value if order.order_type else None,
-            "status": order.status.value if order.status else None,
-            "created_at": order.created_at.isoformat() if order.created_at else None,
-            "filled_at": order.filled_at.isoformat() if order.filled_at else None,
-            "filled_avg_price": (float(order.filled_avg_price) if order.filled_avg_price else None),
-        }
-
-        logger.info(
-            f"Submitted {side} order for {qty} {symbol} "
-            f"(order_id={order_dict['id']}, status={order_dict['status']})"
-        )
-        return order_dict
-
-    def cancel_order(self, order_id: str) -> bool:
-        """Cancel an open order.
-
-        Args:
-            order_id: Order ID to cancel
-
-        Returns:
-            True if cancelled successfully
-        """
-        try:
-            self.client.cancel_order_by_id(order_id)
-            logger.info(f"Cancelled order {order_id}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to cancel order {order_id}: {e}")
-            return False
+    def cancel_order(self, order_id: str) -> NoReturn:
+        """Fail closed before any Alpaca SDK call; Python order cancellation is disabled."""
+        del order_id
+        raise RuntimeError(_ORDER_EXECUTION_DISABLED)
 
     def get_positions(self) -> list[dict[str, Any]]:
         """Get all open positions.
@@ -179,7 +127,7 @@ class AlpacaPaperClient:
         Returns:
             List of position dictionaries
         """
-        positions = self.client.get_all_positions()
+        positions = self._client.get_all_positions()
 
         position_list = []
         for pos in positions:
@@ -206,7 +154,7 @@ class AlpacaPaperClient:
         Returns:
             Dictionary with account details (equity, cash, buying_power, etc.)
         """
-        account = self.client.get_account()
+        account = self._client.get_account()
 
         account_dict = {
             "id": account.id,
@@ -245,7 +193,7 @@ class AlpacaPaperClient:
             DataFrame with columns: timestamp, equity, profit_loss, profit_loss_pct
         """
         token = _normalize_period(period).replace("1Y", "1A")
-        history = self.client.get_portfolio_history(
+        history = self._client.get_portfolio_history(
             history_filter=GetPortfolioHistoryRequest(period=token, timeframe=timeframe)
         )
 
@@ -295,7 +243,7 @@ class AlpacaPaperClient:
             limit=limit,
         )
 
-        orders = self.client.get_orders(request)
+        orders = self._client.get_orders(request)
 
         order_list = []
         for order in orders:
