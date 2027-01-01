@@ -15,13 +15,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Build the HTTP client used by every REST venue, with bounded timeouts so a
-/// stalled exchange cannot hang a caller (or a held rate-limit slot) forever.
+/// stalled exchange cannot hang a caller (or a held rate-limit slot) forever,
+/// and with redirects disabled so requests cannot be steered to another host.
 pub(crate) fn build_http_client(request_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(request_timeout)
         .connect_timeout(CONNECT_TIMEOUT.min(request_timeout))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default()
+        .expect("failed to build timeout-bounded HTTP client")
 }
 
 pub(crate) fn http_client() -> reqwest::Client {
@@ -506,6 +508,54 @@ pub(crate) mod tests {
         .expect("client hung: no request timeout configured")
         .unwrap_err();
         assert!(err.is_timeout(), "expected timeout, got {err}");
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_follow_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v2/account\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let resp = http_client()
+            .get(format!("http://{redirect_addr}/v2/account"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "HTTP client followed redirect to target server"
+        );
     }
 
     // ====================================================================
