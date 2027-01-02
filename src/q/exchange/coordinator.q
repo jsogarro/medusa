@@ -88,7 +88,7 @@ coordinator.orderRoutes:([orderId:`symbol$()]
 / Each value is a one-element list so venues with different ID types (long, symbol) can coexist.
 coordinator.exchangeOrderIds:()!();
 
-/ Coordinator mode (dryrun or live)
+/ Coordinator mode (dryrun or paper)
 coordinator.coordinatorMode:`dryrun;
 
 / Monotonic generation sequence (never reset by init) so stale public IDs cannot collide after init
@@ -143,12 +143,17 @@ coordinator.init:{[]
   1b
  };
 
-/ Set coordinator mode (dryrun or live)
-/ @param mode symbol - Mode to set (`dryrun or `live)
+/ Validate scalar coordinator mode (`dryrun or `paper)
+coordinator.isValidMode:{[mode]
+  $[-11h=type mode; mode in `dryrun`paper; 0b]
+ };
+
+/ Set coordinator mode (dryrun or paper)
+/ @param mode symbol - Mode to set (`dryrun or `paper)
 / @return boolean - Success status
 coordinator.setMode:{[mode]
-  if[not mode in `dryrun`live;
-    '"Invalid mode. Must be `dryrun or `live"];
+  if[not coordinator.isValidMode[mode];
+    '"Invalid mode. Must be `dryrun or `paper"];
 
   coordinator.coordinatorMode::mode;
   -1 "  Coordinator mode set to: ",string mode;
@@ -289,16 +294,16 @@ coordinator.isConfirmedCancelReceipt:{[receipt;expectedNativeId]
   0b
  };
 
-/ Return all live public order IDs bound to (ex; nativeId) with exact value and type
+/ Return all paper public order IDs bound to (ex; nativeId) with exact value and type
 coordinator.routesForNativeId:{[ex;nativeId]
   t:type nativeId;
   target:enlist nativeId;
-  r:select orderId, nativeOrderId from coordinator.orderRoutes where exchange=ex, mode=`live, nativeOrderIdType=t;
+  r:select orderId, nativeOrderId from coordinator.orderRoutes where exchange=ex, mode=`paper, nativeOrderIdType=t;
   if[0=count r; :`symbol$()];
   exec orderId from r where {x~y}[;target] each nativeOrderId
  };
 
-/ Resolve a live (exchange, nativeOrderId) pair back to its unique public coordinator order ID.
+/ Resolve a paper (exchange, nativeOrderId) pair back to its unique public coordinator order ID.
 / Returns null symbol if not found; refuses ambiguous bindings until reconciled.
 coordinator.resolvePublicOrderId:{[ex;nativeId]
   matches:coordinator.routesForNativeId[ex;nativeId];
@@ -321,6 +326,18 @@ coordinator.placeOrder:{[exchangeName;pair;orderType;side;price;quantity]
   coordinator.placeOrderAs[`direct;exchangeName;pair;orderType;side;price;quantity]
  };
 
+/ Check optional adapter availability hook before risk checks or pending routing
+coordinator.checkAdapterAvailable:{[exchangeName;op]
+  if[()~key `.exchange.registry.implementations; :1b];
+  if[not exchangeName in key .exchange.registry.implementations; :1b];
+  impl:.exchange.registry.implementations[exchangeName];
+  if[not 99h=type impl; :1b];
+  if[`checkAvailable in key impl;
+    ok:impl[`checkAvailable][op];
+    if[0b~ok; '"Exchange adapter unavailable for ",op,": ",string exchangeName]];
+  1b
+ };
+
 / Place order with routing on behalf of a strategy.
 / Runs .risk.validateOrder first (when the risk module is loaded) and rejects with
 / 'Risk check failed: <reason>; any fill the exchange reports is booked into risk state.
@@ -332,10 +349,16 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
     '"Exchange not connected: ",string exchangeName];
 
   / Input validation
+  if[not coordinator.isValidMode[coordinator.coordinatorMode];
+    '"Invalid mode. Must be `dryrun or `paper"];
   if[not null price; if[price <= 0; '"Invalid price: must be > 0"]];
   if[quantity <= 0; '"Invalid quantity: must be > 0"];
   if[not side in `buy`sell; '"Invalid side: must be `buy or `sell"];
   if[null pair; '"Invalid pair: pair cannot be null"];
+
+  / Reject statically unavailable paper adapters before risk checks or pending routing
+  if[`paper~coordinator.coordinatorMode;
+    coordinator.checkAdapterAvailable[exchangeName;"placeOrder"]];
 
   / Pre-trade risk. validateOrder includes the rate limit, so only fall back to the
   / bare rate-limit gate when the full pipeline is not loaded.
@@ -373,8 +396,8 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
       `orderId`status`exchange`pair`side`price`quantity`mode!(coid;`simulated;exchangeName;pair;side;price;quantity;`dryrun)
     ];
     [
-      / Live mode: delegate to exchange implementation
-      .log.event[`INFO;`exchange;`orderPlacedLive;`orderId`exchange!(coid;exchangeName)];
+      / Paper mode: delegate to exchange implementation
+      .log.event[`INFO;`exchange;`orderPlacedPaper;`orderId`exchange!(coid;exchangeName)];
       / an exchange failure counts against the exchange's health, then reaches the caller
       .[.exchange.placeOrder;(exchangeName;pair;orderType;side;price;quantity);{[ex;err] coordinator.updateHealth[ex;0b]; '"Exchange placement error: ",err}[exchangeName]]
     ]
@@ -398,14 +421,14 @@ coordinator.placeOrderAs:{[strat;exchangeName;pair;orderType;side;price;quantity
       existing:coordinator.routesForNativeId[exchangeName;nativeId];
       isAmbiguous:0<count existing;
       coordinator.exchangeOrderIds[coid]:enlist nativeId;
-      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist enlist nativeId; nativeOrderIdType:enlist type nativeId; mode:enlist `live; ambiguous:enlist isAmbiguous);
+      `.exchange.coordinator.orderRoutes upsert ([orderId:enlist coid] exchange:enlist exchangeName; nativeOrderId:enlist enlist nativeId; nativeOrderIdType:enlist type nativeId; mode:enlist `paper; ambiguous:enlist isAmbiguous);
       if[isAmbiguous;
         update ambiguous:1b from `.exchange.coordinator.orderRoutes where orderId in existing;
         if[not ()~key `.log.event;
           .log.event[`WARN;`exchange;`ambiguousNativeOrderId;`orderId`exchange`nativeOrderId`conflictingOrderIds!(coid;exchangeName;nativeId;existing)]]];
       update status:`open from `.exchange.coordinator.orderRouting where orderId=coid;
       rest:(`orderId`exchangeOrderId`exchange`mode) _ result;
-      (`orderId`exchangeOrderId`exchange`mode!(coid;nativeId;exchangeName;`live)),rest
+      (`orderId`exchangeOrderId`exchange`mode!(coid;nativeId;exchangeName;`paper)),rest
     ]
   ];
 
@@ -493,7 +516,9 @@ coordinator.cancelOrder:{[exchangeName;coid]
     :`orderId`exchange`status`mode!(coid;targetExchange;`cancelled;`dryrun)
   ];
 
-  / Live orders resolve venue and native ID/type strictly from the stored route
+  / Paper orders resolve venue and native ID/type strictly from the stored route
+  if[not `paper~route`mode;
+    '"Unsupported order route mode: ",string route`mode];
   if[not coordinator.isConnected[targetExchange];
     '"Exchange not connected: ",string targetExchange];
 
@@ -518,7 +543,7 @@ coordinator.cancelOrder:{[exchangeName;coid]
   coordinator.updateHealth[targetExchange;1b];
 
   rest:(`orderId`exchangeOrderId`exchange`status`mode) _ result;
-  (`orderId`exchangeOrderId`exchange`status`mode!(coid;nativeId;targetExchange;`cancelled;`live)),rest
+  (`orderId`exchangeOrderId`exchange`status`mode!(coid;nativeId;targetExchange;`cancelled;`paper)),rest
  };
 
 / Cancel order using only the public coordinator ID

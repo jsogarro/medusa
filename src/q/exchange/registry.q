@@ -70,8 +70,12 @@ registry.register:{[exchangeName;impl]
   / Validate implementation
   registry.validateImplementation[impl];
 
-  / Store implementation
-  registry.implementations[exchangeName]:impl;
+  / Rebuild cleanly so replacing an adapter drops stale optional hooks and mixed key sets coexist
+  ks:`symbol$((key registry.implementations) except exchangeName);
+  vals:$[0=count ks;
+    enlist impl;
+    1_(((::),({registry.implementations x} each ks)),enlist impl)];
+  registry.implementations::(ks,exchangeName)!vals;
 
   / Log registration
   -1 "  Registered exchange implementation: ",string exchangeName;

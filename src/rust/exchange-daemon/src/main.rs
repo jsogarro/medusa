@@ -19,15 +19,15 @@ use tracing::{error, info};
 #[command(about = "Medusa exchange data daemon")]
 struct Args {
     /// kdb+ Tickerplant host
-    #[arg(long, default_value = "localhost")]
+    #[arg(long, env = "KDB_HOST", default_value = "localhost")]
     kdb_host: String,
 
     /// kdb+ Tickerplant port
-    #[arg(long, default_value = "5001")]
+    #[arg(long, env = "KDB_PORT", default_value_t = 5010)]
     kdb_port: u16,
 
     /// kdb+ username (empty for no auth)
-    #[arg(long, default_value = "")]
+    #[arg(long, env = "KDB_USER", default_value = "")]
     kdb_user: String,
 }
 
@@ -110,9 +110,87 @@ async fn wait_for_shutdown() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(vars: &[(&str, Option<&str>)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for (key, val) in vars {
+                saved.push(((*key).to_string(), std::env::var(key).ok()));
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in &self.saved {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn args_default_to_localhost_and_port_5010() {
+        let _guard = EnvGuard::new(&[("KDB_HOST", None), ("KDB_PORT", None), ("KDB_USER", None)]);
+        let args = Args::try_parse_from(["exchange-daemon"]).unwrap();
+        assert_eq!(args.kdb_host, "localhost");
+        assert_eq!(args.kdb_port, 5010);
+        assert_eq!(args.kdb_user, "");
+    }
+
+    #[test]
+    fn args_parse_kdb_environment_variables() {
+        let _guard = EnvGuard::new(&[
+            ("KDB_HOST", Some("kdb")),
+            ("KDB_PORT", Some("5020")),
+            ("KDB_USER", Some("medusa")),
+        ]);
+        let args = Args::try_parse_from(["exchange-daemon"]).unwrap();
+        assert_eq!(args.kdb_host, "kdb");
+        assert_eq!(args.kdb_port, 5020);
+        assert_eq!(args.kdb_user, "medusa");
+    }
+
+    #[test]
+    fn cli_flags_override_kdb_environment_variables() {
+        let _guard = EnvGuard::new(&[
+            ("KDB_HOST", Some("kdb")),
+            ("KDB_PORT", Some("5020")),
+            ("KDB_USER", Some("medusa")),
+        ]);
+        let args = Args::try_parse_from([
+            "exchange-daemon",
+            "--kdb-host",
+            "127.0.0.1",
+            "--kdb-port",
+            "5013",
+            "--kdb-user",
+            "ops",
+        ])
+        .unwrap();
+        assert_eq!(args.kdb_host, "127.0.0.1");
+        assert_eq!(args.kdb_port, 5013);
+        assert_eq!(args.kdb_user, "ops");
+    }
 
     /// A Tickerplant stand-in that completes the handshake and returns how many
     /// bytes the daemon sent it afterwards.

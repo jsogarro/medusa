@@ -43,6 +43,8 @@ impl AlpacaFeed {
     /// * `ALPACA_FEED` - Feed type: "iex" (default, free) or "sip" (paid)
     pub async fn new() -> Result<(Self, mpsc::UnboundedReceiver<AlpacaFeedMessage>), ExchangeError>
     {
+        crate::exchanges::alpaca::validate_paper_env()?;
+
         let api_key = env::var("ALPACA_API_KEY")
             .map_err(|_| ExchangeError::Authentication("ALPACA_API_KEY not set".into()))?;
         let secret_key = env::var("ALPACA_SECRET_KEY")
@@ -256,8 +258,11 @@ mod tests {
 
     #[test]
     fn test_new_requires_env_vars() {
-        std::env::remove_var("ALPACA_API_KEY");
-        std::env::remove_var("ALPACA_SECRET_KEY");
+        let _guard = crate::exchanges::alpaca::test_env::EnvGuard::new(&[
+            ("ALPACA_API_KEY", None),
+            ("ALPACA_SECRET_KEY", None),
+            ("ALPACA_PAPER", None),
+        ]);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(AlpacaFeed::new());
@@ -268,6 +273,23 @@ mod tests {
         } else {
             panic!("Expected Authentication error");
         }
+    }
+
+    #[test]
+    fn test_new_rejects_non_paper_env() {
+        let _guard = crate::exchanges::alpaca::test_env::EnvGuard::new(&[
+            ("ALPACA_API_KEY", Some("test-key")),
+            ("ALPACA_SECRET_KEY", Some("test-secret")),
+            ("ALPACA_PAPER", Some("false")),
+        ]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(AlpacaFeed::new());
+
+        assert!(
+            matches!(result, Err(ExchangeError::InvalidRequest(_))),
+            "AlpacaFeed::new must reject ALPACA_PAPER=false"
+        );
     }
 
     #[test]

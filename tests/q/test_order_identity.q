@@ -69,7 +69,7 @@
 
 .toid.setup:{[]
   .exchange.coordinator.init[];
-  .exchange.coordinator.setMode[`live];
+  .exchange.coordinator.setMode[`paper];
   .exchange.registry.implementations:()!();
   .exchange.registry.register[`binance;.toid.mkImpl[.toid.placeBin;.toid.cancelBin]];
   .exchange.registry.register[`coinbase;.toid.mkImpl[.toid.placeCb;.toid.cancelCb]];
@@ -106,11 +106,13 @@ test_oid_place_returns_public_coordinator_id_for_numeric_and_symbol_adapters:{
   rSym:.exchange.coordinator.placeOrderAs[`strat;`coinbase;`BTCUSD;`limit;`buy;50000000000j;1000000j];
 
   .test.assertEqual["numeric adapter placement returns symbol public ID";-11h;type rNum`orderId];
+  .test.assertEqual["numeric adapter placement returns paper mode";`paper;rNum`mode];
   .test.assert["numeric adapter public ID is in orderRouting";rNum[`orderId] in key .exchange.coordinator.orderRouting];
   .test.assertEqual["numeric adapter native ID preserved as long";101j;rNum`exchangeOrderId];
   .test.assertEqual["numeric adapter native ID type is long";-7h;type rNum`exchangeOrderId];
 
   .test.assertEqual["symbol adapter placement returns symbol public ID";-11h;type rSym`orderId];
+  .test.assertEqual["symbol adapter placement returns paper mode";`paper;rSym`mode];
   .test.assert["symbol adapter public ID is in orderRouting";rSym[`orderId] in key .exchange.coordinator.orderRouting];
   .test.assert["symbol adapter public ID differs from venue native ID";not rSym[`orderId]~`ALP_201];
   .test.assertEqual["symbol adapter native ID preserved as symbol";`ALP_201;rSym`exchangeOrderId];
@@ -135,7 +137,9 @@ test_oid_cancel_by_public_id_resolves_venue_and_native_id_and_type:{
   .test.assertEqual["numeric order routed to binance with long 101j";(`binance;101j;-7h);.toid.cancelLog 0];
   .test.assertEqual["symbol order routed to coinbase with symbol ALP_201";(`coinbase;`ALP_201;-11h);.toid.cancelLog 1];
   .test.assertEqual["first cancel receipt carries public ID";rNum`orderId;c1`orderId];
+  .test.assertEqual["first cancel receipt carries paper mode";`paper;c1`mode];
   .test.assertEqual["second cancel receipt carries public ID";rSym`orderId;c2`orderId];
+  .test.assertEqual["second cancel receipt carries paper mode";`paper;c2`mode];
   .test.assertEqual["first order marked cancelled";`cancelled;.toid.status rNum`orderId];
   .test.assertEqual["second order marked cancelled";`cancelled;.toid.status rSym`orderId];
   .toid.teardown[];
@@ -169,8 +173,8 @@ test_oid_dryrun_cancel_is_local_and_never_calls_adapter:{
   .test.assertEqual["dryrun routing status updated to cancelled";`cancelled;.toid.status r1`orderId];
   .test.assertEqual["dryrun cancel never calls adapter";0;count .toid.cancelLog];
 
-  / Even after mode switches to live, cancelling an order placed in dryrun must stay local
-  .exchange.coordinator.setMode[`live];
+  / Even after mode switches to paper, cancelling an order placed in dryrun must stay local
+  .exchange.coordinator.setMode[`paper];
   c2:.exchange.coordinator.cancelOrder[`coinbase;r2`orderId];
   .test.assertEqual["dryrun order still cancels locally after mode switch";`cancelled;c2`status];
   .test.assertEqual["still zero adapter calls";0;count .toid.cancelLog];
@@ -365,9 +369,9 @@ test_oid_stale_public_id_after_init_never_cancels_new_order:{
   rOld:.exchange.coordinator.placeOrderAs[`strat;`binance;`BTCUSD;`limit;`buy;50000000000j;1000000j];
   oldId:rOld`orderId;
 
-  / Reinitialize coordinator and reconnect binance in live mode
+  / Reinitialize coordinator and reconnect binance in paper mode
   .exchange.coordinator.init[];
-  .exchange.coordinator.setMode[`live];
+  .exchange.coordinator.setMode[`paper];
   .exchange.coordinator.connect[`binance];
   .toid.cancelLog::();
 

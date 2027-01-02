@@ -113,24 +113,35 @@ test_mode_enforcement_dryrun:{
   tearDown[];
  }
 
-/ Test: Live mode calls exchange
-test_mode_enforcement_live:{
+/ Test: Paper mode calls exchange
+test_mode_enforcement_paper:{
   setUp[];
 
-  / Set mode to live
-  .exchange.coordinator.setMode[`live];
+  / Set mode to paper
+  .exchange.coordinator.setMode[`paper];
 
   / Connect exchange
   .exchange.coordinator.connect[`kraken];
 
-  / Place order in live mode
+  / Place order in paper mode
   result:.exchange.coordinator.placeOrder[`kraken; `BTCUSD; `limit; `sell; 50000000000j; 1500000j];
 
   / Verify status is NOT simulated (should be pending from mock exchange)
   .test.assert["Status is not simulated"; not `simulated~result`status];
+  .test.assertEqual["Mode is paper"; `paper; result`mode];
 
   / Verify order is in routing table
   .test.assert["Order in routing table"; 1 = count select from .exchange.coordinator.orderRouting where exchange=`kraken];
+
+  tearDown[];
+ }
+
+/ Test: Live mode is rejected
+test_mode_enforcement_rejects_live:{
+  setUp[];
+
+  .test.assertError["setMode rejects live"; {.exchange.coordinator.setMode[`live]}];
+  .test.assertEqual["Mode remains dryrun"; `dryrun; .exchange.coordinator.coordinatorMode];
 
   tearDown[];
  }
@@ -144,7 +155,7 @@ test_handle_exchange_error:{
 
   / Connect exchange
   .exchange.coordinator.connect[`binance];
-  .exchange.coordinator.setMode[`live];
+  .exchange.coordinator.setMode[`paper];
 
   / Attempt to place order (should fail gracefully)
   result:.[.exchange.coordinator.placeOrder; (`binance; `BTCUSD; `limit; `buy; 50000000000j; 1000000j); {(enlist `error)!enlist x}];
@@ -303,8 +314,8 @@ test_health_status_tracking:{
   health1:.exchange.coordinator.getHealthStatus[`binance];
   .test.assertEqual["Error count zero after success"; 0j; health1`errorCount];
 
-  / Override placeOrder to fail; only live mode reaches the exchange
-  .exchange.coordinator.setMode[`live];
+  / Override placeOrder to fail; only paper mode reaches the exchange
+  .exchange.coordinator.setMode[`paper];
   .exchange.placeOrder:{[ex;pair;orderType;side;price;qty] '"Test error"};
 
   / Failed operation (protected)

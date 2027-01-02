@@ -52,6 +52,8 @@ strategy.setUp:{[state]
   / Only allow setup from init status
   if[not state[`status]~`init;
     '"Cannot setUp strategy in status: ",string state[`status]];
+  if[not types.isValidMode[state`mode];
+    '"Invalid mode: ",types.fmtMode[state`mode]];
 
   / Call custom setUp function
   setUpFn:state[`metadata;`fns;`setUp];
@@ -71,6 +73,8 @@ strategy.start:{[state]
   / Can start from ready or paused status
   if[not state[`status] in `ready`paused;
     '"Cannot start strategy in status: ",string state[`status]];
+  if[not types.isValidMode[state`mode];
+    '"Invalid mode: ",types.fmtMode[state`mode]];
 
   / Log strategy start
   if[`log in key `.;
@@ -102,9 +106,9 @@ strategy.pause:{[state]
   state
  }
 
-/ Set strategy execution mode (live or dryrun)
+/ Set strategy execution mode (dryrun or paper)
 / @param state dict - strategy state
-/ @param mode symbol - `live or `dryrun
+/ @param mode symbol - `dryrun or `paper
 / @return dict - updated strategy state
 strategy.setMode:{[state;mode]
   / Only allow mode change in init status
@@ -112,8 +116,8 @@ strategy.setMode:{[state;mode]
     '"Cannot change mode in status: ",string state[`status]];
 
   / Validate mode
-  if[not mode in types.validModes;
-    '"Invalid mode: ",string[mode],". Must be one of: ",", " sv string types.validModes];
+  if[not types.isValidMode[mode];
+    '"Invalid mode: ",types.fmtMode[mode],". Must be one of: ",", " sv string types.validModes];
 
   state[`mode]:mode;
   state[`metadata]:state[`metadata],enlist[`modeSetAt]!enlist .z.p;

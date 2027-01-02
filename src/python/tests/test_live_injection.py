@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import types
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,19 +13,29 @@ from medusa.live.order_publisher import OrderPublisher
 from medusa.live.tick_subscriber import TickSubscriber
 
 
+class _FakePykxModule(types.ModuleType):
+    QConnection: MagicMock
+
+
 @pytest.fixture
 def conn(monkeypatch):
     c = MagicMock()
-    fake = types.ModuleType("pykx")
+    fake = _FakePykxModule("pykx")
     fake.QConnection = MagicMock(return_value=c)
     monkeypatch.setitem(sys.modules, "pykx", fake)
     return c
 
 
-ORDER = dict(
-    order_id=1, exchange="coinbase", symbol="BTCUSD", side="buy",
-    order_type="limit", price=5, volume=7, actor="strat",
-)  # fmt: skip
+ORDER: dict[str, Any] = {
+    "order_id": 1,
+    "exchange": "coinbase",
+    "symbol": "BTCUSD",
+    "side": "buy",
+    "order_type": "limit",
+    "price": 5,
+    "volume": 7,
+    "actor": "strat",
+}
 
 
 @pytest.mark.parametrize(
@@ -45,16 +56,37 @@ ORDER = dict(
 )
 def test_publish_order_rejects_bad_field(conn, field, bad):
     pub = OrderPublisher(tp_host="h", tp_port=1)
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="disabled"):
         pub.publish_order(**{**ORDER, field: bad})
+    pykx_mod = sys.modules["pykx"]
+    assert isinstance(pykx_mod, _FakePykxModule)
+    pykx_mod.QConnection.assert_not_called()
     conn.assert_not_called()
 
 
-def test_publish_order_valid_sends_one_expression(conn):
-    OrderPublisher(tp_host="h", tp_port=1).publish_order(**ORDER)
-    assert conn.call_count == 1
-    expr = conn.call_args.args[0]
-    assert "`BTCUSD" in expr and "5j; 7j" in expr
+def test_publish_order_valid_fails_closed_before_ipc(conn):
+    pub = OrderPublisher(tp_host="h", tp_port=1)
+    with pytest.raises(RuntimeError, match="disabled"):
+        pub.publish_order(**ORDER)
+    pykx_mod = sys.modules["pykx"]
+    assert isinstance(pykx_mod, _FakePykxModule)
+    pykx_mod.QConnection.assert_not_called()
+    conn.assert_not_called()
+
+
+def test_order_publisher_bypass_paths_fail_closed_before_ipc(conn):
+    pub = OrderPublisher(tp_host="h", tp_port=1)
+    with pytest.raises(RuntimeError, match="disabled"):
+        pub.connect()
+    with pytest.raises(RuntimeError, match="disabled"), OrderPublisher(tp_host="h", tp_port=1):
+        pass
+    pub._conn = conn
+    with pytest.raises(RuntimeError, match="disabled"):
+        pub.publish_order(**ORDER)
+    pykx_mod = sys.modules["pykx"]
+    assert isinstance(pykx_mod, _FakePykxModule)
+    pykx_mod.QConnection.assert_not_called()
+    conn.assert_not_called()
 
 
 @pytest.mark.parametrize("bad", ['marketData; system "id"', "t`x", ""])
@@ -116,21 +148,12 @@ def test_kdb_password_is_secret():
 
     from medusa.utils.config import KdbConfig
 
-    cfg = KdbConfig(password="hunter2")
+    cfg = KdbConfig.model_validate({"password": "hunter2"})
     assert isinstance(cfg.password, SecretStr)
     assert "hunter2" not in repr(cfg) and "hunter2" not in str(cfg)
 
 
 # --- alpaca (L4) ---------------------------------------------------------------
-def test_alpaca_side_typo_is_rejected():
-    from medusa.live.alpaca_paper import _normalize_side
-
-    assert _normalize_side("BUY") == "buy"
-    assert _normalize_side("sell") == "sell"
-    with pytest.raises(ValueError):
-        _normalize_side("byu")
-
-
 def test_alpaca_period_1y_and_unknown():
     from medusa.live.alpaca_paper import _normalize_period
 
@@ -166,7 +189,7 @@ def test_q_long_accepts_numpy_ints_but_not_bool_or_float():
             q_long(bad)
 
 
-# --- secrets, side and period normalisation -------------------------------------------------
+# --- secrets and period normalisation -------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -177,45 +200,61 @@ def test_loader_passes_plain_password_to_pykx(monkeypatch, module, cls):
 
     from medusa.utils.config import KdbConfig
 
-    fake = types.ModuleType("pykx")
+    fake = _FakePykxModule("pykx")
     fake.QConnection = MagicMock()
     monkeypatch.setitem(sys.modules, "pykx", fake)
     loader = getattr(importlib.import_module(f"medusa.data.{module}"), cls)(
-        KdbConfig(username="u", password="s3cret")
+        KdbConfig.model_validate({"username": "u", "password": "s3cret"})
     )
     loader.connect()
     assert fake.QConnection.call_args.kwargs["password"] == "s3cret"
     assert type(fake.QConnection.call_args.kwargs["password"]) is str
 
 
-def test_normalize_side():
-    from medusa.live.alpaca_paper import _normalize_side
-
-    assert _normalize_side("BUY") == "buy"
-    assert _normalize_side("Sell") == "sell"
-    for bad in ("buyy", "sel", "", "short"):
-        with pytest.raises(ValueError):
-            _normalize_side(bad)
+class _PortfolioHistoryRequestStub:
+    def __init__(self, *, period: str, timeframe: str) -> None:
+        self.period = period
+        self.timeframe = timeframe
 
 
 @pytest.fixture
-def paper_client():
+def paper_client(monkeypatch):
     from unittest.mock import patch
 
     from medusa.live.alpaca_paper import AlpacaPaperClient
 
+    for key in ("ALPACA_PAPER", "APCA_API_BASE_URL", "ALPACA_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+
     with (
         patch("medusa.live.alpaca_paper.ALPACA_TRADING_AVAILABLE", True),
         patch("medusa.live.alpaca_paper.TradingClient") as tc,
+        patch("medusa.live.alpaca_paper.GetPortfolioHistoryRequest", _PortfolioHistoryRequestStub),
     ):
         yield AlpacaPaperClient(api_key="k", secret_key="s"), tc.return_value
 
 
 def test_submit_order_with_typo_side_is_rejected_not_sold(paper_client):
     client, api = paper_client
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="disabled"):
         client.submit_order(symbol="AAPL", qty=1, side="buyy")
     api.submit_order.assert_not_called()
+
+
+def test_paper_client_orders_and_cancels_fail_closed(paper_client):
+    client, api = paper_client
+    with pytest.raises(RuntimeError, match="disabled"):
+        client.submit_order(symbol="AAPL", qty=1, side="buy")
+    with pytest.raises(RuntimeError, match="disabled"):
+        client.submit_order(
+            symbol="AAPL", qty=1, side="sell", order_type="limit", limit_price=100.0
+        )
+    with pytest.raises(RuntimeError, match="disabled"):
+        client.cancel_order("ord-1")
+    assert not hasattr(client, "client")
+    api.submit_order.assert_not_called()
+    api.cancel_order_by_id.assert_not_called()
+    api.cancel_orders.assert_not_called()
 
 
 @pytest.mark.parametrize(

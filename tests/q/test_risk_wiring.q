@@ -20,7 +20,7 @@ rsWiringSetup:{
   .exchange.registry.register[`kraken;`placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition!(
     .exchange.stub.placeOrder;.exchange.stub.cancel;.exchange.stub.getBalance;.exchange.stub.getOrderbook;.exchange.stub.getOpenOrders;.exchange.stub.getPosition)];
   .exchange.coordinator.init[];
-  .exchange.coordinator.setMode[`live];
+  .exchange.coordinator.setMode[`paper];
   .exchange.coordinator.connect[`kraken];
 
   .risk.deactivateEmergencyStop[`test];

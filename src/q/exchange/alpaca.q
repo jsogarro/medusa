@@ -73,6 +73,14 @@ alpaca.positions:([pair:`symbol$()]
 / Cash balance (stub)
 alpaca.cashBalance:100000.0;  / $100k default paper trading balance
 
+/ Fail closed by default: synthetic Alpaca stub dispatch requires explicit test-double opt-in
+alpaca.allowSyntheticStub:0b;
+
+alpaca.requireSyntheticTestDouble:{[op]
+  if[not 1b~alpaca.allowSyntheticStub;
+    '"Alpaca ",op," disabled outside explicit test double"]
+ };
+
 / Next order ID counter
 alpaca.nextOrderId:1j;
 
@@ -104,6 +112,8 @@ alpaca.logStub:{[operation;params]
 / @param quantity long - Order quantity
 / @return dict - Order response
 alpaca.placeOrder:{[pair;orderType;side;price;quantity]
+  alpaca.requireSyntheticTestDouble["placeOrder"];
+
   / Validate order parameters
   .exchange.validateOrderParams[orderType;side;price;quantity];
 
@@ -138,6 +148,8 @@ alpaca.placeOrder:{[pair;orderType;side;price;quantity]
 / @param orderId long - Order ID
 / @return dict - Cancellation response
 alpaca.cancelOrder:{[oid]
+  alpaca.requireSyntheticTestDouble["cancelOrder"];
+
   / Check order exists
   ord:first select from alpaca.orders where orderId=oid;
   if[0 = count ord;
@@ -161,6 +173,8 @@ alpaca.cancelOrder:{[oid]
 / @param currency symbol - Currency code (should be `USD for Alpaca)
 / @return dict - Balance dict with amount, available, reserved
 alpaca.getBalance:{[currency]
+  alpaca.requireSyntheticTestDouble["getBalance"];
+
   / Validate currency
   if[not currency in `USD`CASH;
     '"Alpaca only supports USD cash balance"];
@@ -180,6 +194,8 @@ alpaca.getBalance:{[currency]
 / @param pair symbol - Trading pair
 / @return table - Orderbook with bids and asks
 alpaca.getOrderbook:{[pair]
+  alpaca.requireSyntheticTestDouble["getOrderbook"];
+
   / Validate asset class
   if[not .schema.isEquity[pair];
     '"Alpaca only supports equity symbols"];
@@ -203,6 +219,8 @@ alpaca.getOrderbook:{[pair]
 / @param pair symbol - Trading pair
 / @return table - Open orders
 alpaca.getOpenOrders:{[pr]
+  alpaca.requireSyntheticTestDouble["getOpenOrders"];
+
   / Log operation
   alpaca.logStub["getOpenOrders";(enlist `pair)!enlist pr];
 
@@ -214,6 +232,8 @@ alpaca.getOpenOrders:{[pr]
 / @param pair symbol - Trading pair
 / @return dict - Position dict with quantity, avgEntryPrice, etc.
 alpaca.getPosition:{[pair]
+  alpaca.requireSyntheticTestDouble["getPosition"];
+
   / Log operation
   alpaca.logStub["getPosition";(enlist `pair)!enlist pair];
 
@@ -238,13 +258,14 @@ alpaca.getPosition:{[pair]
 / Register Alpaca exchange implementation
 alpaca.registerAlpaca:{[]
   / Create implementation dict
-  impl:`placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition!(
+  impl:`placeOrder`cancelOrder`getBalance`getOrderbook`getOpenOrders`getPosition`checkAvailable!(
     alpaca.placeOrder;
     alpaca.cancelOrder;
     alpaca.getBalance;
     alpaca.getOrderbook;
     alpaca.getOpenOrders;
-    alpaca.getPosition
+    alpaca.getPosition;
+    alpaca.requireSyntheticTestDouble
   );
 
   / Register with registry

@@ -89,11 +89,11 @@ make q        # Validate q source
 ### Run Development Environment
 
 ```bash
-# Launch all services (kdb+, Rust daemon, Jupyter)
+# Start the four q services (Tickerplant, RDB, HDB, trading engine on 127.0.0.1:5010-5013)
 make docker-up
 
-# Access Jupyter notebooks
-open http://localhost:8888
+# Optional: start the containerized Rust exchange daemon over shared kdb loopback
+docker compose --profile rust-container up -d
 
 # Connect to kdb+ REPL
 rlwrap q src/q/init.q
@@ -171,7 +171,7 @@ The Python layer provides a comprehensive research and backtesting environment:
 ### Live Trading Integration
 - **TP Subscriber**: Real-time data from kdb+ Tickerplant via PyKX
 - **Signal Tester**: Validate ML signals against live data before deployment
-- **Order Publisher**: Publish strategy signals back to kdb+ engine via `.u.upd`
+- **Order Publisher**: Disabled; `connect()` and `publish_order()` raise `RuntimeError` before opening a PyKX connection or sending `.u.upd` order writes
 
 ### Workflow Example
 
